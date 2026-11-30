@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "checkedAt": "2026-11-30T23:25:00.000Z",
+  "checkedAt": "2026-11-30T23:36:00.000Z",
   "checkedDate": "2026-11-30",
   "window": {
     "startDate": "2026-11-30",
@@ -24,7 +24,7 @@
       "unitsCounted": 1
     },
     "booking": {
-      "averageNightly": 150.71,
+      "averageNightly": 143.57,
       "unitsCounted": 3
     }
   },
@@ -409,15 +409,15 @@
           "channel": "booking",
           "label": "Booking.com",
           "sourceUrl": "https://www.booking.com/hotel/us/oilgate-at-parkgate.html?checkin=2027-01-01&checkout=2027-01-08&group_adults=2&no_rooms=1&selected_currency=USD",
-          "checkedAt": "2026-11-30T23:25:00.000Z",
+          "checkedAt": "2026-11-30T23:36:00.000Z",
           "currency": "USD",
           "nights": 7,
           "guests": 2,
           "windowStart": "2027-01-01",
           "windowEnd": "2027-01-08",
           "method": "7-night public listing stay total divided by 7 (USD, 2 guests)",
-          "sevenNightTotal": 1131,
-          "averageNightly": 161.57,
+          "sevenNightTotal": 981,
+          "averageNightly": 140.14,
           "nightlyPrices": [],
           "status": "ok"
         }
