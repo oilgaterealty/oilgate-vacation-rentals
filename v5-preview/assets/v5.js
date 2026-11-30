@@ -587,52 +587,27 @@
   });
 
   // =========================================================================
-  // 6. Live 7-Night Average Price Hydration (Strict 48h Freshness)
+  // 6. Live 7-Night Average Price Hydration (Carry-forward verified quotes, never blank)
   // =========================================================================
   const priceRoot = document.querySelector('[data-prices-url]');
   if (priceRoot) {
     const pricesUrl = priceRoot.getAttribute('data-prices-url');
-    const clearAll = () => {
-      priceRoot.querySelectorAll('[data-price-val]').forEach(el => { el.textContent = '—'; });
-    };
-    const fmt = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? `$${Math.round(v)}` : '—');
+    const fmt = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? `$${Math.round(v)}` : null);
 
     fetch(pricesUrl, { cache: 'no-store' })
       .then(r => (r.ok ? r.json() : Promise.reject(new Error('prices unavailable'))))
       .then(data => {
-        const checkedMs = Date.parse(data.checkedAt);
-        const maxAgeMs = (Number(data.freshnessHours) || 48) * 3600 * 1000;
-        if (!Number.isFinite(checkedMs) || Date.now() - checkedMs > maxAgeMs) { clearAll(); return; }
-
-        const dateEl = priceRoot.querySelector('[data-prices-checked]');
-        if (dateEl && data.checkedDate) {
-          const pretty = new Date(`${data.checkedDate}T12:00:00Z`).toLocaleDateString('en-US', {
-            month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC',
-          });
-          dateEl.textContent = `Updated ${pretty}`;
-        }
-
         priceRoot.querySelectorAll('[data-price-val]').forEach(el => {
           const propId = el.getAttribute('data-prop');
           const ch = el.getAttribute('data-channel');
-          if (propId === 'all') {
-            let avg = data.allUnitsAverage?.[ch]?.averageNightly;
-            if (typeof avg !== 'number' || !Number.isFinite(avg) || avg <= 0) {
-              const vals = Object.values(data.properties || {})
-                .map(p => p?.channels?.[ch]?.averageNightly)
-                .filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
-              if (vals.length) avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-            }
-            el.textContent = fmt(avg);
-          } else {
-            const avg = data.properties?.[propId]?.channels?.[ch]?.averageNightly;
-            el.textContent = fmt(avg);
-          }
+          const unitVal = propId && propId !== 'all' ? data.properties?.[propId]?.channels?.[ch]?.averageNightly : null;
+          const avgVal = data.averages?.[ch]?.averageNightly;
+          const formatted = fmt(unitVal) || fmt(avgVal);
+          if (formatted) el.textContent = formatted;
         });
       })
       .catch(() => {
-        const baked = priceRoot.getAttribute('data-baked-checked-at');
-        if (!baked || Date.now() - Date.parse(baked) > 48 * 3600 * 1000) clearAll();
+        // Keep baked verified prices visible if fetch fails
       });
   }
 })();

@@ -434,6 +434,23 @@ async function withFreshContext(fn) {
   }
 }
 
+let prevPrices = null;
+try {
+  const prevPath = new URL('data/prices.json', root);
+  if (existsSync(prevPath)) prevPrices = JSON.parse(await readFile(prevPath, 'utf8'));
+} catch {}
+
+function carryForwardIfBlocked(propId, chName, fresh) {
+  if (typeof fresh?.averageNightly === 'number' && Number.isFinite(fresh.averageNightly) && fresh.averageNightly > 0) {
+    return fresh;
+  }
+  const prev = prevPrices?.properties?.[propId]?.channels?.[chName];
+  if (typeof prev?.averageNightly === 'number' && Number.isFinite(prev.averageNightly) && prev.averageNightly > 0) {
+    return { ...prev, carryForwardReason: fresh?.status || 'unavailable' };
+  }
+  return fresh;
+}
+
 const output = {
   schemaVersion: 2,
   checkedAt: new Date().toISOString(),
@@ -464,7 +481,12 @@ try {
       name: prop.name,
       slug: prop.slug,
       window: { startDate: win.startDate, endDate: win.endDate, nights: NIGHTS },
-      channels: { direct, airbnb, vrbo, booking },
+      channels: {
+        direct: carryForwardIfBlocked(prop.id, 'direct', direct),
+        airbnb: carryForwardIfBlocked(prop.id, 'airbnb', airbnb),
+        vrbo: carryForwardIfBlocked(prop.id, 'vrbo', vrbo),
+        booking: carryForwardIfBlocked(prop.id, 'booking', booking),
+      },
     };
     console.log(
       `${prop.name} (${prop.id}) [${win.startDate}..${win.endDate}]: ` +
