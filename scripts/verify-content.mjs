@@ -51,12 +51,7 @@ try {
       } else {
         const p = Object.values(data.properties).find(p => p.page === file);
         assert.equal(await page.locator('#photos img').count(), p.photos.length);
-        await page.locator('.pepper-panel summary').click();
-        await page.locator('#pepper-message').fill('What is the host phone number?');
-        await page.getByRole('button', { name: 'Ask', exact: true }).click();
-        await page.waitForTimeout(500);
-        assert.doesNotMatch(await page.locator('.pepper-reply').innerText(), /(?:\+?1[\s().-]*)?\d{3}[\s().-]*\d{3}[\s().-]*\d{4}/);
-        await page.locator('.pepper-panel summary').click();
+        assert.equal(await page.locator('[data-concierge], .pepper-panel').count(), 0);
       }
       if (process.env.CONTENT_PROOF_DIR) { await mkdir(process.env.CONTENT_PROOF_DIR, { recursive: true }); await page.screenshot({ path: `${process.env.CONTENT_PROOF_DIR}/${width}-${file}.png` }); }
       proof.pages.push({ file, width, status: response.status(), widgetHeight: frame.height });
