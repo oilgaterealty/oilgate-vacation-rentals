@@ -488,6 +488,49 @@ for (const ch of ['direct', 'airbnb', 'vrbo', 'booking']) {
     : { averageNightly: null, unitsCounted: 0 };
 }
 
+// Compute strictly matched cross-channel comparison (same property, dates, nights, guests, currency)
+const isOkQuote = q => q && q.status === 'ok' && typeof q.averageNightly === 'number' && Number.isFinite(q.averageNightly) && q.averageNightly > 0;
+const quotesMatch = (a, b) => isOkQuote(a) && isOkQuote(b)
+  && a.windowStart && a.windowStart === b.windowStart
+  && a.windowEnd && a.windowEnd === b.windowEnd
+  && Number(a.nights) === Number(b.nights)
+  && Number(a.guests) === Number(b.guests)
+  && a.currency && a.currency === b.currency;
+const matchedPropertyIds = [];
+const directOnlyPropertyIds = [];
+for (const prop of config.properties) {
+  const chs = output.properties[prop.id]?.channels || {};
+  const d = chs.direct;
+  if (!isOkQuote(d)) continue;
+  if (['airbnb', 'vrbo', 'booking'].some(ch => quotesMatch(d, chs[ch]))) matchedPropertyIds.push(prop.id);
+  else directOnlyPropertyIds.push(prop.id);
+}
+const matchedChannels = {};
+if (matchedPropertyIds.length) {
+  const dVals = matchedPropertyIds.map(id => output.properties[id].channels.direct.averageNightly);
+  matchedChannels.direct = { averageNightly: round2(dVals.reduce((a, b) => a + b, 0) / dVals.length), unitsCounted: dVals.length };
+  for (const ch of ['airbnb', 'vrbo', 'booking']) {
+    const allMatch = matchedPropertyIds.every(id => quotesMatch(output.properties[id].channels.direct, output.properties[id].channels[ch]));
+    if (allMatch) {
+      const vals = matchedPropertyIds.map(id => output.properties[id].channels[ch].averageNightly);
+      matchedChannels[ch] = { averageNightly: round2(vals.reduce((a, b) => a + b, 0) / vals.length), unitsCounted: vals.length };
+    } else {
+      matchedChannels[ch] = { averageNightly: null, unitsCounted: 0 };
+    }
+  }
+} else {
+  const dVals = directOnlyPropertyIds.map(id => output.properties[id].channels.direct.averageNightly);
+  matchedChannels.direct = dVals.length
+    ? { averageNightly: round2(dVals.reduce((a, b) => a + b, 0) / dVals.length), unitsCounted: dVals.length }
+    : { averageNightly: null, unitsCounted: 0 };
+  for (const ch of ['airbnb', 'vrbo', 'booking']) matchedChannels[ch] = { averageNightly: null, unitsCounted: 0 };
+}
+output.matchedComparison = {
+  matchedPropertyIds,
+  directOnlyPropertyIds,
+  channels: matchedChannels,
+};
+
 const outPath = new URL('data/prices.json', root);
 if (!existsSync(new URL('data/', root))) await mkdir(new URL('data/', root), { recursive: true });
 await writeFile(outPath, JSON.stringify(output, null, 2) + '\n');

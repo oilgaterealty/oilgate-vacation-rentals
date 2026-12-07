@@ -247,25 +247,133 @@ def is_fresh_prices():
         return False
 
 
-def format_baked_price(prop_id_or_all, channel):
+def is_ok_quote(q):
+    if not isinstance(q, dict):
+        return False
+    avg = q.get("averageNightly")
+    status = q.get("status")
+    return isinstance(avg, (int, float)) and avg > 0 and (status == "ok" or status is None)
+
+
+def quotes_match(a, b):
+    return (
+        is_ok_quote(a)
+        and is_ok_quote(b)
+        and bool(a.get("windowStart"))
+        and a.get("windowStart") == b.get("windowStart")
+        and a.get("windowEnd") == b.get("windowEnd")
+        and a.get("nights") == b.get("nights")
+        and a.get("guests") == b.get("guests")
+        and bool(a.get("currency"))
+        and a.get("currency") == b.get("currency")
+    )
+
+
+def format_window_span(start_iso, end_iso):
+    if not start_iso or not end_iso:
+        return "7 nights"
+    try:
+        s = datetime.strptime(start_iso, "%Y-%m-%d")
+        e = datetime.strptime(end_iso, "%Y-%m-%d")
+        if s.year == e.year and s.month == e.month:
+            return f"{s.strftime('%b')} {s.day}–{e.day}, {e.year}"
+        if s.year == e.year:
+            return f"{s.strftime('%b')} {s.day}–{e.strftime('%b')} {e.day}, {e.year}"
+        return f"{s.strftime('%b')} {s.day}, {s.year}–{e.strftime('%b')} {e.day}, {e.year}"
+    except Exception:
+        return f"{start_iso}..{end_iso}"
+
+
+def compute_matched_comparison():
+    props = PRICES_DATA.get("properties", {})
+    matched_pids = []
+    direct_only_pids = []
+    for pid in ORDER:
+        chs = props.get(pid, {}).get("channels", {})
+        d = chs.get("direct")
+        if not is_ok_quote(d):
+            continue
+        if any(quotes_match(d, chs.get(ch)) for ch in ("airbnb", "vrbo", "booking")):
+            matched_pids.append(pid)
+        else:
+            direct_only_pids.append(pid)
+
+    channels = {}
+    if matched_pids:
+        d_vals = [props[pid]["channels"]["direct"]["averageNightly"] for pid in matched_pids]
+        channels["direct"] = sum(d_vals) / len(d_vals)
+        for ota in ("airbnb", "vrbo", "booking"):
+            if all(quotes_match(props[pid]["channels"]["direct"], props[pid]["channels"].get(ota)) for pid in matched_pids):
+                vals = [props[pid]["channels"][ota]["averageNightly"] for pid in matched_pids]
+                channels[ota] = sum(vals) / len(vals)
+            else:
+                channels[ota] = None
+    else:
+        d_vals = [props[pid]["channels"]["direct"]["averageNightly"] for pid in direct_only_pids]
+        channels["direct"] = (sum(d_vals) / len(d_vals)) if d_vals else None
+        for ota in ("airbnb", "vrbo", "booking"):
+            channels[ota] = None
+
+    return {
+        "matched_pids": matched_pids,
+        "direct_only_pids": direct_only_pids,
+        "channels": channels,
+    }
+
+
+def format_baked_price(prop_id_or_all, channel, matched=None):
     if not is_fresh_prices():
         return "—"
     if prop_id_or_all == "all":
-        entry = PRICES_DATA.get("allUnitsAverage", {}).get(channel, {})
-        avg = entry.get("averageNightly")
-        if not isinstance(avg, (int, float)) or avg <= 0:
-            vals = [
-                PRICES_DATA.get("properties", {}).get(pid, {}).get("channels", {}).get(channel, {}).get("averageNightly")
-                for pid in ORDER
-            ]
-            vals = [v for v in vals if isinstance(v, (int, float)) and v > 0]
-            avg = (sum(vals) / len(vals)) if vals else None
+        m = matched if matched is not None else compute_matched_comparison()
+        avg = m["channels"].get(channel)
     else:
-        entry = PRICES_DATA.get("properties", {}).get(prop_id_or_all, {}).get("channels", {}).get(channel, {})
-        avg = entry.get("averageNightly")
+        chs = PRICES_DATA.get("properties", {}).get(prop_id_or_all, {}).get("channels", {})
+        d = chs.get("direct")
+        if channel == "direct":
+            avg = d.get("averageNightly") if is_ok_quote(d) else None
+        else:
+            ota = chs.get(channel)
+            avg = ota.get("averageNightly") if quotes_match(d, ota) else None
     if isinstance(avg, (int, float)) and avg > 0:
         return f"${round(avg)}"
     return "—"
+
+
+def format_price_scope_note(only_property_id=None, matched=None):
+    if not is_fresh_prices():
+        return "Live price comparison unavailable — pick dates above and click Reserve for current checkout pricing."
+    win = PRICES_DATA.get("window", {})
+    guests = win.get("guests", 2)
+    currency = win.get("currency", "USD")
+    props = PRICES_DATA.get("properties", {})
+    if only_property_id:
+        p = props.get(only_property_id, {})
+        chs = p.get("channels", {})
+        d = chs.get("direct")
+        p_win = p.get("window", {})
+        win_label = format_window_span(
+            p_win.get("startDate") or (d or {}).get("windowStart"),
+            p_win.get("endDate") or (d or {}).get("windowEnd"),
+        )
+        name = p.get("name") or PROPS_DATA["properties"][only_property_id]["name"]
+        has_ota = any(quotes_match(d, chs.get(ch)) for ch in ("airbnb", "vrbo", "booking"))
+        if has_ota:
+            return f"Matched 7-night comparison ({win_label} · {guests} guests · {currency}). Final taxes and availability verified at checkout."
+        return f"{name}: Direct only ({win_label} · {guests} guests · {currency}; other channels unavailable). Final taxes and availability verified at checkout."
+
+    m = matched if matched is not None else compute_matched_comparison()
+    if m["matched_pids"]:
+        names = " & ".join(props[pid]["name"] for pid in m["matched_pids"])
+        d_only = "; ".join(
+            f"{props[pid]['name']}: ${round(props[pid]['channels']['direct']['averageNightly'])} Direct only (other channels unavailable)"
+            for pid in m["direct_only_pids"]
+        )
+        suffix = f" {d_only}." if d_only else ""
+        return f"Matched 7-night comparison ({guests} guests, {currency}): {names}.{suffix} Final taxes and availability verified at checkout."
+    if m["direct_only_pids"]:
+        return f"Direct-only quotes ({guests} guests, {currency}; other channels unavailable). Final taxes and availability verified at checkout."
+    return "Live price comparison unavailable — pick dates above and click Reserve for current checkout pricing."
 
 
 def social_html():
@@ -410,6 +518,7 @@ def pricing_section_html(depth=1, only_property_id=None):
             pretty_date = f"Updated {checked_date}"
 
     target = only_property_id if only_property_id else "all"
+    matched = compute_matched_comparison() if target == "all" else None
     heading = f"{E(PROPS_DATA['properties'][only_property_id]['name'])} pricing" if only_property_id else "Compare with real numbers"
     channels = [
         ("direct", "Our site", "vacationrentals.oilgaterealty.com", True),
@@ -419,7 +528,7 @@ def pricing_section_html(depth=1, only_property_id=None):
     ]
     tiles = []
     for ch_key, ch_name, ch_domain, is_direct in channels:
-        val = format_baked_price(target, ch_key)
+        val = format_baked_price(target, ch_key, matched=matched)
         domain_html = f'<span class="price-domain">{E(ch_domain)}</span>' if ch_domain else ""
         cls = "price-tile is-direct" if is_direct else "price-tile"
         if is_direct:
@@ -437,6 +546,7 @@ def pricing_section_html(depth=1, only_property_id=None):
                 f"</div>"
             )
 
+    scope_note = format_price_scope_note(only_property_id=only_property_id, matched=matched)
     return f"""<section class="wave-band" id="pricing" aria-labelledby="cmp-title" data-prices-url="{E(prices_url)}" data-baked-checked-at="{E(checked_at)}">
   <canvas class="wave-mesh-canvas" aria-hidden="true"></canvas>
   <div class="band-inner compare-sec">
@@ -454,6 +564,7 @@ def pricing_section_html(depth=1, only_property_id=None):
       <div class="price-cards-row">
         {''.join(tiles)}
       </div>
+      <p class="price-matched-note" data-price-scope-note>{E(scope_note)}</p>
     </div>
   </div>
 </section>"""
@@ -544,7 +655,7 @@ def footer_html(credit_keys, depth=1, in_sub_direct=False):
       <span class="footer-x" aria-hidden="true">×</span>
       <img class="logo-realty" src="{E(logo_realty)}" width="367" height="360" alt="Oilgate Realty" loading="lazy" decoding="async">
       <span class="footer-x" aria-hidden="true">×</span>
-      <img class="logo-ai" src="{E(logo_ai)}" width="355" height="360" alt="Oilgate AI" loading="lazy" decoding="async">
+      <img class="logo-ai" src="{E(logo_ai)}" width="395" height="400" alt="Oilgate AI" loading="lazy" decoding="async">
     </div>
     <p class="footer-credits">Akron photography via Wikimedia Commons: {akron_credits}. Property photography: Oilgate Realty listings.</p>
   </div>
@@ -620,8 +731,8 @@ def build_homepage(out_dir, base_depth):
   </div>
 </section>
 {marquee_html()}
-<section class="wave-band" id="rentals" aria-labelledby="st">
-  <canvas class="wave-mesh-canvas" aria-hidden="true"></canvas>
+<section class="wave-band wave-band--rentals" id="rentals" aria-labelledby="st">
+  <canvas class="wave-mesh-canvas" data-bg-style="floating-orbs" aria-hidden="true"></canvas>
   <div class="band-inner rentals-sec">
     <div class="glass-card rentals-intro">
       <p class="label">Rentals</p>
@@ -633,8 +744,9 @@ def build_homepage(out_dir, base_depth):
     <div class="cards">{''.join(cards)}</div>
   </div>
 </section>
-<section class="broll-band" id="experience" aria-labelledby="dy">
+<section class="broll-band broll-band--experience" id="experience" aria-labelledby="dy">
   <img class="broll-bg" src="{E(rel(exp_bg['path'], base_depth))}" width="{exp_bg['w']}" height="{exp_bg['h']}" alt="{E(exp_bg['alt'])}" loading="lazy" decoding="async">
+  <canvas class="experience-motion-canvas" aria-hidden="true"></canvas>
   <div class="squared-frame">
     <div class="day-grid">
       <figure class="day-window">
@@ -949,15 +1061,22 @@ def build_pepper_knowledge():
         "version": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "source": "Generated from data/properties.json and LaVante's Nov 22 v5 updates.",
         "common": {
-            "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes — Oakdale Unit 1, Oakdale Unit 2 (with the Penthouse Suite!), and Parkgate — including amenities, beds, check-in times, parking, pets, nearby spots, or how to reserve!",
+            "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes — Oakdale Unit 1, Oakdale Unit 2 (with the Penthouse Suite!), and Parkgate — including amenities, beds, check-in times, parking, pets, house rules, nearby spots, or how to reserve!",
             "units": "We offer three private 3-bedroom, 1-bathroom homes in Akron, Ohio — all with smart home entry, Cable TV + free pay-per-view, fast Wi-Fi, free parking, and no cleaning fees, ever:\n• Oakdale Unit 1: First-floor charm with wood coffered ceilings, workspace in each bedroom, full private kitchen.\n• Oakdale Unit 2: Upper-level home featuring the huge PENTHOUSE SUITE spanning the entire upper floor, separate dining room, and workspaces in each bedroom.\n• Oilgate at Parkgate: Completely renovated home with 2 queen + 1 full beds, 75-inch TV, private deck, and big yard.",
             "cleaning": "No cleaning fees, ever — unless house rules are broken.",
             "checkin": "Your personal smart home door code is sent at 2:45 PM. Check-in starts at 3:00 PM and checkout is 11:00 AM (Akron local time).",
             "pets": "Pets are not allowed at any of our Akron homes — all three properties are pet-free.",
+            "smoking": "Our verified house rules state: no cigarette smoking in the home (all three homes are listed as smoke-free indoors). The published house rules do not spell out separate details for cannabis/weed, vaping, or outdoor use — please check the House Rules section or email oilgaterealty@gmail.com to confirm with the host before booking.",
             "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, LeBron James' I PROMISE School, the LeBron James Home Court museum, and Blossom Music Center.",
             "booking": "To book: pick your stay in the Choose your stay selector, enter Check in, Check out, and Guests under Find your dates, and click Reserve to see your exact live total and finish checkout.",
-            "rules": f"Quiet hours are 10:00 PM to 10:00 AM (Akron local time). Up to 6 overnight guests and up to 3 visitors. No parties, smoking, or pets. Minimum booking age {OWNER_TERMS['minimumAge']}. {OWNER_TERMS['liability']}",
+            "rules": f"Quiet hours are 10:00 PM to 10:00 AM (Akron local time). Up to 6 overnight guests and up to 3 visitors. No parties, cigarette smoking, or pets. Minimum booking age {OWNER_TERMS['minimumAge']}. {OWNER_TERMS['liability']}",
             "contact": f"Email us anytime at {EMAIL}, or click Reserve above to review dates and checkout. We never share personal phone numbers.",
+            "clarify": f"I want to make sure I give you an accurate answer rather than guess. Ask about our three Akron homes, beds, amenities, check-in/door codes, parking, pets, smoking and house rules, cleaning fees, nearby spots, or how to reserve — or email {EMAIL} for anything specific not listed in our house rules.",
+        },
+        "general": {
+            "parking": "Free parking is included at every home:\n• Oakdale Unit 1: Free street parking right out front (the driveway is reserved for Unit 2).\n• Oakdale Unit 2: Dedicated free driveway parking.\n• Oilgate at Parkgate: Free driveway or street parking (garage not in use; please don't park on the grass).",
+            "beds": "All three homes have 3 bedrooms, 3 beds, and 1 bathroom (up to 6 guests):\n• Oakdale Unit 1: 2 double beds, 1 queen bed.\n• Oakdale Unit 2: 2 double beds, 1 queen bed (featuring the huge upper-floor Penthouse Suite).\n• Oilgate at Parkgate: 2 queen beds, 1 full bed.",
+            "amenities": "All three private 3-bedroom homes include smart home entry, Cable TV with free pay-per-view, fast Wi-Fi, full private kitchens, 1 bathroom, workspaces, free parking, and no cleaning fees, ever. Oakdale Unit 1 features original wood coffered ceilings, Oakdale Unit 2 features the huge Penthouse Suite and separate dining room, and Parkgate is completely renovated with a 75-inch TV, dishwasher, private deck, big backyard, and in-home laundry.",
         },
         "properties": {
             "603326": {

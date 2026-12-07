@@ -1,59 +1,58 @@
-/* Pepper Concierge v5 — Interactive 3D Sculpted Pepper Head Medallion + Full-Body Grok Video Stage */
+/* Pepper Concierge v5 — Canonical 3D Pepper Head Launcher, Styled Scope Picker, Full-Clip Stage */
 .pepper-root {
   position: fixed;
   right: 18px;
   bottom: 18px;
   z-index: 90;
   font-family: 'Inter', system-ui, -apple-system, sans-serif;
-  perspective: 460px;
+  perspective: 520px;
 }
 
-/* Interactive 3D Round Pepper Head Medallion Launcher */
+/* Clean 3D Pepper Head Launcher (exact owner-created likeness, no boxy dark wrapper) */
 .pepper-fab {
   --rx: 0deg;
   --ry: 0deg;
-  --px: 50%;
-  --py: 35%;
   --tx: 0px;
   --ty: 0px;
-  width: 78px;
-  height: 78px;
+  width: 76px;
+  height: 76px;
   padding: 0;
   border-radius: 50%;
-  border: 2.5px solid #FEA802;
-  background: radial-gradient(circle at 32% 24%, #10457e 0%, #012342 58%, #000e1f 100%);
+  border: 2px solid rgba(254, 168, 2, 0.88);
+  background: radial-gradient(circle at 38% 28%, rgba(16, 68, 126, 0.92) 0%, rgba(1, 35, 66, 0.95) 68%, rgba(1, 18, 38, 0.98) 100%);
   box-shadow:
-    0 16px 32px rgba(0, 8, 22, 0.58),
-    0 0 0 3px rgba(1, 35, 66, 0.8),
-    0 0 22px rgba(254, 168, 2, 0.34),
-    inset 0 6px 14px rgba(255, 255, 255, 0.32),
-    inset 0 -10px 18px rgba(0, 8, 22, 0.85);
+    0 12px 28px rgba(0, 10, 26, 0.45),
+    0 0 18px rgba(254, 168, 2, 0.28);
   cursor: pointer;
   position: relative;
   display: grid;
   place-items: center;
   transform-style: preserve-3d;
   transform: rotateX(var(--rx)) rotateY(var(--ry)) translateZ(0);
-  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease;
-  animation: pepperFloat3d 5.4s ease-in-out infinite;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.22s ease;
+  animation: pepperGlow3d 4.8s ease-in-out infinite;
 }
-@keyframes pepperFloat3d {
-  0%, 100% { transform: rotateX(2deg) rotateY(-4deg) translateY(0px); }
-  50% { transform: rotateX(-2deg) rotateY(4deg) translateY(-3px); }
+@keyframes pepperGlow3d {
+  0%, 100% {
+    box-shadow:
+      0 12px 28px rgba(0, 10, 26, 0.45),
+      0 0 16px rgba(254, 168, 2, 0.26);
+  }
+  50% {
+    box-shadow:
+      0 14px 32px rgba(0, 10, 26, 0.52),
+      0 0 26px rgba(254, 168, 2, 0.46);
+  }
 }
 .pepper-fab:hover,
 .pepper-fab.is-tilting {
   animation: none;
+  border-color: #FEA802;
   transform: rotateX(var(--rx)) rotateY(var(--ry)) scale(1.07);
   box-shadow:
-    0 22px 42px rgba(0, 8, 22, 0.68),
-    0 0 0 3.5px rgba(254, 168, 2, 0.62),
-    0 0 34px rgba(254, 168, 2, 0.52),
-    inset 0 6px 14px rgba(255, 255, 255, 0.42),
-    inset 0 -10px 18px rgba(0, 8, 22, 0.82);
+    0 18px 36px rgba(0, 10, 26, 0.56),
+    0 0 26px rgba(254, 168, 2, 0.46);
 }
-
-/* Inner clipped sphere dome for 3D depth layers */
 .pepper-fab-sphere {
   position: relative;
   width: 100%;
@@ -61,53 +60,30 @@
   border-radius: 50%;
   overflow: hidden;
   transform-style: preserve-3d;
-  display: block;
+  display: grid;
+  place-items: center;
 }
-/* Layer 0: Warm gold rim backlight behind Pepper's 3D head */
-.pepper-fab-aura {
-  position: absolute;
-  inset: -12%;
-  border-radius: 50%;
-  background:
-    radial-gradient(circle at var(--px) var(--py), rgba(254, 168, 2, 0.48) 0%, rgba(56, 189, 248, 0.16) 44%, transparent 72%);
-  transform: translate3d(calc(var(--tx) * -0.45), calc(var(--ty) * -0.45), -6px);
-  pointer-events: none;
-}
-/* Layer 1: 3D-rendered Pepper concierge bust with parallax depth */
 .pepper-fab-head {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: center 22%;
-  border-radius: 50%;
-  transform: translate3d(var(--tx), var(--ty), 12px) scale(1.09);
-  filter: contrast(1.05) saturate(1.08) drop-shadow(0 6px 10px rgba(0, 6, 18, 0.55));
+  width: 92%;
+  height: 92%;
+  object-fit: contain;
+  object-position: center center;
+  transform: translate3d(var(--tx), var(--ty), 16px);
+  filter: drop-shadow(0 6px 12px rgba(0, 8, 22, 0.52));
   pointer-events: none;
   transition: transform 0.14s ease-out;
-}
-/* Layer 2: Interactive pointer-tracking glass specular highlight dome */
-.pepper-fab-specular {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background:
-    radial-gradient(circle at var(--px) var(--py), rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.08) 34%, transparent 62%),
-    linear-gradient(155deg, rgba(255, 255, 255, 0.24) 0%, transparent 42%, rgba(0, 10, 26, 0.36) 100%);
-  box-shadow: inset 0 2px 6px rgba(255, 255, 255, 0.42), inset 0 -4px 10px rgba(0, 10, 26, 0.62);
-  transform: translateZ(20px);
-  pointer-events: none;
 }
 .pepper-fab-badge {
   position: absolute;
   right: 2px;
   bottom: 2px;
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: #38bdf8;
   border: 2px solid #012342;
   box-shadow: 0 0 10px #38bdf8;
-  transform: translateZ(26px);
+  transform: translateZ(24px);
   pointer-events: none;
 }
 
@@ -115,14 +91,14 @@
 .pepper-drawer {
   position: fixed;
   right: 18px;
-  bottom: 106px;
+  bottom: 104px;
   width: min(760px, calc(100vw - 32px));
   height: min(600px, calc(100vh - 128px));
   min-width: 340px;
   min-height: 400px;
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - 114px);
-  background: rgba(2, 22, 46, 0.95);
+  background: rgba(2, 22, 46, 0.96);
   border: 1px solid rgba(254, 168, 2, 0.62);
   border-radius: 12px;
   -webkit-backdrop-filter: blur(22px) saturate(140%);
@@ -158,27 +134,23 @@
   justify-content: space-between;
   gap: 10px;
   padding: 12px 16px 12px 26px;
-  background: rgba(1, 22, 46, 0.85);
+  background: rgba(1, 22, 46, 0.88);
   border-bottom: 1px solid rgba(255, 255, 255, 0.14);
   flex: 0 0 auto;
 }
 .pepper-head-title {
   margin: 0;
   font-family: 'Cormorant Garamond', Georgia, serif;
-  font-size: 24px;
+  font-size: clamp(18px, 2.2vw, 22px);
   font-weight: 600;
-  line-height: 1.05;
+  line-height: 1.1;
   color: #FEA802;
-}
-.pepper-head-sub {
-  display: block;
-  font-size: 11.5px;
-  color: rgba(226, 236, 248, 0.82);
 }
 .pepper-head-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 0 0 auto;
 }
 .pepper-clear,
 .pepper-close {
@@ -228,7 +200,11 @@
   height: 100%;
   object-fit: cover;
 }
-.pepper-video { opacity: 1; }
+.pepper-video { opacity: 1; transition: opacity 0.2s ease; }
+.pepper-stage[data-media-mode="still"] .pepper-video {
+  opacity: 0;
+  pointer-events: none;
+}
 .pepper-state-pill {
   display: inline-flex;
   align-items: center;
@@ -248,7 +224,6 @@
   background: #38bdf8;
   box-shadow: 0 0 8px #38bdf8;
 }
-.pepper-stage[data-state="thinking"] .pepper-state-dot { background: #FEA802; box-shadow: 0 0 8px #FEA802; }
 .pepper-stage[data-state="talking"] .pepper-state-dot { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
 
 .pepper-chat-col {
@@ -257,31 +232,137 @@
   min-height: 0;
   min-width: 0;
 }
+
+/* Optional Property Scope Selector styled like "Choose your stay" */
 .pepper-top-bar {
-  padding: 8px 14px;
+  padding: 10px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.03);
 }
-.pepper-unit-select {
+.pepper-scope-picker {
+  position: relative;
+}
+.pepper-scope-label {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #FEA802;
+  margin-bottom: 5px;
+}
+.pepper-scope-trigger {
+  width: 100%;
+  min-height: 46px;
+  padding: 5px 32px 5px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.97);
+  color: #012342;
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: rgba(230, 240, 255, 0.9);
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  position: relative;
+  font-family: inherit;
 }
-.pepper-unit-select select {
-  flex: 1;
-  background: rgba(255, 255, 255, 0.95);
+.pepper-scope-trigger:hover {
+  border-color: #FEA802;
+}
+.pepper-scope-trigger::after {
+  content: "▾";
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  transform: translateY(-50%);
   color: #012342;
-  border: 1px solid rgba(254, 168, 2, 0.45);
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-weight: 600;
-  font-size: 12.5px;
+  font-size: 14px;
+  pointer-events: none;
 }
+.pepper-scope-trigger[aria-expanded="true"]::after { content: "▴"; }
+.pepper-scope-thumb {
+  width: 44px;
+  height: 34px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: 0 0 auto;
+}
+.pepper-scope-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.22;
+}
+.pepper-scope-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #012342;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pepper-scope-meta {
+  font-size: 11.5px;
+  color: #535c67;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pepper-scope-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  background: #ffffff;
+  color: #17202b;
+  border: 1px solid #ddd6ca;
+  border-radius: 10px;
+  box-shadow: 0 18px 42px rgba(0, 14, 30, 0.45);
+  overflow: hidden;
+}
+.pepper-scope-popover[hidden] { display: none; }
+.pepper-scope-options {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pepper-scope-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.pepper-scope-option:hover,
+.pepper-scope-option.is-active {
+  background: #f7f4ee;
+  border-color: #FEA802;
+}
+.pepper-scope-option-thumb {
+  width: 48px;
+  height: 36px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: 0 0 auto;
+}
+.pepper-scope-option-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+.pepper-scope-option-body strong { font-size: 13px; color: #012342; }
+.pepper-scope-option-body span { font-size: 11.5px; color: #535c67; }
+
 .pepper-chips-box {
-  padding: 6px 14px;
+  padding: 7px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
   font-size: 12px;
 }
@@ -317,6 +398,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(254, 168, 2, 0.7) rgba(255, 255, 255, 0.08);
 }
 .pepper-msg {
   max-width: 88%;
@@ -385,22 +468,22 @@
 .pepper-safety p { margin: 6px 0 0; font-size: 11.5px; color: rgba(226, 236, 248, 0.85); max-width: 360px; }
 
 @media (max-width: 720px) {
-  .pepper-fab { width: 66px; height: 66px; }
+  .pepper-fab { width: 64px; height: 64px; }
   .pepper-drawer {
     right: 10px;
-    bottom: 92px;
+    bottom: 84px;
     width: calc(100vw - 20px);
-    height: min(560px, calc(100vh - 110px));
+    height: min(560px, calc(100vh - 102px));
   }
-  .pepper-body { grid-template-columns: 1fr; grid-template-rows: 145px 1fr; }
+  .pepper-body { grid-template-columns: 1fr; grid-template-rows: 132px 1fr; }
   .pepper-stage {
     flex-direction: row;
     border-right: 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-    padding: 10px 14px;
+    padding: 8px 14px;
     justify-content: flex-start;
   }
-  .pepper-avatar-frame { width: 92px; height: 122px; flex: 0 0 auto; }
+  .pepper-avatar-frame { width: 84px; height: 112px; flex: 0 0 auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {

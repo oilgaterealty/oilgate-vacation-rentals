@@ -10,7 +10,7 @@ export function detectIntent(message = '') {
   if (/park/.test(m)) return 'parking';
   if (/pet|dog|cat\b/.test(m)) return 'pets';
   if (/check.?in|check.?out|arrival/.test(m)) return 'checkin';
-  if (/rule|quiet|smok|parties|visitors/.test(m)) return 'rules';
+  if (/rule|quiet|smok|weed|cannabis|marijuana|vap(?:e|ing)|tobacco|cigar|parties|visitors/.test(m)) return 'rules';
   if (/amenit|wifi|wi-fi|kitchen|laundry|bedroom/.test(m)) return 'amenities';
   return null;
 }
