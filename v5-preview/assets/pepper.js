@@ -58,7 +58,8 @@ if (root) {
       <button type="button" class="pepper-fab" aria-expanded="false" aria-controls="pepper-drawer" aria-label="Chat with Pepper concierge">
         <span class="pepper-fab-sphere">
           <span class="pepper-fab-aura" aria-hidden="true"></span>
-          <img class="pepper-fab-head" src="${mediaBase}pepper-head-3d.webp" width="128" height="128" alt="Pepper 3D concierge head">
+          <img class="pepper-fab-head" src="${mediaBase}chibi_armored_helmet_v2_render.png" width="128" height="128" alt="Pepper 3D Chibi Armored Helmet concierge">
+          <canvas class="pepper-fab-canvas" data-pepper-helmet-3d aria-hidden="true"></canvas>
           <span class="pepper-fab-specular" aria-hidden="true"></span>
         </span>
         <span class="pepper-fab-badge" aria-hidden="true"></span>
@@ -160,6 +161,99 @@ if (root) {
         fab.style.setProperty('--px', '50%');
         fab.style.setProperty('--py', '35%');
       });
+    }
+
+    // Mount real-time Three.js 3D Chibi Armored Helmet v2 (.glb) inside the floating medallion
+    const helmetCanvas = root.querySelector('[data-pepper-helmet-3d]');
+    if (helmetCanvas && fab) {
+      let targetYaw = 0;
+      let targetPitch = 0;
+      if (!reducedMotion) {
+        window.addEventListener('pointermove', (e) => {
+          const rect = fab.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const dx = Math.max(-1, Math.min(1, (e.clientX - cx) / Math.max(260, window.innerWidth * 0.45)));
+          const dy = Math.max(-1, Math.min(1, (e.clientY - cy) / Math.max(260, window.innerHeight * 0.45)));
+          targetYaw = dx * 0.55;
+          targetPitch = dy * 0.32;
+        }, { passive: true });
+      }
+      (async () => {
+        try {
+          const [THREE, { GLTFLoader }] = await Promise.all([
+            import('https://esm.sh/three@0.170.0'),
+            import('https://esm.sh/three@0.170.0/examples/jsm/loaders/GLTFLoader.js'),
+          ]);
+          const renderer = new THREE.WebGLRenderer({
+            canvas: helmetCanvas,
+            alpha: true,
+            antialias: true,
+            powerPreference: 'high-performance',
+          });
+          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+          renderer.setSize(78, 78, false);
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.18;
+
+          const scene = new THREE.Scene();
+          const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
+          camera.position.set(0, 0.08, 3.05);
+
+          scene.add(new THREE.HemisphereLight(0xdbeafe, 0x0b172a, 1.35));
+          const keyLight = new THREE.DirectionalLight(0xffffff, 2.3);
+          keyLight.position.set(2.4, 3.2, 3.5);
+          scene.add(keyLight);
+          const rimLight = new THREE.DirectionalLight(0xfea802, 1.75);
+          rimLight.position.set(-2.6, 1.8, -2.0);
+          scene.add(rimLight);
+          const fillLight = new THREE.DirectionalLight(0x38bdf8, 0.85);
+          fillLight.position.set(-1.5, -1.2, 2.2);
+          scene.add(fillLight);
+
+          const pivot = new THREE.Group();
+          scene.add(pivot);
+
+          const loader = new GLTFLoader();
+          const gltf = await loader.loadAsync(`${mediaBase}chibi_armored_helmet_v2.glb`);
+          const model = gltf.scene;
+          const box = new THREE.Box3().setFromObject(model);
+          const size = box.getSize(new THREE.Vector3());
+          const center = box.getCenter(new THREE.Vector3());
+          const maxDim = Math.max(size.x, size.y, size.z) || 1;
+          const scale = 1.52 / maxDim;
+          model.scale.setScalar(scale);
+          model.position.set(-center.x * scale, -center.y * scale - 0.02, -center.z * scale);
+          pivot.add(model);
+
+          let curYaw = -0.18;
+          let curPitch = 0.04;
+          pivot.rotation.set(curPitch, curYaw, 0);
+          renderer.render(scene, camera);
+          fab.classList.add('has-3d');
+          fab.setAttribute('data-helmet-3d', 'loaded');
+
+          if (!reducedMotion) {
+            const start = performance.now();
+            const tick = (now) => {
+              const t = (now - start) * 0.001;
+              const idleYaw = Math.sin(t * 0.9) * 0.22;
+              const idleY = Math.sin(t * 1.6) * 0.035;
+              curYaw += (targetYaw + idleYaw - curYaw) * 0.08;
+              curPitch += (targetPitch - curPitch) * 0.08;
+              pivot.rotation.y = curYaw;
+              pivot.rotation.x = curPitch;
+              pivot.position.y = idleY;
+              renderer.render(scene, camera);
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }
+        } catch {
+          // Graceful fallback: chibi_armored_helmet_v2_render.png poster stays visible
+        }
+      })();
     }
 
     // Populate properties
