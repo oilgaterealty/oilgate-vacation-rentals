@@ -396,45 +396,139 @@ if (root) {
       handleUserText(val);
     });
 
-    // Dictation: browser speech-to-text (Chrome, Edge, Safari). Hidden where unsupported.
+    // Dictation: free, open-source OpenAI Whisper running entirely in the guest's browser
+    // (transformers.js, WebGPU when available, otherwise WASM). Audio never leaves the device.
+    // Falls back to the browser's built-in speech recognition if Whisper can't run.
     const mic = root.querySelector('.pepper-mic');
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (mic && Recognition) {
-      mic.hidden = false;
-      let rec = null;
-      const stop = () => {
-        mic.classList.remove('is-listening');
-        mic.setAttribute('aria-pressed', 'false');
-        input.placeholder = 'Say hi or ask about units, beds, parking, nearby spots...';
-        rec = null;
+    const PLACEHOLDER = input.placeholder;
+    const WHISPER_LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+    const WHISPER_MODEL = 'onnx-community/whisper-base.en';
+    const NativeRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const canRecord = !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && (window.AudioContext || window.webkitAudioContext));
+    let whisperPromise = null;
+    const loadWhisper = () => {
+      if (!whisperPromise) {
+        whisperPromise = (async () => {
+          const { pipeline } = await import(WHISPER_LIB);
+          let webgpu = false;
+          try { webgpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { webgpu = false; }
+          return pipeline('automatic-speech-recognition', WHISPER_MODEL, webgpu
+            ? { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' } }
+            : { device: 'wasm', dtype: 'q8' });
+        })();
+        whisperPromise.catch(() => { whisperPromise = null; });
+      }
+      return whisperPromise;
+    };
+    const setMic = (state) => {
+      mic.classList.toggle('is-listening', state === 'listening');
+      mic.classList.toggle('is-busy', state === 'busy');
+      mic.setAttribute('aria-pressed', state === 'listening' ? 'true' : 'false');
+      mic.setAttribute('aria-label', state === 'listening' ? 'Stop and send' : 'Speak your question');
+      input.placeholder = state === 'listening' ? 'Listening... tap the mic again when done'
+        : state === 'busy' ? 'Transcribing...' : PLACEHOLDER;
+    };
+    const sendSpoken = (text) => {
+      const t = String(text || '').replace(/\s+/g, ' ').trim();
+      if (t && !/^\[.*\]$|^\(.*\)$/.test(t)) handleUserText(t);
+    };
+
+    // Fallback: browser speech recognition (Chrome, Edge, Safari).
+    let nativeRec = null;
+    const nativeDictate = () => {
+      if (nativeRec) { nativeRec.stop(); return; }
+      nativeRec = new NativeRecognition();
+      nativeRec.lang = 'en-US';
+      nativeRec.interimResults = true;
+      let finalText = '';
+      nativeRec.onresult = (e) => {
+        let interim = '';
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const t = e.results[i][0].transcript;
+          if (e.results[i].isFinal) finalText += t; else interim += t;
+        }
+        input.value = (finalText + interim).trim();
       };
-      mic.addEventListener('click', () => {
-        if (rec) { rec.stop(); return; }
-        rec = new Recognition();
-        rec.lang = 'en-US';
-        rec.interimResults = true;
-        rec.maxAlternatives = 1;
-        let finalText = '';
-        rec.onresult = (e) => {
-          let interim = '';
-          for (let i = e.resultIndex; i < e.results.length; i++) {
-            const t = e.results[i][0].transcript;
-            if (e.results[i].isFinal) finalText += t; else interim += t;
-          }
-          input.value = (finalText + interim).trim();
-        };
-        rec.onerror = () => { stop(); };
-        rec.onend = () => {
-          const text = input.value.trim();
-          stop();
-          if (finalText.trim() && text) { input.value = ''; handleUserText(text); }
-        };
-        mic.classList.add('is-listening');
-        mic.setAttribute('aria-pressed', 'true');
-        input.value = '';
-        input.placeholder = 'Listening... ask your question';
-        try { rec.start(); } catch { stop(); }
-      });
+      nativeRec.onerror = () => { nativeRec = null; setMic('idle'); };
+      nativeRec.onend = () => { nativeRec = null; setMic('idle'); input.value = ''; sendSpoken(finalText); };
+      setMic('listening');
+      input.value = '';
+      try { nativeRec.start(); } catch { nativeRec = null; setMic('idle'); }
+    };
+
+    // Whisper path: record, auto-stop after a pause (or 30 s), transcribe locally.
+    let recording = null;
+    const stopRecording = () => { if (recording && recording.recorder.state !== 'inactive') recording.recorder.stop(); };
+    const whisperDictate = async () => {
+      if (recording) { stopRecording(); return; }
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      } catch {
+        if (NativeRecognition) nativeDictate();
+        else addNote('Microphone access was blocked. Allow the mic in your browser to use dictation.');
+        return;
+      }
+      loadWhisper(); // start the one-time model download while the guest talks
+      const recorder = new MediaRecorder(stream);
+      const chunks = [];
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const meterCtx = new Ctx();
+      const analyser = meterCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      meterCtx.createMediaStreamSource(stream).connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      let heard = false, quietSince = performance.now();
+      const started = performance.now();
+      recording = { recorder };
+      const meter = setInterval(() => {
+        analyser.getByteTimeDomainData(buf);
+        let peak = 0;
+        for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+        const now = performance.now();
+        if (peak > 10) { heard = true; quietSince = now; }
+        if ((heard && now - quietSince > 1600) || now - started > 30000) stopRecording();
+      }, 100);
+      recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      recorder.onstop = async () => {
+        clearInterval(meter);
+        stream.getTracks().forEach(t => t.stop());
+        meterCtx.close().catch(() => {});
+        recording = null;
+        if (!heard || !chunks.length) { setMic('idle'); return; }
+        setMic('busy');
+        try {
+          const decodeCtx = new Ctx({ sampleRate: 16000 });
+          const audioBuf = await decodeCtx.decodeAudioData(await new Blob(chunks, { type: recorder.mimeType }).arrayBuffer());
+          decodeCtx.close().catch(() => {});
+          const audio = audioBuf.getChannelData(0);
+          if (!whisperPromise) loadWhisper();
+          let slow = setTimeout(() => { input.placeholder = 'Loading free speech model (first time only)...'; }, 1500);
+          const asr = await loadWhisper();
+          clearTimeout(slow);
+          input.placeholder = 'Transcribing...';
+          const out = await asr(audio);
+          setMic('idle');
+          sendSpoken(out?.text);
+        } catch {
+          setMic('idle');
+          addNote(NativeRecognition ? 'Dictation hit a snag. Tap the mic to try again.' : 'Dictation isn’t available in this browser. Please type your question.');
+          if (NativeRecognition) useWhisper = false;
+        }
+      };
+      recorder.start();
+      setMic('listening');
+    };
+
+    const addNote = (text) => {
+      history.push({ role: 'assistant', text, intent: 'contact' });
+      saveHistory(history);
+      renderThread();
+    };
+    let useWhisper = canRecord;
+    if (mic && (canRecord || NativeRecognition)) {
+      mic.hidden = false;
+      mic.addEventListener('click', () => (useWhisper ? whisperDictate() : nativeDictate()));
     }
 
     document.addEventListener('keydown', (e) => {
