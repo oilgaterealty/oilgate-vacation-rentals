@@ -368,9 +368,9 @@
     right: 0;
     bottom: 0;
     top: auto;
-    width: 100vw;
+    width: auto;
     min-width: 0;
-    max-width: 100vw;
+    max-width: none;
     height: 88vh;
     height: 88dvh;
     min-height: 0;
