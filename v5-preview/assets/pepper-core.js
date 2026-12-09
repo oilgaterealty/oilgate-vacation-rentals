@@ -5,7 +5,7 @@ export const TOPICS = [
   'smoking', 'cannabis', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
   'earlycheckin', 'checkin', 'parking', 'wifi', 'tv', 'kitchen', 'dishwasher', 'grill',
   'laundry', 'ac', 'bath', 'linens', 'workspace', 'piano', 'outdoor', 'accessibility',
-  'cameras', 'safety', 'trash', 'airport',
+  'cameras', 'safety', 'trash', 'airport', 'neargeneric', 'food',
   'swensons', 'highlandsq', 'downtown', 'homecourt', 'ipromise', 'sandrun', 'cvnp', 'zoo', 'stanhywet', 'blossom', 'grocery', 'cancellation', 'deposit', 'payment', 'cleaning',
 ];
 export const INTENTS = [
@@ -39,14 +39,14 @@ const MATCHERS = [
   ['cannabis', /\bweed\b|marijuana|cannabis|\b420\b|\bpot\b(?!\s*(?:and|&)\s*pans?)|\bjoints?\b|\bblunts?\b|\bbongs?\b|\bdabs?\b|\bdabbing\b|\bkush\b|\bstoned?\b|\bget\s*high\b|edibles?|\bthc\b|\bcbd\b|\bganja\b|mary\s*jane|\bdispensar/],
   ['smoking', /\bsmok(?:e|es|ed|ing|er|ers|y)?\b|cigar|\bcigs?\b|\bvap(?:e|es|ed|ing|or|es|ers?)\b|e-?cig|\bjuul|hook?ah|shisha|\bjoints?\b|\bblunts?\b|tobacco|nicotine|\bpipes?\b(?!\s*(?:burst|leak|froze))|light\s*up|ash\s*tray|swisher|backwoods/],
   ['parties', /\bpart(?:y|ies|ying)\b|\bevents?\b(?!\s*(?:in|near|around|this|nearby|going|happening|calendar))|gathering|celebrat|wedding|bachelor|birthday|get[\s-]*together|kickback|\bshower\s*party|baby\s*shower|bridal\s*shower|\bdj\b/],
-  ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night/],
+  ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|people\s*(?:visit|come\s*(?:over|by))|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night/],
   ['quiet', /quiet|noise|noisy|\bloud\b|music|speaker|late\s*night/],
   ['pets', /\bpets?\b|\bdogs?\b|\bdoggy|\bpup(?:s|py|pies)?\b|\bcats?\b|kitt(?:en|y|ies)|animal|furry|lizard|reptile|snake|gecko|iguana|bearded\s*dragon|turtle|tortoise|\bbirds?\b|parrot|parakeet|budgie|\bfish\b|hamster|gerbil|guinea\s*pig|rabbit|bunn(?:y|ies)|ferret|\brats?\b|chinchilla|hedgehog|\bpigs?\b|chickens?|\bhorses?\b|\bgoats?\b|emotional\s*support|\besa\b|\bpooch|\bk9\b|canine|feline|critter|\bbreed\b|\bleash\b|litter\s*box|crate/],
   ['children', /\bkids?\b|child|children|baby|infant|toddler|famil(?:y|ies)/],
-  ['age', /\bage\b|\bages\b|how\s*old|\b(?:18|21)\s*\+|(?:18|21)\s*(?:or\s*older|years)|minimum\s*age|under\s*(?:18|21)|underage|\bminors?\b/],
+  ['age', /\bage\b|\bages\b|how\s*old|\b(?:18|21)\s*\+|(?:18|21)\s*(?:or\s*older|years?)|minimum\s*age|under\s*(?:18|21)|underage|\bminors?\b/],
   ['occupancy', /how\s*many\s*(?:people|guests|adults|persons?)|max(?:imum)?\s*(?:guests|people|occupancy)|occupancy|capacity|sleeps?\s*how\s*many|fit\s*\d|\d+\s*(?:people|guests|adults)/],
-  ['earlycheckin', /check.?in\s*(?:at|by|around|before)\s*(?:noon|\d{1,2}(?::\d\d)?\s*am|(?:12|1|2)(?::\d\d)?\s*(?:pm)?\b)|check.?out\s*(?:at|by|around)\s*(?:noon|(?:12|1|2|3|4)(?::\d\d)?\s*pm)|early\s*(?:check|arriv)|late\s*check.?out|check\s*out\s*late|check\s*in\s*early|arrive\s*early|leave\s*late|stay\s*later|drop\s*(?:off\s*)?(?:my\s*)?(?:bags|luggage)|luggage/],
-  ['checkin', /check.?in|check.?out|door\s*code|\bcode\b|smart\s*(?:lock|entry|home)|\block\b|\bkeys?\b|arriv|depart|leave\s*by/],
+  ['earlycheckin', /check.?in\s*(?:at|by|around|before)\s*(?:noon|\d{1,2}(?::\d\d)?\s*am|(?:12|1|2)(?::\d\d)?\s*(?:pm)?\b)|check.?out\s*(?:at|by|around)\s*(?:noon|(?:12|1|2|3|4)(?::\d\d)?\s*pm)|early\s*(?:check|arriv)|late\s*check.?out|check\s*out\s*late|check\s*in\s*early|arrive\s*early|leave\s*late|stay\s*later|drop\s*(?:off\s*)?(?:my\s*|our\s*)?(?:bags|luggage)|luggage/],
+  ['checkin', /check.?in|check.?out|door\s*code|\bcode\b|smart\s*(?:lock|entry|home)|\block\b|\bkeys?\b|arriv|depart|leave\s*by|(?:have|need)\s*to\s*(?:leave|be\s*out)|how\s*(?:do|will|can)\s*(?:i|we)\s*get\s*in(?:side)?\s*$|get\s*into\s*the\s*(?:house|unit|home|place)/],
   ['parking', /park(?:ing)?\b|driveway|garage|\bcars?\b|vehicle|\btruck\b|\brv\b|\btow(?:ed|ing)?\b/],
   ['wifi', /wi-?fi|internet|wireless|password|network/],
   ['tv', /\btvs?\b|television|cable|\bppv\b|pay.?per.?view|netflix|stream|fire\s*tv|roku|hulu/],
@@ -57,15 +57,17 @@ const MATCHERS = [
   ['ac', /air\s*condition|\ba\/?c\b|\bheat(?:ing|er)?\b|thermostat|\bfans?\b|\bcold\b|\bhot\b(?!\s*tub)|temperature/],
   ['bath', /hot\s*tub|jacuzzi|\bspa\b|bath\s*tub|\btub\b|\bbath\b|shower|bathroom|toilet/],
   ['linens', /towel|linen|sheets|blanket|pillow|toiletr|shampoo|soap|hair\s*dryer|essentials/],
-  ['workspace', /\bdesk|workspace|work\s*from|remote\s*work|office|laptop|zoom/],
+  ['workspace', /\bdesk|workspace|work\s*from|remote\s*work|work\s*remotely|office|laptop|zoom/],
   ['piano', /piano/],
   ['outdoor', /\bdeck\b|\byard\b|backyard|patio|outdoor|outside\s*space|porch/],
   ['accessibility', /wheelchair|accessib|\bstairs?\b|steps?\b|disab|mobility|elevator/],
   ['trash', /trash|garbage|recycl|rubbish|\bbins?\b/],
+  ['availability', /soonest|earliest|next\s*(?:available|opening|open\s*(?:date|night|day)?)|when\s*(?:can|could)\s*(?:i|we)\s*(?:come|stay|book|check\s*in)|\bavailab|\bvacan|tonight|tomorrow\s*night|this\s*weekend|next\s*weekend|last[\s-]*minute|any\s*openings?|booked\s*up|open\s*dates?|free\s*dates?|\bdates\b/],
   ['airport', /airport|\bfly(?:ing)?\s*in|\bflight|\bcak\b|\bcle\b|hopkins/],
   ['cancellation', /cancel|refund|change\s*(?:my\s*)?(?:dates|reservation)/],
   ['deposit', /deposit|pre-?auth|\bhold\b/],
   ['payment', /when\s*(?:do\s*i|should\s*i)\s*pay|pay(?:ment)?\s*(?:schedule|plan|due)|pay\s*in\s*full|upfront|up\s*front/],
+  ['food', /restaurant|where\s*(?:to|should\s*we|can\s*we)\s*eat|\bfood\b|\bdinner\b|\blunch\b|breakfast|brunch|\bpizza|\bburgers?\b|\bbars?\b(?!\s*of\s*soap)|coffee\s*shop|\bcafe|takeout|take[\s-]*out|delivery|doordash|uber\s*eats|chili'?s|mcdonald|wendy'?s|taco\s*bell|chipotle|starbucks|dunkin|applebee|olive\s*garden|denny'?s|ihop|subway\b|kfc|burger\s*king|panera/],
   ['cleaning', /clean(?:ing)?\s*fee|extra\s*fee|hidden\s*fee|\bchores?\b|no\s*cleaning|clean\s*up/],
 ];
 
@@ -102,17 +104,18 @@ export function detectIntent(message = '') {
   if (topics.includes('cannabis') && topics.includes('smoking')) topics.splice(topics.indexOf('smoking'), 1);
   if (topics.includes('earlycheckin') && topics.includes('checkin')) topics.splice(topics.indexOf('checkin'), 1);
   if (!topics.length) topics.push(...fuzzyTopics(m));
+  if (!topics.length && /how\s*(?:far|close|long)|closest|nearest|walking\s*distance|drive\s*to|minutes?\s*(?:from|to)|\bmiles?\s*(?:from|to|away)/.test(m)) topics.push('neargeneric');
   if (topics.length) return topics.slice(0, MAX_TOPICS).join('+');
   if (/\brules?\b|policies|\bpolicy\b|what'?s\s*(?:not\s*)?allowed|what\s*can'?t\s*(?:i|we)/.test(m)) return 'rules';
 
   if (/nearby|\bnear\b|close\s*to|around\s*(?:here|there|the)|swenson|highland\s*square|lebron|i\s*promise|home\s*court|blossom|restaurant|things\s*to\s*do|attraction|downtown|sand\s*run|where\s*(?:to|should\s*we)\s*eat|location|neighborhood/.test(m)) return 'nearby';
-  if (/how\s*(?:do\s*i|to|can\s*i)\s*(?:book|reserve)|booking\s*process|direct\s*book|\breserve\b|\bbook\b/.test(m)) return 'booking';
+  if (/how\s*(?:do\s*i|to|can\s*i)\s*(?:book|reserve)|booking\s*process|get\s*started|make\s*a\s*reservation|direct\s*book|\breserve\b|\bbook\b/.test(m)) return 'booking';
   if (/bed(?:rooms?|s)?\b|queen|full\s*bed|double|sleep|how\s*many\s*rooms/.test(m)) return 'beds';
   if (/price|cost|total|\btax|\bfees?\b|\brates?\b|\$|dollar|usd|cheap|nightly|how\s*much/.test(m)) return 'price';
   if (/availab|\bdates?\b|vacan|\bopen\b|free\s*(?:on|this|next)/.test(m)) return 'availability';
   if (/amenit|what'?s\s*included|what\s*does\s*it\s*have|features/.test(m)) return 'amenities';
   if (/penthouse|which\s*(?:unit|home|place)|tell\s*me\s*about|\bunits?\b|\bhomes?\b|rentals|compare|difference|parkgate|oakdale/.test(m)) return 'units';
-  if (/contact|email|phone|number|\bcall\b|reach|\bhost\b|owner|manager/.test(m)) return 'contact';
+  if (/contact|email|phone|number|\bcall\b|talk\s*to\s*(?:a|someone|somebody|the)|speak\s*(?:to|with)|real\s*person|\bhuman\b|reach|\bhost\b|owner|manager/.test(m)) return 'contact';
   return null;
 }
 
@@ -244,7 +247,7 @@ function single(knowledge, propertyId, intent, live, seed = 0) {
       'Choose your stay, check-in/check-out dates, and guests in the booking box and click Reserve to see your exact live total. And remember: no cleaning fees, ever (unless house rules are broken).';
   }
   if (intent === 'availability') {
-    return live?.availabilityText ||
+    return live?.availabilityText || pick(common.availability, seed) ||
       'Pick your check-in and check-out dates above and click Reserve to view live open dates right away. Dates are never held by chat.';
   }
   if (all && allText) return pick(allText, seed);

@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-09e",
+  "version": "2026-12-09f",
   "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file.",
   "common": {
     "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
@@ -73,6 +73,18 @@
     "identity": [
       "I'm Pepper, the Oilgate Vacation Rentals concierge. I'm a virtual assistant that answers from our public listing details. For anything I can't answer, the host is at oilgaterealty@gmail.com.",
       "I'm Pepper, a virtual concierge for our three Akron homes. Ask me about house rules, amenities, check-in, parking, or nearby spots."
+    ],
+    "neargeneric": [
+      "I don't have an exact distance for that one. Our homes are in West Akron, a few minutes from Highland Square and W. Market St, so most everyday spots are a short drive away. Your maps app will give the exact time from the home you book.",
+      "I can't give a verified distance for that spot. Our homes are in West Akron near Highland Square, and most of Akron is within about 15 minutes by car. Check your maps app for exact times."
+    ],
+    "food": [
+      "Food is easy here! Our homes are a few minutes from Highland Square and W. Market St, which are packed with restaurants, bars, coffee shops and fast food, and Akron's famous Swenson's (40 S. Hawkins Ave) is about 5 to 10 minutes away. Delivery apps cover all three homes. For a specific restaurant, your maps app will show the closest one.",
+      "You're close to plenty of food. Highland Square and W. Market St have restaurants, bars and coffee spots a few minutes away, chain restaurants are a short drive, and every home has a full kitchen if you'd rather cook. For a specific place, check your maps app for the nearest location."
+    ],
+    "availability": [
+      "Open dates change daily, so the quickest way to see the soonest stay is the Find your dates box: pick check-in and check-out, choose your home, and click Reserve to see live availability. Dates are never held by chat.",
+      "To find the next open dates, choose your stay and dates in the booking box above and click Reserve. You'll see live availability right away. Dates are never held by chat."
     ]
   },
   "properties": {
