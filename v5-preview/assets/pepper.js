@@ -4,7 +4,7 @@ import {
   detectPropertyMention,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js?v=20261209g';
+} from './pepper-core.js?v=20261209h';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -12,7 +12,7 @@ const SESSION_KEY = 'ovr-pepper-session-v5';
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209g', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209h', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
 
@@ -375,7 +375,10 @@ if (root) {
 
       const cleaned = sanitizeHistory(history.slice(0, -1));
       const intent = detectIntentWithHistory(text, cleaned);
-      const reply = safeReply(answer(knowledge, propId, intent, null, text));
+      let reply = safeReply(answer(knowledge, propId, intent, null, text));
+      // Never repeat the exact same canned line back to back.
+      const lastReply = [...history].reverse().find(h => h.role === 'assistant')?.text;
+      for (let n = 1; reply === lastReply && n < 6; n++) reply = safeReply(answer(knowledge, propId, intent, null, `${text}#${n}`));
 
       // Let the thinking state show for a beat so guests see Pepper working.
       await new Promise(r => setTimeout(r, reducedMotion ? 20 : 1100));
