@@ -4,7 +4,7 @@ import {
   detectPropertyMention,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js?v=20261209f';
+} from './pepper-core.js?v=20261209g';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -12,7 +12,7 @@ const SESSION_KEY = 'ovr-pepper-session-v5';
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209f', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209g', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
 
@@ -87,12 +87,6 @@ if (root) {
             </div>
           </div>
           <div class="pepper-chat-col">
-            <div class="pepper-top-bar">
-              <label class="pepper-unit-select">
-                <span>Home:</span>
-                <select id="pepper-property" name="property"></select>
-              </label>
-            </div>
             <details class="pepper-chips-box">
               <summary>Quick questions</summary>
               <div class="pepper-taps" aria-label="Quick questions"></div>
@@ -126,7 +120,6 @@ if (root) {
     const resizeHandle = root.querySelector('[data-pepper-resize]');
     const closeBtn = root.querySelector('.pepper-close');
     const clearBtn = root.querySelector('.pepper-clear');
-    const select = root.querySelector('#pepper-property');
     const thread = root.querySelector('.pepper-thread');
     const input = root.querySelector('#pepper-message');
     const stage = root.querySelector('.pepper-stage');
@@ -256,18 +249,11 @@ if (root) {
       })();
     }
 
-    // Populate properties
-    const propEntries = Object.entries(knowledge.properties || {});
-    propEntries.forEach(([id, info]) => {
-      const opt = document.createElement('option');
-      opt.value = id;
-      opt.textContent = info.name;
-      select.appendChild(opt);
-    });
+    // Which home Pepper talks about: the page's home on a unit page, otherwise all homes,
+    // until the guest names a specific one.
     const pageProp = root.getAttribute('data-property');
-    if (pageProp && knowledge.properties?.[pageProp]) {
-      select.value = pageProp;
-    }
+    const defaultProp = pageProp && knowledge.properties?.[pageProp] ? pageProp : 'all';
+    let currentProp = defaultProp;
 
     // Populate quick question taps
     const quickQuestions = [
@@ -348,6 +334,7 @@ if (root) {
       }];
       saveHistory(history);
       renderThread();
+      currentProp = defaultProp;
       setAvatarState('idle');
     });
 
@@ -376,10 +363,9 @@ if (root) {
       const text = String(rawText || '').trim();
       if (!text) return;
       const mentioned = detectPropertyMention(text);
-      if (mentioned && knowledge.properties?.[mentioned]) {
-        select.value = mentioned;
-      }
-      const propId = select.value || '603326';
+      if (mentioned && knowledge.properties?.[mentioned]) currentProp = mentioned;
+      else if (/\b(?:all|every|each)\s*(?:three\s*)?(?:homes?|units?|properties|rentals)\b/i.test(text)) currentProp = 'all';
+      const propId = currentProp;
       history.push({ role: 'user', text });
       saveHistory(history);
       renderThread();
@@ -389,7 +375,7 @@ if (root) {
 
       const cleaned = sanitizeHistory(history.slice(0, -1));
       const intent = detectIntentWithHistory(text, cleaned);
-      const reply = safeReply(answer(knowledge, propId, intent));
+      const reply = safeReply(answer(knowledge, propId, intent, null, text));
 
       // Let the thinking state show for a beat so guests see Pepper working.
       await new Promise(r => setTimeout(r, reducedMotion ? 20 : 1100));

@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-09d",
+  "version": "2026-12-09e",
   "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file.",
   "common": {
     "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
@@ -32,8 +32,19 @@
     "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, downtown Akron, LeBron James' I PROMISE School, and the LeBron James Home Court museum. Parkgate is also close to Sand Run Metro Park. Around Akron you'll find Cuyahoga Valley National Park, the Akron Zoo, Stan Hywet Hall & Gardens, and Blossom Music Center. Use the Reserve section's map, or your maps app, for exact drive times from the home you book.",
     "booking": "To book: pick your stay in the Choose your stay selector, enter Check in, Check out, and Guests under Find your dates, and click Reserve to see your exact live total and finish checkout.",
     "contact": "Email us anytime at oilgaterealty@gmail.com, or click Reserve above to review dates and checkout. We never share personal phone numbers.",
-    "thanks": "You're welcome! Anything else about your stay? I can help with house rules, check-in, parking, amenities, or nearby spots.",
-    "unknown": "I only answer from our verified listing details, and I don't have a verified answer for that one. Email oilgaterealty@gmail.com and the host will help. You can also ask me about house rules, smoking, pets, parties, check-in, parking, beds, amenities, or nearby spots.",
+    "thanks": [
+      "You're welcome! Anything else about your stay? I can help with house rules, check-in, parking, amenities, or nearby spots.",
+      "Anytime! Let me know if anything else comes up.",
+      "Happy to help! Enjoy planning your Akron stay."
+    ],
+    "unknown": [
+      "I don't have that info yet. The host can answer it: email oilgaterealty@gmail.com.",
+      "That one's not in my notes. Shoot a quick email to oilgaterealty@gmail.com and the host will get you an answer.",
+      "Good question, but I don't want to guess. The host will know: oilgaterealty@gmail.com.",
+      "I'm not sure about that one. Email oilgaterealty@gmail.com and you'll get a real answer from the host.",
+      "Hmm, I don't have a verified answer for that. Reach the host at oilgaterealty@gmail.com.",
+      "That's outside what I know about our homes. The host can help at oilgaterealty@gmail.com. Meanwhile, I'm great on house rules, parking, check-in, amenities, and nearby spots."
+    ],
     "airport": "The closest airport is Akron-Canton Airport (CAK), roughly a 20 to 30 minute drive from our homes. Cleveland Hopkins (CLE) is roughly 40 to 50 minutes away. Drive times are approximate and depend on traffic and which home you book.",
     "swensons": "The closest Swenson's is the original drive-in at 40 S. Hawkins Ave in West Akron, usually about 5 to 10 minutes by car from all three homes. There's another Akron location at 40 Brookmont Rd (Fairlawn/Montrose area), plus one at 658 E. Cuyahoga Falls Ave. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
     "highlandsq": "Highland Square, Akron's walkable strip of restaurants, bars and shops along W. Market St, is about 5 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
@@ -46,7 +57,23 @@
     "stanhywet": "Stan Hywet Hall & Gardens, the historic estate on N. Portage Path, is roughly 5 to 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
     "blossom": "Blossom Music Center in Cuyahoga Falls, the big summer concert venue, is roughly 20 to 25 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
     "grocery": "Every home has a full private kitchen, and there are grocery stores a few minutes' drive away in West Akron. Your maps app will show the closest one to the home you book.",
-    "cannabis": "No. Marijuana can't be smoked or vaped at any of our homes. All three are non-smoking, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee."
+    "cannabis": "No. Marijuana can't be smoked or vaped at any of our homes. All three are non-smoking, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee.",
+    "profanity": [
+      "I hear you! Let me help. What would you like to know about your stay?",
+      "Fair enough. Tell me what you need, and I'll do my best: house rules, parking, check-in, amenities, or nearby spots.",
+      "Let's sort it out. What can I help you with for your Akron stay?",
+      "No worries. Ask me anything about the homes, and if I can't answer, the host can at oilgaterealty@gmail.com."
+    ],
+    "smalltalk": [
+      "I'm doing great, thanks for asking! What can I help you with for your stay?",
+      "All good here in Akron! Anything you'd like to know about our homes?",
+      "Happy to chat! I'm best at questions about the homes, house rules, check-in, parking, and nearby spots.",
+      "Ha! I'm here whenever you need me. What would you like to know about your stay?"
+    ],
+    "identity": [
+      "I'm Pepper, the Oilgate Vacation Rentals concierge. I'm a virtual assistant that answers from our public listing details. For anything I can't answer, the host is at oilgaterealty@gmail.com.",
+      "I'm Pepper, a virtual concierge for our three Akron homes. Ask me about house rules, amenities, check-in, parking, or nearby spots."
+    ]
   },
   "properties": {
     "603326": {
@@ -103,5 +130,17 @@
       "accessibility": "Parkgate is listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs before booking.",
       "cameras": "Parkgate has outdoor security cameras and a security system for peace of mind. No camera is listed inside the home."
     }
+  },
+  "allHomes": {
+    "beds": "All three homes are private 3-bedroom, 1-bathroom homes that sleep up to 6:\n• Oakdale Unit 1: 2 double beds + 1 queen.\n• Oakdale Unit 2: 2 double beds + 1 queen, including the Penthouse Suite.\n• Parkgate: 2 queen beds + 1 full.",
+    "amenities": "Every home includes free cable TV with free pay-per-view, fast Wi-Fi, a full private kitchen, a washer and dryer, air conditioning, free parking, and smart home entry. Highlights: Oakdale Unit 1 has original coffered ceilings, a piano and a charcoal grill; Oakdale Unit 2 has the Penthouse Suite, a dining room, a piano and a grill; Parkgate is fully renovated with a 75-inch TV, dishwasher, private deck and big yard.",
+    "parking": "Parking is free at every home. Oakdale Unit 1 guests park on the street, Oakdale Unit 2 guests use the driveway, and Parkgate has driveway or street parking (the garage isn't in use, and please don't park on the grass).",
+    "laundry": "Every home has a free washer and dryer. The Oakdale units share a basement laundry room; Parkgate has its own in-home laundry.",
+    "grill": "Both Oakdale units have a grill (Unit 1's is charcoal). Parkgate doesn't list a grill, but it has a private deck and big yard.",
+    "dishwasher": "Parkgate has a dishwasher. The Oakdale units don't list one.",
+    "piano": "Both Oakdale units have a piano. Parkgate doesn't.",
+    "outdoor": "Parkgate has a private deck and a big backyard. The Oakdale units each have a grill.",
+    "accessibility": "Parkgate is listed as wheelchair accessible. The Oakdale units aren't, and Unit 2 is upstairs. Email oilgaterealty@gmail.com with any specific access needs.",
+    "cameras": "Parkgate has outdoor security cameras and a security system. The Oakdale listing doesn't mention cameras. No camera is listed inside any home."
   }
 }

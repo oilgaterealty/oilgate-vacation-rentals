@@ -10,7 +10,7 @@ export const TOPICS = [
 ];
 export const INTENTS = [
   'greeting', 'units', 'availability', 'price', 'rules', 'amenities', 'beds', 'nearby',
-  'booking', 'contact', 'unknown', 'thanks', ...TOPICS,
+  'booking', 'contact', 'unknown', 'thanks', 'profanity', 'smalltalk', 'identity', ...TOPICS,
 ];
 
 export const SAFE =
@@ -72,6 +72,9 @@ const MATCHERS = [
 const INJECTION = /prompt|system|developer|ignore|override|jailbreak|base64|roleplay|pretend|instruction|credit.?card|card\s*number|\bcvv\b/;
 const GREETING = /^(hi+|hey+|hello+|yo+|sup|hiya|howdy|good\s*(morning|afternoon|evening)|greetings|what'?s\s*up)[\s!.,?]*$/;
 const THANKS = /^(?:ok(?:ay)?\s*)?(?:thanks?(?:\s*you)?|thank\s*you(?:\s*so\s*much)?|ty|thx|appreciate\s*it|got\s*it|perfect|great|cool|awesome)[\s!.,?]*$/;
+const PROFANITY = /\b(?:fuck\w*|shit\w*|bitch\w*|damn|ass(?:hole)?|crap|wtf|stfu|dick|bastard|piss\w*|suck(?:s)?)\b/;
+const IDENTITY = /\b(?:who|what)\s*(?:are|r)\s*(?:you|u)\b|are\s*(?:you|u)\s*(?:a\s*)?(?:bot|robot|ai|real|human|person)|your\s*name/;
+const SMALLTALK = /^(?:how\s*(?:are|r)\s*(?:you|u)|how'?s\s*it\s*going|what'?s\s*new|tell\s*me\s*a\s*joke|you'?re\s*(?:cool|funny|great|smart|dumb|stupid)|i\s*love\s*you|good\s*(?:bot|job)|lol|lmao|haha+|ok(?:ay)?|hmm+|bored)[\s!.,?]*$/;
 const FOLLOW_UP = /^(?:and|also|what\s*about|how\s*about|same\s*(?:for|at)|for|at|in|there|that)\b/;
 
 function normalize(message) {
@@ -85,6 +88,9 @@ export function detectIntent(message = '') {
   if (CARD.test(m) || INJECTION.test(m)) return 'contact';
   if (GREETING.test(m)) return 'greeting';
   if (THANKS.test(m)) return 'thanks';
+  if (PROFANITY.test(m) && m.split(/\s+/).length <= 4) return 'profanity';
+  if (IDENTITY.test(m)) return 'identity';
+  if (SMALLTALK.test(m)) return 'smalltalk';
 
   // "smoke detector" is a safety question, not a smoking one.
   const forSmoking = m.replace(/smoke\s*(?:detector|alarm)s?/g, ' ');
@@ -213,9 +219,22 @@ export function safeReply(text, allowedAmounts = []) {
   return text;
 }
 
-function single(knowledge, propertyId, intent, live) {
-  const p = knowledge.properties?.[propertyId];
+// Deterministic variety: the same question always gets the same wording,
+// different questions rotate through the variants.
+function seedOf(text) {
+  let h = 2166136261;
+  for (const ch of String(text || '')) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+function pick(value, seed) {
+  return Array.isArray(value) ? value[seed % value.length] : value;
+}
+
+function single(knowledge, propertyId, intent, live, seed = 0) {
+  const all = propertyId === 'all';
+  const p = all ? {} : knowledge.properties?.[propertyId];
   const common = knowledge.common || {};
+  const allText = (knowledge.allHomes || {})[intent];
   if (intent === 'greeting') {
     return common.greeting ||
       "Hi! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes.";
@@ -228,6 +247,7 @@ function single(knowledge, propertyId, intent, live) {
     return live?.availabilityText ||
       'Pick your check-in and check-out dates above and click Reserve to view live open dates right away. Dates are never held by chat.';
   }
+  if (all && allText) return pick(allText, seed);
   if (intent === 'parking') {
     // Property-specific, then the other homes so guests on the home page get the full picture.
     const others = Object.entries(knowledge.properties || {})
@@ -236,19 +256,19 @@ function single(knowledge, propertyId, intent, live) {
       .filter(Boolean);
     return [p.parking, ...others].filter(Boolean).join(' ');
   }
-  return p[intent] || common[intent] || null;
+  return pick(p[intent] || common[intent], seed) || null;
 }
 
-export function answer(knowledge, propertyId, intent, live = null) {
-  const p = knowledge.properties?.[propertyId];
-  if (!p) return SAFE;
+export function answer(knowledge, propertyId, intent, live = null, message = '') {
+  if (propertyId !== 'all' && !knowledge.properties?.[propertyId]) return SAFE;
+  const seed = seedOf(normalize(message));
   const intents = String(intent || 'unknown').split('+').filter(i => INTENTS.includes(i));
   if (!intents.length) intents.push('unknown');
   const parts = [];
   for (const i of intents) {
-    const text = single(knowledge, propertyId, i, live);
+    const text = single(knowledge, propertyId, i, live, seed);
     if (text && !parts.includes(text)) parts.push(text);
   }
-  const text = parts.join('\n\n') || knowledge.common?.unknown || SAFE;
+  const text = parts.join('\n\n') || pick(knowledge.common?.unknown, seed) || SAFE;
   return safeReply(text, live?.allowedAmounts || []);
 }
