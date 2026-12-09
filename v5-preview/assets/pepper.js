@@ -4,7 +4,7 @@ import {
   detectPropertyMention,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js?v=20261209h';
+} from './pepper-core.js?v=20261209i';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -12,7 +12,7 @@ const SESSION_KEY = 'ovr-pepper-session-v5';
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209h', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209i', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
 
@@ -317,6 +317,7 @@ if (root) {
       fab.setAttribute('aria-expanded', open ? 'true' : 'false');
       // The floating head steps aside while the chat is open; Pepper is in the panel.
       fab.classList.toggle('is-away', open);
+      root.classList.toggle('is-open', open);
       if (open) {
         setAvatarState('idle');
         renderThread();

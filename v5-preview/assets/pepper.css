@@ -355,23 +355,56 @@
 .pepper-safety summary { color: rgba(226, 236, 248, 0.75); cursor: pointer; }
 .pepper-safety p { margin: 6px 0 0; font-size: 11.5px; color: rgba(226, 236, 248, 0.85); max-width: 360px; }
 
+/* While the chat is open, drop the launcher's 3D perspective: it would otherwise make the
+   fixed panel position itself relative to the launcher and push it off-screen. */
+.pepper-root.is-open { perspective: none; }
+
+/* Mobile first: a full-width bottom sheet with nothing clipped, avatar centered. */
 @media (max-width: 720px) {
   .pepper-fab { width: 72px; height: 72px; }
   .pepper-drawer {
-    right: 10px;
-    bottom: 92px;
-    width: calc(100vw - 20px);
-    height: min(560px, calc(100vh - 110px));
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: 100vw;
+    min-width: 0;
+    max-width: 100vw;
+    height: 88vh;
+    height: 88dvh;
+    min-height: 0;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
   }
-  .pepper-body { grid-template-columns: 1fr; grid-template-rows: 145px 1fr; }
+  .pepper-resize-handle { display: none; }
+  .pepper-head { padding: 10px 12px 10px 16px; gap: 8px; }
+  .pepper-head > div:first-child { min-width: 0; }
+  .pepper-head-title { font-size: 23px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pepper-head-sub { font-size: 12px; margin-top: 1px; }
+  .pepper-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .pepper-stage {
-    flex-direction: row;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     border-right: 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-    padding: 10px 14px;
-    justify-content: flex-start;
+    padding: 8px 12px;
   }
-  .pepper-avatar-frame { width: 92px; height: 122px; flex: 0 0 auto; }
+  .pepper-avatar-frame { width: 96px; height: 128px; aspect-ratio: auto; flex: 0 0 auto; margin: 0 auto; }
+  .pepper-state-pill { font-size: 11.5px; padding: 3px 10px; }
+  .pepper-chips-box { padding: 6px 12px; }
+  .pepper-thread { padding: 10px 12px; gap: 8px; }
+  .pepper-msg { max-width: 90%; padding: 8px 11px; }
+  .pepper-form { padding: 8px 10px; }
+  .pepper-send { gap: 6px; }
+  .pepper-send input { font-size: 16px; padding: 9px 10px; }
+  .pepper-send button[type="submit"] { padding: 0 14px; }
+  .pepper-foot { padding: 6px 12px calc(8px + env(safe-area-inset-bottom)); }
 }
 
 @media (prefers-reduced-motion: reduce) {
