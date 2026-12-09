@@ -7,10 +7,54 @@ export const TOPICS = [
   'laundry', 'ac', 'bath', 'linens', 'workspace', 'piano', 'outdoor', 'accessibility',
   'cameras', 'safety', 'trash', 'cancellation', 'deposit', 'payment', 'cleaning',
 ];
+// Akron places Pepper knows drive times for (public places; times measured from each home).
+export const PLACES = [
+  ['swensons', /swenson/],
+  ['highland', /highland\s*sq/],
+  ['downtown', /downtown|lock\s*3|\bcity\s*center\b/],
+  ['ipromise', /i\s*promise|lebron'?s?\s*school/],
+  ['housethreethirty', /house\s*three\s*thirty|\b330\s*w/],
+  ['sandrun', /sand\s*run/],
+  ['blossom', /blossom/],
+  ['zoo', /\bzoo\b/],
+  ['stanhywet', /stan\s*hywet|hywet/],
+  ['uakron', /university\s*of\s*akron|\buakron\b|\bu\s*of\s*a\b|\bzips\b|\bcampus\b/],
+  ['cak', /akron.?canton\s*airport|\bcak\b|canton\s*airport/],
+  ['cle', /cleveland\s*(?:hopkins|airport)|hopkins\s*airport|\bcle\b/],
+  ['childrens', /children'?s\s*hospital|akron\s*children/],
+  ['summa', /\bsumma\b|akron\s*city\s*hospital/],
+  ['hof', /hall\s*of\s*fame|\bhof\b/],
+  ['cvnp', /cuyahoga\s*valley|national\s*park|brandywine|\bcvnp\b/],
+  ['chapelhill', /chapel\s*hill/],
+  ['summitmall', /summit\s*mall|fairlawn/],
+  ['canalpark', /canal\s*park|rubber\s*ducks|rubberducks|baseball\s*game/],
+];
+export const PLACE_INTENTS = PLACES.map(([id]) => `place_${id}`);
+const AIRPORT = /\bairports?\b|\bfly(?:ing)?\s*in(?:to)?\b|\bflights?\b/;
+const DISTANCE = /how\s*(?:far|close|long|many\s*(?:miles|minutes))|distance|\bdrive\s*(?:to|from)|\bminutes?\s*(?:to|from|away)|\bmiles?\s*(?:to|from|away)|nearest|closest|walking\s*distance|walkable/;
+
 export const INTENTS = [
   'greeting', 'units', 'availability', 'price', 'rules', 'amenities', 'beds', 'nearby',
-  'booking', 'contact', 'unknown', 'thanks', ...TOPICS,
+  'booking', 'contact', 'unknown', 'thanks', 'akron', 'rideshare', 'distance', ...TOPICS, ...PLACE_INTENTS,
 ];
+
+// Pepper's six moods, one per character state. Every reply lands in exactly one.
+//   idle        resting, nothing asked
+//   researching looking the question up (shown while she works)
+//   working     a straight verified answer
+//   building    a multi-part answer she put together (several topics, lists, drive times)
+//   waiting     the answer depends on the host, so the guest waits on an email reply
+//   stuck       no verified answer: she declines and hands off to the host
+export const STATES = ['idle', 'researching', 'working', 'building', 'waiting', 'stuck'];
+const WAITING = new Set(['earlycheckin', 'contact', 'wifi', 'safety', 'accessibility']);
+const BUILDING = new Set(['rules', 'units', 'amenities', 'nearby', 'akron', 'distance']);
+export function stateFor(intent = 'unknown') {
+  const parts = String(intent || 'unknown').split('+');
+  if (parts.includes('unknown')) return 'stuck';
+  if (parts.some(p => WAITING.has(p))) return 'waiting';
+  if (parts.length > 1 || parts.some(p => BUILDING.has(p) || p.startsWith('place_'))) return 'building';
+  return 'working';
+}
 
 export const SAFE =
   'Reach us anytime by email at oilgaterealty@gmail.com, or pick your dates and click Reserve to view live availability and checkout. We never share personal phone numbers.';
@@ -24,11 +68,11 @@ const MAX_TOPICS = 3;
 const MATCHERS = [
   ['safety', /smoke\s*(?:detector|alarm)|carbon\s*monoxide|\bco\s*detector|fire\s*extinguish|first\s*aid|emergenc|\bsafety\b|hazard|911/],
   ['cameras', /camera|\bcams?\b|record(?:ing)?\b|surveillance|security\s*system/],
-  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers)?\b|cigar|\bvap(?:e|es|ing|or)\b|e-?cig|\bweed\b|marijuana|cannabis|\b420\b|hookah|\bjoints?\b|\bblunts?\b|tobacco/],
-  ['parties', /\bpart(?:y|ies|ying)\b|\bevents?\b(?!\s*(?:in|near|around|this|nearby|going|happening|calendar))|gathering|celebrat|wedding|bachelor|birthday|get[\s-]*together|kickback|\bshower\s*party|baby\s*shower|bridal\s*shower|\bdj\b/],
-  ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night/],
+  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers)?\b|cigar|\bvap(?:e|es|ing|or)\b|e-?cig|\bweed\b|marijuana|cannabis|\b420\b|hookah|shisha|nargile|\bjoints?\b|\bblunts?\b|tobacco|\bbongs?\b|\bdab(?:s|bing)?\b|\bpens?\b(?=.*(?:vape|thc|smok))|\bjuul|\blight\s*up\b|\bpuff\b|\bnicotine\b|\bthc\b|\bkush\b|\bpot\s*(?:smok|friendly)/],
+  ['parties', /\bpart(?:y|ies|ying)\b|\bevents?\b(?!\s*(?:in|near|around|this|nearby|going|happening|calendar))|gathering|celebrat|wedding|bachelor|birthday|get[\s-]*together|kickback|\bshower\s*party|baby\s*shower|bridal\s*shower|\bdj\b|\bfrat\b|rager|bash\b|reunion|\bprom\b|quincea|graduation\s*party|super\s*bowl\s*party|watch\s*party/],
+  ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night|boyfriend|girlfriend|\bbae\b|cousins?\s*(?:over|come|visit)|family\s*(?:over|come|visit|stop)|stop\s*by|drop\s*by|guests?\s*(?:over|visit)/],
   ['quiet', /quiet|noise|noisy|\bloud\b|music|speaker|late\s*night/],
-  ['pets', /\bpets?\b|\bdogs?\b|\bcats?\b|puppy|kitten|animal|furry/],
+  ['pets', /\bpets?\b|\bdogs?\b|\bcats?\b|pupp(?:y|ies)|\bpups?\b|kitt(?:en|y|ies)|animal|furry|lizard|reptile|snake|\biguanas?\b|gecko|bearded\s*dragon|\bturtles?\b|tortoise|\bbirds?\b|parrot|parakeet|budgie|cockatiel|hamster|gerbil|guinea\s*pig|\brabbits?\b|bunn(?:y|ies)|ferret|\bfish\b|goldfish|aquarium|\bpet\s*(?:rat|mouse|mice)|chinchilla|hedgehog|tarantula|\bfrogs?\b|pot.?bellied\s*pig|\bgoats?\b|\bdoggo\b|\bpooch\b|\bpupper\b|\bk9\b|canine|feline|\besa\b|emotional\s*support|service\s*(?:dog|animal)/],
   ['children', /\bkids?\b|child|children|baby|infant|toddler|famil(?:y|ies)/],
   ['age', /\bage\b|\bages\b|how\s*old|\b(?:18|21)\s*\+|(?:18|21)\s*(?:or\s*older|years)|minimum\s*age|under\s*(?:18|21)|underage|\bminors?\b/],
   ['occupancy', /how\s*many\s*(?:people|guests|adults|persons?)|max(?:imum)?\s*(?:guests|people|occupancy)|occupancy|capacity|sleeps?\s*how\s*many|fit\s*\d|\d+\s*(?:people|guests|adults)/],
@@ -64,8 +108,44 @@ function normalize(message) {
   return String(message || '').normalize('NFKC').trim().toLowerCase().replace(/[’‘]/g, "'");
 }
 
+// Second layer: compare the question with public example questions for each topic
+// (knowledge.examples). Catches paraphrases the patterns miss, with no model and no network.
+const STOP = new Set('a an the i im i\'m we me my our us you your is are am be was were do does did can could may might will would should shall to of in on at for with and or if it its this that there here what whats how when where who which any some about from by as so just please hi hey ok okay get got have has had allowed allow let house home place unit stay property doe know tell want need like really also'.split(' '));
+const stem = w => w.replace(/'s$/, '').replace(/(?:ing|ed|es|s)$/, '') || w;
+export function tokens(text) {
+  return normalize(text).replace(/[^a-z0-9' ]+/g, ' ').split(/\s+/).filter(w => w && !STOP.has(w)).map(stem).filter(w => w.length > 1);
+}
+export function matchExamples(message, examples) {
+  if (!examples || typeof examples !== 'object') return null;
+  const q = new Set(tokens(message));
+  if (!q.size) return null;
+  let best = null;
+  for (const [topic, list] of Object.entries(examples)) {
+    if (!INTENTS.includes(topic)) continue;
+    for (const ex of list) {
+      const e = new Set(tokens(ex));
+      if (!e.size) continue;
+      let hit = 0;
+      for (const w of q) if (e.has(w)) hit++;
+      // Share of the guest's words found in the example, and of the example's words found in the question.
+      // Need at least two shared words: one word alone ("inside", "house") is too ambiguous.
+      if (hit < 2) continue;
+      const score = (hit / q.size) * 0.6 + (hit / e.size) * 0.4;
+      if (!best || score > best.score) best = { topic, score, example: ex };
+    }
+  }
+  return best && best.score >= 0.5 ? best : null;
+}
+
+function detectPlace(m) {
+  for (const [id, re] of PLACES) if (re.test(m)) return `place_${id}`;
+  if (AIRPORT.test(m)) return 'place_cak+place_cle';
+  return null;
+}
+
 // Returns a single intent ("pets"), several joined by "+" ("smoking+pets"), or null.
-export function detectIntent(message = '') {
+// `examples` (optional) is knowledge.examples, used when no pattern matches.
+export function detectIntent(message = '', examples = null) {
   const m = normalize(message);
   if (!m) return 'greeting';
   if (CARD.test(m) || INJECTION.test(m)) return 'contact';
@@ -80,7 +160,13 @@ export function detectIntent(message = '') {
     if (re.test(text) && !topics.includes(topic)) topics.push(topic);
   }
   if (topics.includes('earlycheckin') && topics.includes('checkin')) topics.splice(topics.indexOf('checkin'), 1);
-  if (topics.length) return topics.slice(0, MAX_TOPICS).join('+');
+  const place = detectPlace(m);
+  if (place) {
+    for (const p of place.split('+')) topics.push(p);
+  }
+  if (topics.length) return topics.slice(0, MAX_TOPICS + 1).join('+');
+  if (DISTANCE.test(m)) return 'distance';
+  if (/\b(?:uber|lyft|taxi|cab|rideshare|ride\s*share|bus(?:es)?|public\s*transit|transportation|get\s*around)\b/.test(m)) return 'rideshare';
   if (/\brules?\b|policies|\bpolicy\b|what'?s\s*(?:not\s*)?allowed|what\s*can'?t\s*(?:i|we)/.test(m)) return 'rules';
 
   if (/nearby|\bnear\b|close\s*to|around\s*(?:here|there|the)|swenson|highland\s*square|lebron|i\s*promise|home\s*court|blossom|restaurant|things\s*to\s*do|attraction|downtown|sand\s*run|where\s*(?:to|should\s*we)\s*eat|location|neighborhood/.test(m)) return 'nearby';
@@ -91,7 +177,9 @@ export function detectIntent(message = '') {
   if (/amenit|what'?s\s*included|what\s*does\s*it\s*have|features/.test(m)) return 'amenities';
   if (/penthouse|which\s*(?:unit|home|place)|tell\s*me\s*about|\bunits?\b|\bhomes?\b|rentals|compare|difference|parkgate|oakdale/.test(m)) return 'units';
   if (/contact|email|phone|number|\bcall\b|reach|\bhost\b|owner|manager/.test(m)) return 'contact';
-  return null;
+  if (/\bakron\b|\bohio\b|what\s*(?:to|is\s*there\s*to)\s*do|fun\s*(?:things|stuff)|sightsee|visit(?:ing)?\s*akron|weekend\s*in/.test(m)) return 'akron';
+  const ex = matchExamples(m, examples);
+  return ex ? ex.topic : null;
 }
 
 export function detectPropertyMention(message = '') {
@@ -119,8 +207,8 @@ export function sanitizeHistory(history) {
 
 // Only short follow-ups ("what about Parkgate?", "and at Unit 2") reuse the previous topic.
 // Anything else we can't place gets an honest "I don't know" instead of a recycled answer.
-export function detectIntentWithHistory(message = '', history = []) {
-  const direct = detectIntent(message);
+export function detectIntentWithHistory(message = '', history = [], examples = null) {
+  const direct = detectIntent(message, examples);
   const m = normalize(message);
   const words = m.split(/\s+/).filter(Boolean).length;
   const isFollowUp = words <= 6 && Boolean(detectPropertyMention(m) || FOLLOW_UP.test(m));
@@ -132,7 +220,7 @@ export function detectIntentWithHistory(message = '', history = []) {
     const turn = clean[i];
     if (turn.intent && !['contact', 'greeting', 'thanks', 'unknown', 'units'].includes(turn.intent)) return turn.intent;
     if (turn.role === 'user') {
-      const prev = detectIntent(turn.text);
+      const prev = detectIntent(turn.text, examples);
       if (prev && !['contact', 'greeting', 'thanks', 'units'].includes(prev)) return prev;
     }
   }
@@ -150,9 +238,49 @@ export function safeReply(text, allowedAmounts = []) {
   return text;
 }
 
+const mins = ([m, mi]) => `about ${m} minutes (${mi} ${mi === 1 ? 'mile' : 'miles'})`;
+
+// Drive time from the guest's home to a known Akron place, nearest branch first.
+function placeAnswer(knowledge, propertyId, id) {
+  const place = knowledge.places?.[id];
+  const p = knowledge.properties?.[propertyId];
+  if (!place || !p?.origin) return null;
+  const ranked = [...place.branches]
+    .filter(b => b.from?.[p.origin])
+    .sort((a, b) => a.from[p.origin][0] - b.from[p.origin][0]);
+  if (!ranked.length) return null;
+  const [near, ...rest] = ranked;
+  let text = near.label
+    ? `From ${p.short}, the nearest ${place.name} is the ${near.label} location, ${mins(near.from[p.origin])} by car.`
+    : `${place.name.charAt(0).toUpperCase()}${place.name.slice(1)} is ${mins(near.from[p.origin])} from ${p.short} by car.`;
+  if (rest.length) text += ` Next closest: ${rest.map(b => `${b.label}, ${mins(b.from[p.origin])}`).join('; ')}.`;
+  // Mention the other home too, so guests comparing homes get both.
+  const otherOrigin = p.origin === 'oakdale' ? 'parkgate' : 'oakdale';
+  const otherName = otherOrigin === 'oakdale' ? 'the Oakdale units' : 'Parkgate';
+  const otherBest = [...place.branches].filter(b => b.from?.[otherOrigin]).sort((a, b) => a.from[otherOrigin][0] - b.from[otherOrigin][0])[0];
+  if (otherBest) text += ` From ${otherName} it's ${mins(otherBest.from[otherOrigin])}.`;
+  if (place.blurb) text += ` ${place.blurb}`;
+  return text;
+}
+
+function nearbyAnswer(knowledge, propertyId) {
+  const p = knowledge.properties?.[propertyId];
+  const pick = ['swensons', 'highland', 'downtown', 'ipromise', 'zoo', 'sandrun', 'blossom'];
+  const lines = pick.map(id => {
+    const place = knowledge.places?.[id];
+    if (!place || !p?.origin) return null;
+    const best = [...place.branches].sort((a, b) => a.from[p.origin][0] - b.from[p.origin][0])[0];
+    return `• ${place.name.charAt(0).toUpperCase()}${place.name.slice(1)}: about ${best.from[p.origin][0]} min`;
+  }).filter(Boolean);
+  if (!lines.length) return null;
+  return `Drive times from ${p.short}:\n${lines.join('\n')}\nAsk me about any spot for details, like "how close is the nearest Swenson's?"`;
+}
+
 function single(knowledge, propertyId, intent, live) {
   const p = knowledge.properties?.[propertyId];
   const common = knowledge.common || {};
+  if (intent.startsWith('place_')) return placeAnswer(knowledge, propertyId, intent.slice(6));
+  if (intent === 'nearby') return nearbyAnswer(knowledge, propertyId) || common.nearby;
   if (intent === 'greeting') {
     return common.greeting ||
       "Hi! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes.";

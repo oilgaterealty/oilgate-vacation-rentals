@@ -72,7 +72,7 @@ const CASES = [
   ['can my boyfriend stay over', PG, ['3 visitors', 'overnight'], []],
   ['can I check in at 1pm', U2, ['early check-in'], []],
   ['thanks!', U1, ["You're welcome"], []],
-  ['how far is the airport', U1, ["don't have a verified answer"], []],
+  ['how far is the airport', U1, ['Akron-Canton Airport', 'Cleveland Hopkins'], []],
   // Multi-topic question answers both.
   ['can I smoke or bring my cat?', U1, ['Smoking is not allowed', 'pets are not allowed'], []],
   // Unknowns are honest, not a recycled answer.

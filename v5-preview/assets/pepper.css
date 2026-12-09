@@ -197,8 +197,34 @@
   background: #38bdf8;
   box-shadow: 0 0 8px #38bdf8;
 }
-.pepper-stage[data-state="thinking"] .pepper-state-dot { background: #FEA802; box-shadow: 0 0 8px #FEA802; }
-.pepper-stage[data-state="talking"] .pepper-state-dot { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+/* Six states: idle, researching, working, building, waiting, stuck */
+.pepper-stage[data-state="researching"] .pepper-state-dot { background: #FEA802; box-shadow: 0 0 8px #FEA802; animation: pepperBlink 0.9s ease-in-out infinite; }
+.pepper-stage[data-state="working"] .pepper-state-dot { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+.pepper-stage[data-state="building"] .pepper-state-dot { background: #c084fc; box-shadow: 0 0 8px #c084fc; }
+.pepper-stage[data-state="waiting"] .pepper-state-dot { background: #fbbf24; box-shadow: 0 0 10px #fbbf24; animation: pepperBlink 1.6s ease-in-out infinite; }
+.pepper-stage[data-state="stuck"] .pepper-state-dot { background: #f87171; box-shadow: 0 0 10px #f87171; }
+.pepper-stage[data-state="researching"] .pepper-avatar-frame { border-color: rgba(254, 168, 2, 0.75); box-shadow: 0 0 0 2px rgba(254, 168, 2, 0.18), 0 0 18px rgba(254, 168, 2, 0.25); }
+.pepper-stage[data-state="working"] .pepper-avatar-frame { border-color: rgba(74, 222, 128, 0.7); }
+.pepper-stage[data-state="building"] .pepper-avatar-frame { border-color: rgba(192, 132, 252, 0.75); box-shadow: 0 0 18px rgba(192, 132, 252, 0.25); }
+.pepper-stage[data-state="waiting"] .pepper-avatar-frame { border-color: rgba(251, 191, 36, 0.8); animation: pepperWaitPulse 2.4s ease-in-out infinite; }
+.pepper-stage[data-state="waiting"] .pepper-video { filter: saturate(0.75) brightness(0.92); }
+.pepper-stage[data-state="stuck"] .pepper-avatar-frame { border-color: rgba(248, 113, 113, 0.85); animation: pepperStuck 0.5s ease-in-out 2; }
+.pepper-stage[data-state="stuck"] .pepper-video { filter: grayscale(0.55) brightness(0.88); }
+.pepper-stage[data-state="stuck"] .pepper-state-pill { border-color: rgba(248, 113, 113, 0.55); }
+.pepper-stage[data-state="waiting"] .pepper-state-pill { border-color: rgba(251, 191, 36, 0.55); }
+@keyframes pepperBlink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@keyframes pepperWaitPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.0); } 50% { box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.22); } }
+@keyframes pepperStuck { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-4px) rotate(-0.6deg); } 75% { transform: translateX(4px) rotate(0.6deg); } }
+
+/* The floating head steps aside while the chat is open, so there is only one Pepper on screen. */
+.pepper-root.is-open .pepper-fab {
+  opacity: 0;
+  transform: scale(0.6) translateY(12px);
+  pointer-events: none;
+  visibility: hidden;
+  animation: none;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0.2s;
+}
 
 .pepper-chat-col {
   display: flex;
@@ -395,4 +421,11 @@
 }
 .pepper-fab.has-3d .pepper-fab-head {
   opacity: 0;
+}
+
+/* With the head hidden, the open chat can sit lower on the screen. */
+.pepper-root.is-open .pepper-drawer { bottom: 18px; max-height: calc(100vh - 36px); }
+@media (max-width: 720px) { .pepper-root.is-open .pepper-drawer { bottom: 10px; max-height: calc(100vh - 20px); } }
+@media (prefers-reduced-motion: reduce) {
+  .pepper-stage .pepper-avatar-frame, .pepper-stage .pepper-state-dot { animation: none !important; }
 }

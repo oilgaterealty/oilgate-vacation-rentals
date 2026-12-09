@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-09",
-  "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file.",
+  "version": "2026-12-09b",
+  "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file. Drive times: OpenStreetMap routing from each home on 2026-12-09, rounded up by 2 minutes for parking and traffic; addresses are never shown.",
   "common": {
     "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
     "units": "We offer three private 3-bedroom, 1-bathroom homes in Akron, Ohio, all with smart home entry, Cable TV + free pay-per-view, fast Wi-Fi, free parking, and no cleaning fees, ever:\n• Oakdale Unit 1: First-floor charm with wood coffered ceilings, workspace in each bedroom, full private kitchen.\n• Oakdale Unit 2: Upper-level home featuring the huge PENTHOUSE SUITE spanning the entire upper floor, separate dining room, and workspaces in each bedroom.\n• Oilgate at Parkgate: Completely renovated home with 2 queen + 1 full beds, 75-inch TV, private deck, and big yard.",
@@ -33,7 +33,10 @@
     "booking": "To book: pick your stay in the Choose your stay selector, enter Check in, Check out, and Guests under Find your dates, and click Reserve to see your exact live total and finish checkout.",
     "contact": "Email us anytime at oilgaterealty@gmail.com, or click Reserve above to review dates and checkout. We never share personal phone numbers.",
     "thanks": "You're welcome! Anything else about your stay? I can help with house rules, check-in, parking, amenities, or nearby spots.",
-    "unknown": "I only answer from our verified listing details, and I don't have a verified answer for that one. Email oilgaterealty@gmail.com and the host will help. You can also ask me about house rules, smoking, pets, parties, check-in, parking, beds, amenities, or nearby spots."
+    "unknown": "I don't have a verified answer for that one, and I'd rather not guess. Email oilgaterealty@gmail.com and the host will get back to you. I can answer house rules (smoking, pets, parties, visitors), check-in, parking, beds, amenities, and drive times to Akron spots.",
+    "akron": "Akron is a laid-back city with a lot packed in: Swenson's drive-in burgers, Highland Square's restaurants and bars, downtown's Lock 3 and Canal Park (Akron RubberDucks baseball), the Akron Zoo, Stan Hywet Hall & Gardens, Sand Run Metro Park, and Cuyahoga Valley National Park just north of town. Ask me how far any of them is from your home and I'll give you the drive time.",
+    "rideshare": "Uber and Lyft both operate in Akron, and METRO RTA runs the city's public buses. Every home has free parking if you're driving.",
+    "distance": "I know drive times from each home to Swenson's, Highland Square, downtown, the Akron Zoo, Stan Hywet, Sand Run, Blossom, Cuyahoga Valley National Park, both airports, the University of Akron, the hospitals, and the malls. Ask me about one, like \"how far is the zoo?\" For a spot I don't have, Google Maps from your booking confirmation address is the quickest check."
   },
   "properties": {
     "603326": {
@@ -52,7 +55,9 @@
       "piano": "Yes, Oakdale Unit 1 has a piano.",
       "outdoor": "Oakdale Unit 1 has a charcoal grill. A deck and big yard are features of our Parkgate home.",
       "accessibility": "Oakdale Unit 1 is listed as not wheelchair accessible. Parkgate is the home listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs.",
-      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
+      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home.",
+      "origin": "oakdale",
+      "short": "Oakdale Unit 1"
     },
     "603323": {
       "name": "Oakdale / Unit 2",
@@ -70,7 +75,9 @@
       "piano": "Yes, Oakdale Unit 2 has a piano.",
       "outdoor": "Oakdale Unit 2 has a grill. A deck and big yard are features of our Parkgate home.",
       "accessibility": "Oakdale Unit 2 is an upper-level unit and is listed as not wheelchair accessible. Parkgate is the home listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs.",
-      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
+      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home.",
+      "origin": "oakdale",
+      "short": "Oakdale Unit 2"
     },
     "728474": {
       "name": "Oilgate at Parkgate",
@@ -88,7 +95,578 @@
       "piano": "Parkgate doesn't have a piano. Both Oakdale units do.",
       "outdoor": "Parkgate has a private deck and a big backyard.",
       "accessibility": "Parkgate is listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs before booking.",
-      "cameras": "Parkgate has outdoor security cameras and a security system for peace of mind. No camera is listed inside the home."
+      "cameras": "Parkgate has outdoor security cameras and a security system for peace of mind. No camera is listed inside the home.",
+      "origin": "parkgate",
+      "short": "Parkgate"
     }
-  }
+  },
+  "places": {
+    "swensons": {
+      "name": "Swenson's",
+      "blurb": "Swenson's is Akron's famous drive-in, around since 1934, known for the Galley Boy burger and curbside car-hop service.",
+      "branches": [
+        {
+          "label": "S. Hawkins Ave (West Akron)",
+          "from": {
+            "oakdale": [
+              9,
+              2.9
+            ],
+            "parkgate": [
+              3,
+              0.5
+            ]
+          }
+        },
+        {
+          "label": "E. Cuyahoga Falls Ave (North Hill)",
+          "from": {
+            "oakdale": [
+              11,
+              3.3
+            ],
+            "parkgate": [
+              15,
+              5.1
+            ]
+          }
+        },
+        {
+          "label": "Brookmont Rd (Montrose)",
+          "from": {
+            "oakdale": [
+              16,
+              6.9
+            ],
+            "parkgate": [
+              11,
+              4.8
+            ]
+          }
+        }
+      ]
+    },
+    "highland": {
+      "name": "Highland Square",
+      "blurb": "Highland Square is West Akron's walkable strip of restaurants, bars, coffee shops, and local stores.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              5,
+              1.1
+            ],
+            "parkgate": [
+              6,
+              2.2
+            ]
+          }
+        }
+      ]
+    },
+    "downtown": {
+      "name": "downtown Akron",
+      "blurb": "Downtown has Lock 3, the Akron Civic Theatre, and Canal Park.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              6,
+              1.3
+            ],
+            "parkgate": [
+              11,
+              3.4
+            ]
+          }
+        }
+      ]
+    },
+    "ipromise": {
+      "name": "LeBron James' I PROMISE School",
+      "blurb": "The I PROMISE School is run with the LeBron James Family Foundation on West Market Street.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              4,
+              0.6
+            ],
+            "parkgate": [
+              9,
+              3.0
+            ]
+          }
+        }
+      ]
+    },
+    "housethreethirty": {
+      "name": "House Three Thirty",
+      "blurb": "House Three Thirty is the LeBron James Family Foundation's community hub on West Market Street.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              4,
+              0.5
+            ],
+            "parkgate": [
+              8,
+              2.7
+            ]
+          }
+        }
+      ]
+    },
+    "sandrun": {
+      "name": "Sand Run Metro Park",
+      "blurb": "Sand Run Metro Park has wooded trails and picnic areas.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              13,
+              4.2
+            ],
+            "parkgate": [
+              9,
+              2.0
+            ]
+          }
+        }
+      ]
+    },
+    "blossom": {
+      "name": "Blossom Music Center",
+      "blurb": "Blossom Music Center in Cuyahoga Falls hosts big outdoor concerts and is the summer home of the Cleveland Orchestra.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              24,
+              9.7
+            ],
+            "parkgate": [
+              23,
+              8.9
+            ]
+          }
+        }
+      ]
+    },
+    "zoo": {
+      "name": "the Akron Zoo",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              5,
+              1.0
+            ],
+            "parkgate": [
+              11,
+              2.9
+            ]
+          }
+        }
+      ]
+    },
+    "stanhywet": {
+      "name": "Stan Hywet Hall & Gardens",
+      "blurb": "Stan Hywet is a historic estate with house tours and gardens.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              10,
+              2.9
+            ],
+            "parkgate": [
+              9,
+              3.1
+            ]
+          }
+        }
+      ]
+    },
+    "uakron": {
+      "name": "the University of Akron",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              8,
+              2.1
+            ],
+            "parkgate": [
+              13,
+              4.0
+            ]
+          }
+        }
+      ]
+    },
+    "cak": {
+      "name": "Akron-Canton Airport (CAK)",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              24,
+              14.9
+            ],
+            "parkgate": [
+              29,
+              19.4
+            ]
+          }
+        }
+      ]
+    },
+    "cle": {
+      "name": "Cleveland Hopkins International Airport (CLE)",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              55,
+              37.6
+            ],
+            "parkgate": [
+              50,
+              34.9
+            ]
+          }
+        }
+      ]
+    },
+    "childrens": {
+      "name": "Akron Children's Hospital",
+      "blurb": "For an emergency, always call 911.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              5,
+              1.2
+            ],
+            "parkgate": [
+              10,
+              3.2
+            ]
+          }
+        }
+      ]
+    },
+    "summa": {
+      "name": "Summa Health Akron Campus",
+      "blurb": "For an emergency, always call 911.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              7,
+              1.9
+            ],
+            "parkgate": [
+              14,
+              4.7
+            ]
+          }
+        }
+      ]
+    },
+    "hof": {
+      "name": "the Pro Football Hall of Fame in Canton",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              33,
+              21.6
+            ],
+            "parkgate": [
+              38,
+              26.1
+            ]
+          }
+        }
+      ]
+    },
+    "cvnp": {
+      "name": "Cuyahoga Valley National Park (Brandywine Falls)",
+      "blurb": "Cuyahoga Valley National Park has waterfalls, hiking, biking on the Towpath Trail, and the scenic railroad.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              30,
+              17.0
+            ],
+            "parkgate": [
+              34,
+              21.4
+            ]
+          }
+        }
+      ]
+    },
+    "chapelhill": {
+      "name": "Chapel Hill Mall",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              14,
+              4.7
+            ],
+            "parkgate": [
+              18,
+              6.7
+            ]
+          }
+        }
+      ]
+    },
+    "summitmall": {
+      "name": "Summit Mall in Fairlawn",
+      "blurb": "",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              14,
+              5.9
+            ],
+            "parkgate": [
+              9,
+              3.7
+            ]
+          }
+        }
+      ]
+    },
+    "canalpark": {
+      "name": "Canal Park",
+      "blurb": "Canal Park is home of the Akron RubberDucks minor league baseball team.",
+      "branches": [
+        {
+          "label": "",
+          "from": {
+            "oakdale": [
+              6,
+              1.5
+            ],
+            "parkgate": [
+              12,
+              3.6
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "examples": {
+    "pets": [
+      "can I bring my pet",
+      "can my animal come with us",
+      "is my emotional support animal ok",
+      "can we travel with our dog",
+      "can I bring my snake",
+      "is the home pet friendly",
+      "my cat travels with me"
+    ],
+    "smoking": [
+      "can I smoke inside",
+      "is smoking ok on the porch",
+      "can we use a hookah",
+      "can I vape in the house",
+      "is 420 friendly",
+      "can I light a cigarette outside"
+    ],
+    "parties": [
+      "can we host a get together",
+      "can we celebrate a birthday there",
+      "can I throw a party",
+      "is it ok to have an event",
+      "can we have a small gathering"
+    ],
+    "visitors": [
+      "can people come over",
+      "can friends visit",
+      "can my family stop by",
+      "how many visitors can come over"
+    ],
+    "quiet": [
+      "is there a noise rule",
+      "how late can we be loud",
+      "can we play music at night"
+    ],
+    "children": [
+      "is it kid friendly",
+      "can we bring our baby",
+      "is it good for families"
+    ],
+    "occupancy": [
+      "how many people can stay",
+      "what is the max number of guests",
+      "can 8 people stay"
+    ],
+    "checkin": [
+      "how do I get in",
+      "what time can we arrive",
+      "when do we have to leave",
+      "how does the door lock work",
+      "what time is checkout"
+    ],
+    "earlycheckin": [
+      "can we arrive early",
+      "can we leave late",
+      "can I drop off bags early"
+    ],
+    "parking": [
+      "where do I put my car",
+      "is parking free",
+      "can I park in the driveway",
+      "is there room for two cars"
+    ],
+    "wifi": [
+      "is there internet",
+      "what is the wifi password",
+      "how fast is the internet"
+    ],
+    "tv": [
+      "is there a tv",
+      "can I watch netflix",
+      "do you have cable"
+    ],
+    "kitchen": [
+      "can I cook",
+      "is there a kitchen",
+      "is there a coffee maker",
+      "are there pots and pans"
+    ],
+    "laundry": [
+      "can I wash clothes",
+      "is there a washer and dryer",
+      "is there laundry"
+    ],
+    "ac": [
+      "is there air conditioning",
+      "is there heat",
+      "will it be warm in winter"
+    ],
+    "bath": [
+      "is there a bathtub",
+      "how many bathrooms",
+      "is there a hot tub"
+    ],
+    "linens": [
+      "are towels provided",
+      "do you provide sheets",
+      "is there shampoo"
+    ],
+    "workspace": [
+      "can I work remotely",
+      "is there a desk",
+      "good for a work trip"
+    ],
+    "accessibility": [
+      "are there stairs",
+      "is it accessible for a wheelchair",
+      "is it on the ground floor"
+    ],
+    "cameras": [
+      "are there cameras",
+      "is there a security system"
+    ],
+    "safety": [
+      "is there a fire extinguisher",
+      "what do I do in an emergency"
+    ],
+    "trash": [
+      "when is trash day",
+      "where does the garbage go"
+    ],
+    "cancellation": [
+      "can I cancel",
+      "what is the refund policy",
+      "can I change my dates"
+    ],
+    "deposit": [
+      "is there a security deposit",
+      "do you hold money on my card"
+    ],
+    "payment": [
+      "when do I pay",
+      "do I pay in full upfront"
+    ],
+    "cleaning": [
+      "are there cleaning fees",
+      "do I have to clean before leaving",
+      "any hidden fees"
+    ],
+    "beds": [
+      "what size are the beds",
+      "how many beds",
+      "how many bedrooms"
+    ],
+    "booking": [
+      "how do I book",
+      "how do I reserve",
+      "can I book directly"
+    ],
+    "price": [
+      "how much does it cost",
+      "what is the nightly rate"
+    ],
+    "availability": [
+      "is it available next weekend",
+      "what dates are open"
+    ],
+    "nearby": [
+      "what is near the house",
+      "where should we eat",
+      "what restaurants are close"
+    ],
+    "akron": [
+      "what is there to do in akron",
+      "fun things to do this weekend",
+      "what should we see while visiting"
+    ],
+    "rideshare": [
+      "is there uber",
+      "how do we get around without a car",
+      "is there public transportation"
+    ],
+    "distance": [
+      "how far is it to",
+      "how long is the drive to",
+      "how close is the nearest"
+    ]
+  },
+  "avatarClips": []
 }

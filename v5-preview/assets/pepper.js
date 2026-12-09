@@ -2,9 +2,11 @@ import {
   answer,
   detectIntentWithHistory,
   detectPropertyMention,
+  INTENTS,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js';
+  stateFor,
+} from './pepper-core.js?v=20261209e';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -286,25 +288,48 @@ if (root) {
       taps.appendChild(btn);
     });
 
-    // Video state switcher (idle / thinking / talking)
-    let revertTimer = null;
+    // Pepper's six states. Each has its own clip when one exists in media/ (pepper-<state>.mp4);
+    // until then it borrows the closest existing clip and gets its own label, color and motion.
+    const STATE_UI = {
+      idle: { label: 'Ready', clip: 'idle' },
+      researching: { label: 'Looking that up...', clip: 'thinking' },
+      working: { label: 'Answering', clip: 'talking' },
+      building: { label: 'Putting it together', clip: 'talking' },
+      waiting: { label: 'Needs the host', clip: 'thinking' },
+      stuck: { label: 'Not sure, ask the host', clip: 'thinking' },
+    };
+    // A dedicated clip is used as soon as its state is listed in pepper-knowledge.json "avatarClips"
+    // and the file media/pepper-<state>.mp4 is uploaded.
+    const ownClips = new Set(Array.isArray(knowledge.avatarClips) ? knowledge.avatarClips : []);
+    let currentState = 'idle';
     const setAvatarState = (state) => {
       if (!stage) return;
+      const ui = STATE_UI[state] || STATE_UI.idle;
+      currentState = state;
       stage.setAttribute('data-state', state);
-      const labels = { idle: 'Ready', thinking: 'Thinking...', talking: 'Answering' };
-      if (stateLabel) stateLabel.textContent = labels[state] || 'Ready';
-      if (stillImg) stillImg.src = `${mediaBase}pepper-${state}.webp`;
+      if (stateLabel) stateLabel.textContent = ui.label;
+      const clip = ownClips.has(state) ? state : ui.clip;
+      if (stillImg) stillImg.src = `${mediaBase}pepper-${ui.clip}.webp`;
       if (videoEl && !reducedMotion) {
-        const nextSrc = `${mediaBase}pepper-${state}.mp4`;
-        if (!videoEl.getAttribute('data-src') || videoEl.getAttribute('data-src') !== nextSrc) {
+        // Idle loops; every answer clip plays once, all the way through (about 15 s), then returns to idle.
+        videoEl.loop = state === 'idle' || state === 'researching';
+        const nextSrc = `${mediaBase}pepper-${clip}.mp4`;
+        if (videoEl.getAttribute('data-src') !== nextSrc) {
           videoEl.setAttribute('data-src', nextSrc);
-          videoEl.poster = `${mediaBase}pepper-${state}.webp`;
+          videoEl.poster = `${mediaBase}pepper-${ui.clip}.webp`;
           videoEl.src = nextSrc;
           videoEl.load();
-          videoEl.play().catch(() => {});
+        } else if (!videoEl.loop) {
+          videoEl.currentTime = 0;
         }
+        videoEl.play().catch(() => {});
       }
     };
+    if (videoEl) {
+      videoEl.addEventListener('ended', () => {
+        if (currentState !== 'idle' && currentState !== 'researching') setAvatarState('idle');
+      });
+    }
 
     const renderThread = () => {
       thread.innerHTML = '';
@@ -321,10 +346,15 @@ if (root) {
     const setOpen = (open) => {
       drawer.hidden = !open;
       fab.setAttribute('aria-expanded', open ? 'true' : 'false');
+      // The floating head steps aside while Pepper is on screen; it comes back when the chat closes.
+      root.classList.toggle('is-open', open);
       if (open) {
-        setAvatarState('idle');
+        if (currentState === 'idle') setAvatarState('idle');
         renderThread();
+        warmSemantic();
         setTimeout(() => input?.focus(), 40);
+      } else {
+        setTimeout(() => fab.focus({ preventScroll: true }), 40);
       }
     };
 
@@ -362,6 +392,57 @@ if (root) {
     });
     window.addEventListener('pointerup', () => { resizing = false; });
 
+    // Third layer: meaning-based matching with a small open-source embedding model
+    // (all-MiniLM-L6-v2 via transformers.js) that runs entirely in the guest's browser.
+    // It compares the question with the public example questions in pepper-knowledge.json,
+    // so "can I bring my iguana" or "how do I get inside" land on the right topic. No server,
+    // no API cost, and it only ever sees the guest's question and public examples.
+    const EMBED_LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+    const EMBED_MODEL = 'Xenova/all-MiniLM-L6-v2';
+    const SEMANTIC_MIN = 0.55;
+    let semanticPromise = null;
+    const loadSemantic = () => {
+      if (!semanticPromise) {
+        semanticPromise = (async () => {
+          const { pipeline } = await import(EMBED_LIB);
+          const embed = await pipeline('feature-extraction', EMBED_MODEL, { dtype: 'q8' });
+          const bank = [];
+          for (const [topic, list] of Object.entries(knowledge.examples || {})) {
+            if (INTENTS.includes(topic)) list.forEach(q => bank.push({ topic, q }));
+          }
+          const out = await embed(bank.map(b => b.q), { pooling: 'mean', normalize: true });
+          const dim = out.dims[1];
+          bank.forEach((b, i) => { b.v = out.data.slice(i * dim, (i + 1) * dim); });
+          return { embed, bank };
+        })();
+        semanticPromise.catch(() => { semanticPromise = null; });
+      }
+      return semanticPromise;
+    };
+    const warmSemantic = () => {
+      if (navigator.connection?.saveData) return;
+      const go = () => loadSemantic().catch(() => {});
+      (window.requestIdleCallback || ((f) => setTimeout(f, 1200)))(go);
+    };
+    const semanticIntent = async (text) => {
+      try {
+        const work = loadSemantic().then(async ({ embed, bank }) => {
+          const qv = (await embed(text, { pooling: 'mean', normalize: true })).data;
+          let best = null;
+          for (const b of bank) {
+            let dot = 0;
+            for (let i = 0; i < qv.length; i++) dot += qv[i] * b.v[i];
+            if (!best || dot > best.score) best = { topic: b.topic, score: dot };
+          }
+          return best && best.score >= SEMANTIC_MIN ? best.topic : null;
+        });
+        // Never keep a guest waiting long: give up after 8 s and answer honestly.
+        return await Promise.race([work, new Promise(r => setTimeout(() => r(null), 8000))]);
+      } catch {
+        return null;
+      }
+    };
+
     const handleUserText = async (rawText) => {
       const text = String(rawText || '').trim();
       if (!text) return;
@@ -374,19 +455,22 @@ if (root) {
       saveHistory(history);
       renderThread();
 
-      clearTimeout(revertTimer);
-      setAvatarState('thinking');
+      setAvatarState('researching');
+      const started = performance.now();
 
       const cleaned = sanitizeHistory(history.slice(0, -1));
-      const intent = detectIntentWithHistory(text, cleaned);
+      let intent = detectIntentWithHistory(text, cleaned, knowledge.examples);
+      if (intent === 'unknown') intent = (await semanticIntent(text)) || 'unknown';
       const reply = safeReply(answer(knowledge, propId, intent));
 
-      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 280));
+      const minThink = reducedMotion ? 20 : 650;
+      const waited = performance.now() - started;
+      if (waited < minThink) await new Promise(r => setTimeout(r, minThink - waited));
       history.push({ role: 'assistant', text: reply, intent });
       saveHistory(history);
       renderThread();
-      setAvatarState('talking');
-      revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+      setAvatarState(stateFor(intent));
+      if (reducedMotion) setTimeout(() => setAvatarState('idle'), 4000);
     };
 
     form.addEventListener('submit', (e) => {
