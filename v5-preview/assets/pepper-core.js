@@ -2,7 +2,7 @@
 // Every reply comes from pepper-knowledge.json, which is checked against
 // data/properties.json (Lodgify) by tests/pepper.test.mjs. No model is called.
 export const TOPICS = [
-  'smoking', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
+  'smoking', 'cannabis', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
   'earlycheckin', 'checkin', 'parking', 'wifi', 'tv', 'kitchen', 'dishwasher', 'grill',
   'laundry', 'ac', 'bath', 'linens', 'workspace', 'piano', 'outdoor', 'accessibility',
   'cameras', 'safety', 'trash', 'airport',
@@ -36,7 +36,8 @@ const MATCHERS = [
   ['grocery', /grocer|supermarket|acme|giant\s*eagle|walmart|target|store\b/],
   ['safety', /smoke\s*(?:detector|alarm)|carbon\s*monoxide|\bco\s*detector|fire\s*extinguish|first\s*aid|emergenc|\bsafety\b|hazard|911/],
   ['cameras', /camera|\bcams?\b|record(?:ing)?\b|surveillance|security\s*system/],
-  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers|y)?\b|cigar|\bcigs?\b|\bvap(?:e|es|ed|ing|or|es|ers?)\b|e-?cig|\bjuul|\bweed\b|marijuana|cannabis|\b420\b|hook?ah|shisha|\bjoints?\b|\bblunts?\b|tobacco|nicotine|\bbongs?\b|\bpipes?\b(?!\s*(?:burst|leak|froze))|\bdabs?\b|\bdabbing\b|\bkush\b|\bstoned?\b|\bget\s*high\b|light\s*up|ash\s*tray|swisher|backwoods/],
+  ['cannabis', /\bweed\b|marijuana|cannabis|\b420\b|\bpot\b(?!\s*(?:and|&)\s*pans?)|\bjoints?\b|\bblunts?\b|\bbongs?\b|\bdabs?\b|\bdabbing\b|\bkush\b|\bstoned?\b|\bget\s*high\b|edibles?|\bthc\b|\bcbd\b|\bganja\b|mary\s*jane|\bdispensar/],
+  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers|y)?\b|cigar|\bcigs?\b|\bvap(?:e|es|ed|ing|or|es|ers?)\b|e-?cig|\bjuul|hook?ah|shisha|\bjoints?\b|\bblunts?\b|tobacco|nicotine|\bpipes?\b(?!\s*(?:burst|leak|froze))|light\s*up|ash\s*tray|swisher|backwoods/],
   ['parties', /\bpart(?:y|ies|ying)\b|\bevents?\b(?!\s*(?:in|near|around|this|nearby|going|happening|calendar))|gathering|celebrat|wedding|bachelor|birthday|get[\s-]*together|kickback|\bshower\s*party|baby\s*shower|bridal\s*shower|\bdj\b/],
   ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night/],
   ['quiet', /quiet|noise|noisy|\bloud\b|music|speaker|late\s*night/],
@@ -92,6 +93,7 @@ export function detectIntent(message = '') {
     const text = topic === 'smoking' ? forSmoking : m;
     if (re.test(text) && !topics.includes(topic)) topics.push(topic);
   }
+  if (topics.includes('cannabis') && topics.includes('smoking')) topics.splice(topics.indexOf('smoking'), 1);
   if (topics.includes('earlycheckin') && topics.includes('checkin')) topics.splice(topics.indexOf('checkin'), 1);
   if (!topics.length) topics.push(...fuzzyTopics(m));
   if (topics.length) return topics.slice(0, MAX_TOPICS).join('+');

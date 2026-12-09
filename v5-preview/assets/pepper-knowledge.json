@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-09c",
+  "version": "2026-12-09d",
   "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file.",
   "common": {
     "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
@@ -8,7 +8,7 @@
     "checkin": "Check-in starts at 3:00 PM and checkout is by 11:00 AM (Akron local time). Your personal smart lock door code is sent at 2:45 PM on check-in day. Entry is keyless at every home.",
     "earlycheckin": "Standard times are check-in from 3:00 PM and checkout by 11:00 AM. The house rules ask guests to keep to those times unless arrangements were made in advance, so email oilgaterealty@gmail.com before your stay to ask about an early check-in or late checkout. It depends on the schedule and isn't set until the host replies.",
     "pets": "No, pets are not allowed. All three of our Akron homes are pet-free, and that covers every kind of animal, from dogs and cats to reptiles, birds, fish, and small animals. If you have a question about a service animal, email oilgaterealty@gmail.com before booking.",
-    "smoking": "No. Smoking is not allowed at any of our homes, and that includes cigarettes, cigars, vapes, hookah, and marijuana. The house rules say no cigarette smoking in the home, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee. If you have a question the rules don't spell out, like smoking outdoors, email oilgaterealty@gmail.com first.",
+    "smoking": "No. Smoking is not allowed at any of our homes, and that includes cigarettes, cigars, vapes, and hookah. The house rules say no smoking in the home, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee. If you have a question the rules don't spell out, like smoking outdoors, email oilgaterealty@gmail.com first.",
     "parties": "No parties or events. The house rules limit you to 3 visitors at a time in the home, and no overnight visitors unless approved and paid for in advance. Quiet hours are 10:00 PM to 10:00 AM.",
     "visitors": "You can have up to 3 visitors at a time in the home. Visitors can't stay overnight unless that was approved and paid for in advance. Overnight guests (up to 6) must all be listed on the booking, and parties aren't allowed.",
     "quiet": "Quiet hours are 10:00 PM to 10:00 AM (Akron local time). Outside quiet hours, please still avoid excessive noise out of respect for the neighbors.",
@@ -45,7 +45,8 @@
     "zoo": "The Akron Zoo is roughly 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
     "stanhywet": "Stan Hywet Hall & Gardens, the historic estate on N. Portage Path, is roughly 5 to 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
     "blossom": "Blossom Music Center in Cuyahoga Falls, the big summer concert venue, is roughly 20 to 25 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "grocery": "Every home has a full private kitchen, and there are grocery stores a few minutes' drive away in West Akron. Your maps app will show the closest one to the home you book."
+    "grocery": "Every home has a full private kitchen, and there are grocery stores a few minutes' drive away in West Akron. Your maps app will show the closest one to the home you book.",
+    "cannabis": "No. Marijuana can't be smoked or vaped at any of our homes. All three are non-smoking, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee."
   },
   "properties": {
     "603326": {

@@ -4,7 +4,7 @@ import {
   detectPropertyMention,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js?v=20261209e';
+} from './pepper-core.js?v=20261209f';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -12,7 +12,7 @@ const SESSION_KEY = 'ovr-pepper-session-v5';
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209e', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209f', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
 

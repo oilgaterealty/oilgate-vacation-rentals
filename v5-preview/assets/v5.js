@@ -611,3 +611,33 @@
       });
   }
 })();
+
+// Clean URLs: in-page links scroll smoothly without adding #section to the address bar,
+// and any #hash someone arrives with is removed after scrolling to it.
+(() => {
+  const clean = () => {
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+  };
+  const scrollToId = (id, smooth) => {
+    const el = id && document.getElementById(id);
+    if (!el) return false;
+    el.scrollIntoView({ behavior: smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto', block: 'start' });
+    if (id === 'main') { el.setAttribute('tabindex', '-1'); el.focus({ preventScroll: true }); }
+    return true;
+  };
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest && e.target.closest('a[href^="#"]');
+    if (!a || e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const id = decodeURIComponent(a.getAttribute('href').slice(1));
+    if (!id) { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); clean(); return; }
+    if (scrollToId(id, true)) { e.preventDefault(); clean(); }
+  });
+  const onArrive = () => {
+    if (!location.hash) return;
+    const id = decodeURIComponent(location.hash.slice(1));
+    // Let the page lay out first so the jump lands in the right spot.
+    setTimeout(() => { scrollToId(id, false); clean(); }, 60);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onArrive); else onArrive();
+  window.addEventListener('hashchange', onArrive);
+})();
