@@ -57,12 +57,9 @@ if (root) {
     root.innerHTML = `
       <button type="button" class="pepper-fab" aria-expanded="false" aria-controls="pepper-drawer" aria-label="Chat with Pepper concierge">
         <span class="pepper-fab-sphere">
-          <span class="pepper-fab-aura" aria-hidden="true"></span>
-          <img class="pepper-fab-head" src="${mediaBase}chibi_armored_helmet_v2_render.png" width="128" height="128" alt="Pepper 3D Chibi Armored Helmet concierge">
+          <img class="pepper-fab-head" src="${mediaBase}chibi_helmet_float.png" width="128" height="128" alt="Pepper 3D Chibi Armored Helmet concierge">
           <canvas class="pepper-fab-canvas" data-pepper-helmet-3d aria-hidden="true"></canvas>
-          <span class="pepper-fab-specular" aria-hidden="true"></span>
         </span>
-        <span class="pepper-fab-badge" aria-hidden="true"></span>
       </button>
       <section id="pepper-drawer" class="pepper-drawer" role="dialog" aria-label="Pepper Concierge" hidden>
         <div class="pepper-resize-handle" data-pepper-resize title="Drag to resize" aria-hidden="true">⤢</div>
@@ -192,25 +189,27 @@ if (root) {
             powerPreference: 'high-performance',
           });
           renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-          renderer.setSize(78, 78, false);
+          renderer.setSize(84, 84, false);
           renderer.outputColorSpace = THREE.SRGBColorSpace;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
-          renderer.toneMappingExposure = 1.18;
+          renderer.toneMappingExposure = 1.55;
 
           const scene = new THREE.Scene();
           const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
           camera.position.set(0, 0.08, 3.05);
 
-          scene.add(new THREE.HemisphereLight(0xdbeafe, 0x0b172a, 1.35));
-          const keyLight = new THREE.DirectionalLight(0xffffff, 2.3);
-          keyLight.position.set(2.4, 3.2, 3.5);
+          // Bright, even studio lighting so the helmet reads clearly on light or dark backgrounds
+          scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+          scene.add(new THREE.HemisphereLight(0xffffff, 0x9fb3c8, 1.6));
+          const keyLight = new THREE.DirectionalLight(0xffffff, 3.0);
+          keyLight.position.set(1.6, 2.4, 4.0);
           scene.add(keyLight);
-          const rimLight = new THREE.DirectionalLight(0xfea802, 1.75);
-          rimLight.position.set(-2.6, 1.8, -2.0);
+          const frontFill = new THREE.DirectionalLight(0xffffff, 1.4);
+          frontFill.position.set(-1.8, 0.4, 3.5);
+          scene.add(frontFill);
+          const rimLight = new THREE.DirectionalLight(0xfff1d6, 1.2);
+          rimLight.position.set(-2.4, 2.0, -2.2);
           scene.add(rimLight);
-          const fillLight = new THREE.DirectionalLight(0x38bdf8, 0.85);
-          fillLight.position.set(-1.5, -1.2, 2.2);
-          scene.add(fillLight);
 
           const pivot = new THREE.Group();
           scene.add(pivot);
