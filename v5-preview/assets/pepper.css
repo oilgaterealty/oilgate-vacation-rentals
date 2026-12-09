@@ -317,6 +317,25 @@
   cursor: pointer;
 }
 .pepper-send button:hover { background: #ffbe3b; }
+.pepper-send .pepper-mic {
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.pepper-send .pepper-mic:hover { background: rgba(255, 255, 255, 0.24); }
+.pepper-send .pepper-mic.is-listening {
+  background: #e0453a;
+  color: #fff;
+  animation: pepper-mic-pulse 1.2s ease-in-out infinite;
+}
+@keyframes pepper-mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(224, 69, 58, 0.55); }
+  50% { box-shadow: 0 0 0 6px rgba(224, 69, 58, 0); }
+}
+@media (prefers-reduced-motion: reduce) { .pepper-send .pepper-mic.is-listening { animation: none; } }
 .pepper-foot {
   padding: 8px 14px 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.1);

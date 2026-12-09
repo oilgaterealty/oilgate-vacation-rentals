@@ -102,6 +102,7 @@ if (root) {
               <label class="sr" for="pepper-message">Ask Pepper a question</label>
               <div class="pepper-send">
                 <input id="pepper-message" maxlength="1000" autocomplete="off" placeholder="Say hi or ask about units, beds, parking, nearby spots...">
+                <button type="button" class="pepper-mic" aria-label="Speak your question" aria-pressed="false" title="Speak your question" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.93V21h2v-3.07A7 7 0 0 0 19 11h-2Z"/></svg></button>
                 <button type="submit">Send</button>
               </div>
             </form>
@@ -394,6 +395,47 @@ if (root) {
       input.value = '';
       handleUserText(val);
     });
+
+    // Dictation: browser speech-to-text (Chrome, Edge, Safari). Hidden where unsupported.
+    const mic = root.querySelector('.pepper-mic');
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (mic && Recognition) {
+      mic.hidden = false;
+      let rec = null;
+      const stop = () => {
+        mic.classList.remove('is-listening');
+        mic.setAttribute('aria-pressed', 'false');
+        input.placeholder = 'Say hi or ask about units, beds, parking, nearby spots...';
+        rec = null;
+      };
+      mic.addEventListener('click', () => {
+        if (rec) { rec.stop(); return; }
+        rec = new Recognition();
+        rec.lang = 'en-US';
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        let finalText = '';
+        rec.onresult = (e) => {
+          let interim = '';
+          for (let i = e.resultIndex; i < e.results.length; i++) {
+            const t = e.results[i][0].transcript;
+            if (e.results[i].isFinal) finalText += t; else interim += t;
+          }
+          input.value = (finalText + interim).trim();
+        };
+        rec.onerror = () => { stop(); };
+        rec.onend = () => {
+          const text = input.value.trim();
+          stop();
+          if (finalText.trim() && text) { input.value = ''; handleUserText(text); }
+        };
+        mic.classList.add('is-listening');
+        mic.setAttribute('aria-pressed', 'true');
+        input.value = '';
+        input.placeholder = 'Listening... ask your question';
+        try { rec.start(); } catch { stop(); }
+      });
+    }
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !drawer.hidden) setOpen(false);
