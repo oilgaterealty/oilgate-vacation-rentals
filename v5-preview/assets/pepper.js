@@ -189,14 +189,14 @@ if (root) {
             powerPreference: 'high-performance',
           });
           renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-          renderer.setSize(84, 84, false);
+          renderer.setSize(112, 112, false);
           renderer.outputColorSpace = THREE.SRGBColorSpace;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
           renderer.toneMappingExposure = 1.55;
 
           const scene = new THREE.Scene();
           const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
-          camera.position.set(0, 0.08, 3.05);
+          camera.position.set(0, 0.04, 4.1);
 
           // Bright, even studio lighting so the helmet reads clearly on light or dark backgrounds
           scene.add(new THREE.AmbientLight(0xffffff, 0.9));
