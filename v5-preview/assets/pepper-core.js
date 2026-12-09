@@ -5,7 +5,8 @@ export const TOPICS = [
   'smoking', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
   'earlycheckin', 'checkin', 'parking', 'wifi', 'tv', 'kitchen', 'dishwasher', 'grill',
   'laundry', 'ac', 'bath', 'linens', 'workspace', 'piano', 'outdoor', 'accessibility',
-  'cameras', 'safety', 'trash', 'cancellation', 'deposit', 'payment', 'cleaning',
+  'cameras', 'safety', 'trash', 'airport',
+  'swensons', 'highlandsq', 'downtown', 'homecourt', 'ipromise', 'sandrun', 'cvnp', 'zoo', 'stanhywet', 'blossom', 'grocery', 'cancellation', 'deposit', 'payment', 'cleaning',
 ];
 export const INTENTS = [
   'greeting', 'units', 'availability', 'price', 'rules', 'amenities', 'beds', 'nearby',
@@ -22,13 +23,24 @@ const MAX_TOPICS = 3;
 
 // Ordered: specific topics first. Each question can match several (e.g. "smoke and bring my dog?").
 const MATCHERS = [
+  ['swensons', /swenson/],
+  ['highlandsq', /highland\s*square/],
+  ['downtown', /downtown/],
+  ['homecourt', /home\s*court|house\s*three\s*thirty|330\s*museum|lebron.{0,20}museum/],
+  ['ipromise', /i\s*promise/],
+  ['sandrun', /sand\s*run|metro\s*park|hiking|trails?\b/],
+  ['cvnp', /cuyahoga\s*valley|national\s*park|\bcvnp\b|scenic\s*railroad|brandywine/],
+  ['zoo', /\bzoo\b/],
+  ['stanhywet', /stan\s*hywet|hywet/],
+  ['blossom', /blossom|concert/],
+  ['grocery', /grocer|supermarket|acme|giant\s*eagle|walmart|target|store\b/],
   ['safety', /smoke\s*(?:detector|alarm)|carbon\s*monoxide|\bco\s*detector|fire\s*extinguish|first\s*aid|emergenc|\bsafety\b|hazard|911/],
   ['cameras', /camera|\bcams?\b|record(?:ing)?\b|surveillance|security\s*system/],
-  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers)?\b|cigar|\bvap(?:e|es|ing|or)\b|e-?cig|\bweed\b|marijuana|cannabis|\b420\b|hookah|\bjoints?\b|\bblunts?\b|tobacco/],
+  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers|y)?\b|cigar|\bcigs?\b|\bvap(?:e|es|ed|ing|or|es|ers?)\b|e-?cig|\bjuul|\bweed\b|marijuana|cannabis|\b420\b|hook?ah|shisha|\bjoints?\b|\bblunts?\b|tobacco|nicotine|\bbongs?\b|\bpipes?\b(?!\s*(?:burst|leak|froze))|\bdabs?\b|\bdabbing\b|\bkush\b|\bstoned?\b|\bget\s*high\b|light\s*up|ash\s*tray|swisher|backwoods/],
   ['parties', /\bpart(?:y|ies|ying)\b|\bevents?\b(?!\s*(?:in|near|around|this|nearby|going|happening|calendar))|gathering|celebrat|wedding|bachelor|birthday|get[\s-]*together|kickback|\bshower\s*party|baby\s*shower|bridal\s*shower|\bdj\b/],
   ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night/],
   ['quiet', /quiet|noise|noisy|\bloud\b|music|speaker|late\s*night/],
-  ['pets', /\bpets?\b|\bdogs?\b|\bcats?\b|puppy|kitten|animal|furry/],
+  ['pets', /\bpets?\b|\bdogs?\b|\bdoggy|\bpup(?:s|py|pies)?\b|\bcats?\b|kitt(?:en|y|ies)|animal|furry|lizard|reptile|snake|gecko|iguana|bearded\s*dragon|turtle|tortoise|\bbirds?\b|parrot|parakeet|budgie|\bfish\b|hamster|gerbil|guinea\s*pig|rabbit|bunn(?:y|ies)|ferret|\brats?\b|chinchilla|hedgehog|\bpigs?\b|chickens?|\bhorses?\b|\bgoats?\b|emotional\s*support|\besa\b|\bpooch|\bk9\b|canine|feline|critter|\bbreed\b|\bleash\b|litter\s*box|crate/],
   ['children', /\bkids?\b|child|children|baby|infant|toddler|famil(?:y|ies)/],
   ['age', /\bage\b|\bages\b|how\s*old|\b(?:18|21)\s*\+|(?:18|21)\s*(?:or\s*older|years)|minimum\s*age|under\s*(?:18|21)|underage|\bminors?\b/],
   ['occupancy', /how\s*many\s*(?:people|guests|adults|persons?)|max(?:imum)?\s*(?:guests|people|occupancy)|occupancy|capacity|sleeps?\s*how\s*many|fit\s*\d|\d+\s*(?:people|guests|adults)/],
@@ -49,6 +61,7 @@ const MATCHERS = [
   ['outdoor', /\bdeck\b|\byard\b|backyard|patio|outdoor|outside\s*space|porch/],
   ['accessibility', /wheelchair|accessib|\bstairs?\b|steps?\b|disab|mobility|elevator/],
   ['trash', /trash|garbage|recycl|rubbish|\bbins?\b/],
+  ['airport', /airport|\bfly(?:ing)?\s*in|\bflight|\bcak\b|\bcle\b|hopkins/],
   ['cancellation', /cancel|refund|change\s*(?:my\s*)?(?:dates|reservation)/],
   ['deposit', /deposit|pre-?auth|\bhold\b/],
   ['payment', /when\s*(?:do\s*i|should\s*i)\s*pay|pay(?:ment)?\s*(?:schedule|plan|due)|pay\s*in\s*full|upfront|up\s*front/],
@@ -80,6 +93,7 @@ export function detectIntent(message = '') {
     if (re.test(text) && !topics.includes(topic)) topics.push(topic);
   }
   if (topics.includes('earlycheckin') && topics.includes('checkin')) topics.splice(topics.indexOf('checkin'), 1);
+  if (!topics.length) topics.push(...fuzzyTopics(m));
   if (topics.length) return topics.slice(0, MAX_TOPICS).join('+');
   if (/\brules?\b|policies|\bpolicy\b|what'?s\s*(?:not\s*)?allowed|what\s*can'?t\s*(?:i|we)/.test(m)) return 'rules';
 
@@ -92,6 +106,53 @@ export function detectIntent(message = '') {
   if (/penthouse|which\s*(?:unit|home|place)|tell\s*me\s*about|\bunits?\b|\bhomes?\b|rentals|compare|difference|parkgate|oakdale/.test(m)) return 'units';
   if (/contact|email|phone|number|\bcall\b|reach|\bhost\b|owner|manager/.test(m)) return 'contact';
   return null;
+}
+
+// Typo tolerance: single words a guest might misspell, checked only when no exact match fired.
+const FUZZY = {
+  smoking: ['smoke', 'smoking', 'cigarette', 'cigarettes', 'hookah', 'vaping', 'marijuana', 'tobacco'],
+  pets: ['pets', 'puppy', 'kitten', 'lizard', 'animal', 'animals', 'reptile', 'hamster', 'rabbit', 'parrot'],
+  parties: ['party', 'parties', 'birthday', 'wedding', 'gathering', 'celebration'],
+  visitors: ['visitor', 'visitors', 'friends'],
+  quiet: ['quiet', 'noise', 'loud', 'music'],
+  checkin: ['checkin', 'checkout', 'arrival', 'arrive', 'departure', 'code'],
+  parking: ['parking', 'driveway', 'garage', 'vehicle'],
+  wifi: ['wifi', 'internet', 'password', 'wireless'],
+  tv: ['television', 'cable', 'netflix', 'streaming'],
+  kitchen: ['kitchen', 'cooking', 'microwave', 'refrigerator', 'fridge', 'coffee'],
+  laundry: ['laundry', 'washer', 'dryer'],
+  dishwasher: ['dishwasher'],
+  grill: ['grill', 'barbecue'],
+  ac: ['conditioning', 'heating', 'thermostat'],
+  bath: ['bathtub', 'shower', 'bathroom', 'jacuzzi'],
+  linens: ['towels', 'linens', 'sheets', 'blankets', 'pillows', 'shampoo'],
+  trash: ['trash', 'garbage', 'recycling'],
+  cancellation: ['cancel', 'cancellation', 'refund'],
+  deposit: ['deposit'],
+  accessibility: ['wheelchair', 'accessible', 'stairs'],
+  cameras: ['camera', 'cameras', 'security'],
+};
+function editDistanceAtMost1(a, b) {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++;
+    else if (b.length > a.length) j++;
+    else if (a[i + 1] === b[j] && a[i] === b[j + 1]) { i += 2; j += 2; } // swapped letters
+    else { i++; j++; }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+export function fuzzyTopics(m) {
+  const words = m.split(/[^a-z0-9]+/).filter(w => w.length >= 4);
+  const found = [];
+  for (const [topic, keys] of Object.entries(FUZZY)) {
+    if (words.some(w => keys.some(k => editDistanceAtMost1(w, k)))) found.push(topic);
+  }
+  return found;
 }
 
 export function detectPropertyMention(message = '') {

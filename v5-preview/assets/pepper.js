@@ -4,7 +4,7 @@ import {
   detectPropertyMention,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js';
+} from './pepper-core.js?v=20261209e';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -12,7 +12,7 @@ const SESSION_KEY = 'ovr-pepper-session-v5';
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209e', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
 
@@ -301,10 +301,18 @@ if (root) {
           videoEl.poster = `${mediaBase}pepper-${state}.webp`;
           videoEl.src = nextSrc;
           videoEl.load();
-          videoEl.play().catch(() => {});
         }
+        // Idle loops. Thinking/talking play their full clip once (~15 s), then return to idle.
+        videoEl.loop = state === 'idle';
+        if (state !== 'idle') videoEl.currentTime = 0;
+        videoEl.play().catch(() => {});
       }
     };
+    if (videoEl) {
+      videoEl.addEventListener('ended', () => {
+        if (stage?.getAttribute('data-state') !== 'idle') setAvatarState('idle');
+      });
+    }
 
     const renderThread = () => {
       thread.innerHTML = '';
@@ -321,6 +329,8 @@ if (root) {
     const setOpen = (open) => {
       drawer.hidden = !open;
       fab.setAttribute('aria-expanded', open ? 'true' : 'false');
+      // The floating head steps aside while the chat is open; Pepper is in the panel.
+      fab.classList.toggle('is-away', open);
       if (open) {
         setAvatarState('idle');
         renderThread();
@@ -381,12 +391,17 @@ if (root) {
       const intent = detectIntentWithHistory(text, cleaned);
       const reply = safeReply(answer(knowledge, propId, intent));
 
-      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 280));
+      // Let the thinking state show for a beat so guests see Pepper working.
+      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 1100));
       history.push({ role: 'assistant', text: reply, intent });
       saveHistory(history);
       renderThread();
-      setAvatarState('talking');
-      revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+      // A question Pepper can't answer keeps the waiting (thinking) clip; real answers get the talking clip.
+      const unanswered = intent === 'unknown' || !intent;
+      setAvatarState(unanswered ? 'thinking' : 'talking');
+      if (stateLabel && unanswered) stateLabel.textContent = 'Checking with host';
+      // Safety net if the video can't play (reduced motion, autoplay blocked): fall back to idle after the clip length.
+      revertTimer = setTimeout(() => setAvatarState('idle'), reducedMotion ? 3200 : 15500);
     };
 
     form.addEventListener('submit', (e) => {

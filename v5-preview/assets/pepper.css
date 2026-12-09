@@ -396,3 +396,13 @@
 .pepper-fab.has-3d .pepper-fab-head {
   opacity: 0;
 }
+
+/* Floating head hides while the chat panel is open */
+.pepper-fab.is-away {
+  opacity: 0;
+  transform: scale(0.6) translateY(12px);
+  pointer-events: none;
+  visibility: hidden;
+  animation: none;
+  transition: opacity 0.25s ease, transform 0.25s ease, visibility 0s linear 0.25s;
+}

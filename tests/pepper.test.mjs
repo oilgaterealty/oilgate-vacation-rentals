@@ -72,7 +72,22 @@ const CASES = [
   ['can my boyfriend stay over', PG, ['3 visitors', 'overnight'], []],
   ['can I check in at 1pm', U2, ['early check-in'], []],
   ['thanks!', U1, ["You're welcome"], []],
-  ['how far is the airport', U1, ["don't have a verified answer"], []],
+  ['how far is the airport', U1, ['Akron-Canton Airport (CAK)'], []],
+  ['do you have a helipad', U1, ["don't have a verified answer"], []],
+  // Owner's live tests (Dec 8): paraphrases must land in the right category.
+  ['can i bring my lizard?', U2, ['pets are not allowed', 'reptiles'], []],
+  ['is my bearded dragon ok', PG, ['pets are not allowed'], []],
+  ['can I bring my emotional support animal', U1, ['service animal'], []],
+  ['can I smoke hookah?', U2, ['Smoking is not allowed', 'hookah'], []],
+  ['can we vape', U1, ['Smoking is not allowed'], []],
+  ['is 420 friendly', PG, ['Smoking is not allowed'], []],
+  ['can i smok inside', U1, ['Smoking is not allowed'], []],
+  ['are pest allowed', PG, ['pets are not allowed'], []],
+  ['wifi pasword?', U2, ['Wi-Fi'], []],
+  ['how close is the nearest swensons?', U2, ['40 S. Hawkins Ave', 'minutes'], ['LeBron']],
+  ['how far is highland square', U1, ['Highland Square', 'minutes'], []],
+  ['is the zoo close', PG, ['Akron Zoo'], []],
+  ['is cuyahoga valley national park nearby', U1, ['Cuyahoga Valley National Park'], []],
   // Multi-topic question answers both.
   ['can I smoke or bring my cat?', U1, ['Smoking is not allowed', 'pets are not allowed'], []],
   // Unknowns are honest, not a recycled answer.

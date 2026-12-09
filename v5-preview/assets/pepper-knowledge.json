@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-09",
+  "version": "2026-12-09c",
   "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file.",
   "common": {
     "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
@@ -7,8 +7,8 @@
     "cleaning": "No cleaning fees, ever, unless house rules are broken.",
     "checkin": "Check-in starts at 3:00 PM and checkout is by 11:00 AM (Akron local time). Your personal smart lock door code is sent at 2:45 PM on check-in day. Entry is keyless at every home.",
     "earlycheckin": "Standard times are check-in from 3:00 PM and checkout by 11:00 AM. The house rules ask guests to keep to those times unless arrangements were made in advance, so email oilgaterealty@gmail.com before your stay to ask about an early check-in or late checkout. It depends on the schedule and isn't set until the host replies.",
-    "pets": "No, pets are not allowed. All three of our Akron homes are pet-free. If you have a question about a service animal, email oilgaterealty@gmail.com before booking.",
-    "smoking": "No. Smoking is not allowed at any of our homes. The house rules say no cigarette smoking in the home, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee. If you have a question the rules don't spell out, like smoking outdoors, email oilgaterealty@gmail.com first.",
+    "pets": "No, pets are not allowed. All three of our Akron homes are pet-free, and that covers every kind of animal, from dogs and cats to reptiles, birds, fish, and small animals. If you have a question about a service animal, email oilgaterealty@gmail.com before booking.",
+    "smoking": "No. Smoking is not allowed at any of our homes, and that includes cigarettes, cigars, vapes, hookah, and marijuana. The house rules say no cigarette smoking in the home, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee. If you have a question the rules don't spell out, like smoking outdoors, email oilgaterealty@gmail.com first.",
     "parties": "No parties or events. The house rules limit you to 3 visitors at a time in the home, and no overnight visitors unless approved and paid for in advance. Quiet hours are 10:00 PM to 10:00 AM.",
     "visitors": "You can have up to 3 visitors at a time in the home. Visitors can't stay overnight unless that was approved and paid for in advance. Overnight guests (up to 6) must all be listed on the booking, and parties aren't allowed.",
     "quiet": "Quiet hours are 10:00 PM to 10:00 AM (Akron local time). Outside quiet hours, please still avoid excessive noise out of respect for the neighbors.",
@@ -29,11 +29,23 @@
     "deposit": "A security deposit pre-authorization (USD 100) is held on your card 1 day before arrival and voided 5 days after departure. It's a hold, not a charge, and your card issuer decides when released funds show up.",
     "payment": "100% of the total is due at the time of reservation. Pay only through Reserve checkout, never in chat.",
     "rules": "House rules at every home:\n• No parties. Up to 3 visitors at a time; no overnight visitors unless approved and paid for.\n• No smoking in the home.\n• No pets.\n• Quiet hours 10:00 PM to 10:00 AM, and no excessive noise at any time.\n• Up to 6 overnight guests, all listed on the booking. Person booking must be 18+.\n• Check-in from 3:00 PM, checkout by 11:00 AM.\n• Trash and recycling to the curb Sunday night for Monday pickup.\n• No alterations, like rearranging furniture, without permission.\n• Guests are responsible for damage they cause.",
-    "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, downtown Akron, LeBron James' I PROMISE School, the LeBron James Home Court museum, and Blossom Music Center.",
+    "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, downtown Akron, LeBron James' I PROMISE School, and the LeBron James Home Court museum. Parkgate is also close to Sand Run Metro Park. Around Akron you'll find Cuyahoga Valley National Park, the Akron Zoo, Stan Hywet Hall & Gardens, and Blossom Music Center. Use the Reserve section's map, or your maps app, for exact drive times from the home you book.",
     "booking": "To book: pick your stay in the Choose your stay selector, enter Check in, Check out, and Guests under Find your dates, and click Reserve to see your exact live total and finish checkout.",
     "contact": "Email us anytime at oilgaterealty@gmail.com, or click Reserve above to review dates and checkout. We never share personal phone numbers.",
     "thanks": "You're welcome! Anything else about your stay? I can help with house rules, check-in, parking, amenities, or nearby spots.",
-    "unknown": "I only answer from our verified listing details, and I don't have a verified answer for that one. Email oilgaterealty@gmail.com and the host will help. You can also ask me about house rules, smoking, pets, parties, check-in, parking, beds, amenities, or nearby spots."
+    "unknown": "I only answer from our verified listing details, and I don't have a verified answer for that one. Email oilgaterealty@gmail.com and the host will help. You can also ask me about house rules, smoking, pets, parties, check-in, parking, beds, amenities, or nearby spots.",
+    "airport": "The closest airport is Akron-Canton Airport (CAK), roughly a 20 to 30 minute drive from our homes. Cleveland Hopkins (CLE) is roughly 40 to 50 minutes away. Drive times are approximate and depend on traffic and which home you book.",
+    "swensons": "The closest Swenson's is the original drive-in at 40 S. Hawkins Ave in West Akron, usually about 5 to 10 minutes by car from all three homes. There's another Akron location at 40 Brookmont Rd (Fairlawn/Montrose area), plus one at 658 E. Cuyahoga Falls Ave. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "highlandsq": "Highland Square, Akron's walkable strip of restaurants, bars and shops along W. Market St, is about 5 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "downtown": "Downtown Akron is roughly 5 to 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "homecourt": "The LeBron James Home Court museum (House Three Thirty) is in downtown Akron, roughly 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "ipromise": "LeBron James' I PROMISE School is in Akron, a short drive from all three homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "sandrun": "Sand Run Metro Park, with wooded trails and picnic areas, is a short drive from our homes and especially close to Parkgate. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "cvnp": "Cuyahoga Valley National Park, with hiking, waterfalls and the scenic railroad, is roughly 15 to 25 minutes north of our homes by car. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "zoo": "The Akron Zoo is roughly 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "stanhywet": "Stan Hywet Hall & Gardens, the historic estate on N. Portage Path, is roughly 5 to 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "blossom": "Blossom Music Center in Cuyahoga Falls, the big summer concert venue, is roughly 20 to 25 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
+    "grocery": "Every home has a full private kitchen, and there are grocery stores a few minutes' drive away in West Akron. Your maps app will show the closest one to the home you book."
   },
   "properties": {
     "603326": {
