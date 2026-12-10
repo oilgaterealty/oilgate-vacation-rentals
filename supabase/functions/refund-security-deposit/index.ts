@@ -1,8 +1,15 @@
 // Supabase Edge Function: refund-security-deposit
-// Protected server-side admin endpoint for executing full or partial Stripe Refunds
-// (/v1/refunds) after checkout inspection, or recording deposit retention with notes.
-// Enforces Bearer token auth, STRIPE_MODE=live guard against sk_live_ keys, and
-// per-refund Idempotency-Key.
+// 1-Click Damage Claim Hold & Claim Resolution endpoint for Oilgate Vacation Rentals.
+//
+// ZERO MANUAL REFUNDS ON CLEAN STAYS:
+// Clean stays require zero host action — `auto-refund-deposits` automatically refunds
+// collected deposits after checkout + configured delay.
+// This endpoint ONLY handles rare stays with damage:
+//   - pause_claim_hold (1-click "Pause Auto-Refund (Damage Claim)") -> sets claim_hold = true
+//   - release_claim_hold (only when claim_hold = true) -> sets claim_hold = false so auto-refund resumes
+//   - resolve_partial_refund (only when claim_hold = true) -> issues partial/full Stripe Refund
+//   - retain (only when claim_hold = true) -> retains deposit with required damage/inspection notes
+// Plain manual refunds on clean stays (claim_hold = false) are explicitly refused (HTTP 409).
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -13,7 +20,7 @@ const ALLOWED_ORIGINS = new Set([
   'http://localhost:3000'
 ]);
 
-const REFUNDABLE_STATUSES = new Set(['collected', 'inspection_pending', 'refunded_partial']);
+const MODIFIABLE_STATUSES = new Set(['collected', 'inspection_pending', 'refunded_partial']);
 const VALID_REASONS = new Set(['requested_by_customer', 'duplicate', 'fraudulent']);
 
 function corsHeaders(origin: string | null): Record<string, string> {
@@ -45,6 +52,27 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+function normalizeClaimAction(rawAction: unknown): string {
+  const normalized = String(rawAction || '').trim().toLowerCase();
+  if (normalized === 'pause' || normalized === 'claim_hold' || normalized === 'pause_claim_hold') {
+    return 'pause_claim_hold';
+  }
+  if (normalized === 'release' || normalized === 'resume' || normalized === 'release_claim_hold') {
+    return 'release_claim_hold';
+  }
+  if (
+    normalized === 'partial_refund' ||
+    normalized === 'resolve_refund' ||
+    normalized === 'resolve_partial_refund'
+  ) {
+    return 'resolve_partial_refund';
+  }
+  if (normalized === 'retain' || normalized === 'resolve_retain') {
+    return 'retain';
+  }
+  return normalized;
+}
+
 interface DepositRow {
   id: string;
   deposit_ref: string;
@@ -53,12 +81,18 @@ interface DepositRow {
   property_id: string;
   channel_source: string;
   lodgify_reservation_id: string | null;
+  auto_refund_at: string | null;
+  claim_hold: boolean;
+  claim_hold_reason: string | null;
+  claim_hold_at: string | null;
+  claim_hold_by: string | null;
   deposit_amount_cents: number;
   refunded_amount_cents: number;
   deposit_status: string;
   deposit_payment_intent_id: string | null;
   deposit_charge_id: string | null;
   deposit_refund_id: string | null;
+  stripe_refund_id: string | null;
 }
 
 Deno.serve(async (req: Request) => {
@@ -72,10 +106,13 @@ Deno.serve(async (req: Request) => {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const expectedAdminToken = Deno.env.get('OVR_ADMIN_REFUND_TOKEN') || serviceRoleKey;
+  const expectedAdminToken =
+    Deno.env.get('OVR_ADMIN_CLAIM_TOKEN') ||
+    Deno.env.get('OVR_ADMIN_REFUND_TOKEN') ||
+    serviceRoleKey;
 
   if (!expectedAdminToken) {
-    return jsonResponse({ error: 'Admin refund token is not configured on the server.' }, 503, origin);
+    return jsonResponse({ error: 'Admin claim token is not configured on the server.' }, 503, origin);
   }
 
   const authHeader = req.headers.get('authorization') || '';
@@ -143,20 +180,146 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Security deposit record not found.' }, 404, origin);
   }
 
-  const action = String(body.action || 'refund').trim().toLowerCase();
-  const inspectionNotes = String(body.inspectionNotes || '').trim().slice(0, 1000);
+  const action = normalizeClaimAction(body.action);
+  const claimHoldReason = String(body.claimHoldReason || body.reasonText || body.inspectionNotes || '')
+    .trim()
+    .slice(0, 1000);
+  const claimHoldBy = String(body.claimHoldBy || body.actor || 'host').trim().slice(0, 120) || 'host';
   const nowIso = new Date().toISOString();
 
+  if (action === 'refund') {
+    return jsonResponse(
+      {
+        error:
+          'Manual refunds on clean stays are eliminated. Clean stays auto-refund after checkout; use pause_claim_hold for damage claims and resolve_partial_refund when claim_hold is active.'
+      },
+      409,
+      origin
+    );
+  }
+
+  if (action === 'pause_claim_hold') {
+    if (row.deposit_status !== 'collected') {
+      return jsonResponse(
+        { error: `Cannot pause auto-refund for deposit in status "${row.deposit_status}".` },
+        409,
+        origin
+      );
+    }
+
+    await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      method: 'PATCH',
+      headers: dbHeaders,
+      body: JSON.stringify({
+        claim_hold: true,
+        claim_hold_reason: claimHoldReason || row.claim_hold_reason || null,
+        claim_hold_at: nowIso,
+        claim_hold_by: claimHoldBy,
+        updated_at: nowIso
+      })
+    });
+
+    if (row.deposit_payment_intent_id) {
+      await fetch(
+        `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
+        {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            claim_hold: true,
+            claim_hold_reason: claimHoldReason || row.claim_hold_reason || null,
+            claim_hold_at: nowIso,
+            claim_hold_by: claimHoldBy,
+            updated_at: nowIso
+          })
+        }
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      action: 'pause_claim_hold',
+      depositId: row.id,
+      depositRef: row.deposit_ref,
+      claimHold: true,
+      claimHoldReason: claimHoldReason || row.claim_hold_reason || null,
+      claimHoldAt: nowIso,
+      claimHoldBy,
+      autoRefundAt: row.auto_refund_at
+    }, 200, origin);
+  }
+
+  if (action === 'release_claim_hold') {
+    if (!row.claim_hold) {
+      return jsonResponse(
+        { error: 'Claim hold is not active on this deposit.' },
+        409,
+        origin
+      );
+    }
+    if (!MODIFIABLE_STATUSES.has(row.deposit_status)) {
+      return jsonResponse(
+        { error: `Deposit in status "${row.deposit_status}" cannot release a claim hold.` },
+        409,
+        origin
+      );
+    }
+
+    await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      method: 'PATCH',
+      headers: dbHeaders,
+      body: JSON.stringify({
+        claim_hold: false,
+        claim_hold_reason: null,
+        inspection_notes: claimHoldReason || null,
+        updated_at: nowIso
+      })
+    });
+
+    if (row.deposit_payment_intent_id) {
+      await fetch(
+        `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
+        {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            claim_hold: false,
+            claim_hold_reason: null,
+            inspection_notes: claimHoldReason || null,
+            updated_at: nowIso
+          })
+        }
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      action: 'release_claim_hold',
+      depositId: row.id,
+      depositRef: row.deposit_ref,
+      claimHold: false,
+      autoRefundAt: row.auto_refund_at
+    }, 200, origin);
+  }
+
   if (action === 'retain') {
-    if (!REFUNDABLE_STATUSES.has(row.deposit_status)) {
+    if (!row.claim_hold) {
+      return jsonResponse(
+        { error: 'Pause Auto-Refund (Damage Claim) must be active before retaining a deposit.' },
+        409,
+        origin
+      );
+    }
+    if (!MODIFIABLE_STATUSES.has(row.deposit_status)) {
       return jsonResponse(
         { error: `Deposit in status "${row.deposit_status}" cannot be retained.` },
         409,
         origin
       );
     }
-    if (!inspectionNotes) {
-      return jsonResponse({ error: 'Inspection notes are required when retaining a security deposit.' }, 400, origin);
+    const notes = claimHoldReason || row.claim_hold_reason || '';
+    if (!notes) {
+      return jsonResponse({ error: 'Damage claim notes are required when retaining a security deposit.' }, 400, origin);
     }
 
     await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
@@ -164,7 +327,7 @@ Deno.serve(async (req: Request) => {
       headers: dbHeaders,
       body: JSON.stringify({
         deposit_status: 'retained',
-        inspection_notes: inspectionNotes,
+        inspection_notes: notes,
         inspected_at: nowIso,
         updated_at: nowIso
       })
@@ -178,7 +341,7 @@ Deno.serve(async (req: Request) => {
           headers: dbHeaders,
           body: JSON.stringify({
             deposit_status: 'retained',
-            inspection_notes: inspectionNotes,
+            inspection_notes: notes,
             inspected_at: nowIso,
             updated_at: nowIso
           })
@@ -189,20 +352,40 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({
       ok: true,
       action: 'retain',
+      depositId: row.id,
       depositRef: row.deposit_ref,
       depositStatus: 'retained',
-      inspectionNotes,
+      claimHold: true,
+      inspectionNotes: notes,
       inspectedAt: nowIso
     }, 200, origin);
   }
 
-  if (action !== 'refund') {
-    return jsonResponse({ error: 'Unsupported action. Use "refund" or "retain".' }, 400, origin);
+  if (action !== 'resolve_partial_refund') {
+    return jsonResponse(
+      {
+        error:
+          'Unsupported action. Use "pause_claim_hold", "release_claim_hold", "resolve_partial_refund", or "retain".'
+      },
+      400,
+      origin
+    );
   }
 
-  if (!REFUNDABLE_STATUSES.has(row.deposit_status)) {
+  if (!row.claim_hold) {
     return jsonResponse(
-      { error: `Deposit in status "${row.deposit_status}" is not eligible for refund.` },
+      {
+        error:
+          'Claim hold must be active (pause_claim_hold) before resolving a damage claim refund. Clean stays auto-refund without manual steps.'
+      },
+      409,
+      origin
+    );
+  }
+
+  if (!MODIFIABLE_STATUSES.has(row.deposit_status)) {
+    return jsonResponse(
+      { error: `Deposit in status "${row.deposit_status}" is not eligible for claim resolution.` },
       409,
       origin
     );
@@ -240,6 +423,7 @@ Deno.serve(async (req: Request) => {
 
   const reasonRaw = String(body.reason || 'requested_by_customer').trim();
   const reason = VALID_REASONS.has(reasonRaw) ? reasonRaw : 'requested_by_customer';
+  const notes = claimHoldReason || row.claim_hold_reason || '';
 
   const formParams = new URLSearchParams();
   if (row.deposit_payment_intent_id) {
@@ -249,21 +433,22 @@ Deno.serve(async (req: Request) => {
   }
   formParams.set('amount', String(refundAmountCents));
   formParams.set('reason', reason);
-  formParams.set('metadata[purpose]', 'refundable_security_deposit_refund');
+  formParams.set('metadata[purpose]', 'damage_claim_resolution_refund');
+  formParams.set('metadata[deposit_id]', row.id);
   formParams.set('metadata[deposit_ref]', row.deposit_ref);
   formParams.set('metadata[property_id]', row.property_id);
   if (row.lodgify_reservation_id) {
     formParams.set('metadata[lodgify_reservation_id]', row.lodgify_reservation_id);
   }
-  if (inspectionNotes) {
-    formParams.set('metadata[inspection_notes]', inspectionNotes.slice(0, 450));
+  if (notes) {
+    formParams.set('metadata[claim_notes]', notes.slice(0, 450));
   }
 
   const customIdemp = typeof body.idempotencyKey === 'string'
     ? body.idempotencyKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
   const idempotencyKey =
-    customIdemp || `ovr-dep-refund-${row.deposit_ref}-${alreadyRefunded + refundAmountCents}`.slice(0, 120);
+    customIdemp || `ovr-claim-resolve-${row.id}-${alreadyRefunded + refundAmountCents}`.slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
     method: 'POST',
@@ -285,7 +470,9 @@ Deno.serve(async (req: Request) => {
   }
 
   const newTotalRefunded = alreadyRefunded + refundAmountCents;
-  const nextStatus = newTotalRefunded >= row.deposit_amount_cents ? 'refunded_full' : 'refunded_partial';
+  const isFullRefund = newTotalRefunded >= row.deposit_amount_cents;
+  const nextStatus = isFullRefund ? 'refunded_full' : 'refunded_partial';
+  const nextClaimHold = isFullRefund ? false : true;
   const resolvedChargeId =
     typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
 
@@ -294,10 +481,12 @@ Deno.serve(async (req: Request) => {
     headers: dbHeaders,
     body: JSON.stringify({
       deposit_status: nextStatus,
+      claim_hold: nextClaimHold,
       deposit_charge_id: resolvedChargeId,
       deposit_refund_id: stripeRefund.id,
+      stripe_refund_id: stripeRefund.id,
       refunded_amount_cents: newTotalRefunded,
-      inspection_notes: inspectionNotes || null,
+      inspection_notes: notes || null,
       inspected_at: nowIso,
       refunded_at: nowIso,
       updated_at: nowIso
@@ -312,10 +501,12 @@ Deno.serve(async (req: Request) => {
         headers: dbHeaders,
         body: JSON.stringify({
           deposit_status: nextStatus,
+          claim_hold: nextClaimHold,
           deposit_charge_id: resolvedChargeId,
           deposit_refund_id: stripeRefund.id,
+          stripe_refund_id: stripeRefund.id,
           refunded_amount_cents: newTotalRefunded,
-          inspection_notes: inspectionNotes || null,
+          inspection_notes: notes || null,
           inspected_at: nowIso,
           refunded_at: nowIso,
           updated_at: nowIso
@@ -326,9 +517,10 @@ Deno.serve(async (req: Request) => {
 
   return jsonResponse({
     ok: true,
-    action: 'refund',
+    action: 'resolve_partial_refund',
     refundId: stripeRefund.id,
     refundStatus: stripeRefund.status || 'succeeded',
+    depositId: row.id,
     depositRef: row.deposit_ref,
     paymentIntentId: row.deposit_payment_intent_id,
     chargeId: resolvedChargeId,
@@ -336,7 +528,8 @@ Deno.serve(async (req: Request) => {
     totalRefundedCents: newTotalRefunded,
     depositAmountCents: row.deposit_amount_cents,
     depositStatus: nextStatus,
-    inspectionNotes: inspectionNotes || null,
+    claimHold: nextClaimHold,
+    inspectionNotes: notes || null,
     inspectedAt: nowIso,
     refundedAt: nowIso,
     idempotencyKey,

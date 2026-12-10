@@ -67,7 +67,10 @@ async function findDepositRecord(
   const filters: string[] = [];
   if (paymentIntentId) filters.push(`deposit_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}`);
   if (chargeId) filters.push(`deposit_charge_id=eq.${encodeURIComponent(chargeId)}`);
-  if (refundId) filters.push(`deposit_refund_id=eq.${encodeURIComponent(refundId)}`);
+  if (refundId) {
+    filters.push(`stripe_refund_id=eq.${encodeURIComponent(refundId)}`);
+    filters.push(`deposit_refund_id=eq.${encodeURIComponent(refundId)}`);
+  }
 
   for (const filter of filters) {
     const res = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?${filter}&limit=1`, {
@@ -254,6 +257,7 @@ Deno.serve(async (req: Request) => {
               deposit_status: nextDepositStatus,
               deposit_charge_id: chargeId || existingDeposit.deposit_charge_id,
               deposit_refund_id: refundId,
+              stripe_refund_id: refundId,
               refunded_amount_cents: effectiveDepositRefunded,
               refunded_at: nowIso,
               updated_at: nowIso
@@ -268,6 +272,7 @@ Deno.serve(async (req: Request) => {
           deposit_status: nextDepositStatus,
           deposit_charge_id: chargeId,
           deposit_refund_id: refundId,
+          stripe_refund_id: refundId,
           refunded_amount_cents: effectiveDepositRefunded,
           refunded_at: nowIso,
           updated_at: nowIso
@@ -311,6 +316,7 @@ Deno.serve(async (req: Request) => {
               deposit_status: nextDepositStatus,
               deposit_charge_id: chargeId || existingDeposit.deposit_charge_id,
               deposit_refund_id: refundId,
+              stripe_refund_id: refundId,
               refunded_amount_cents: newRefunded,
               refunded_at: nowIso,
               updated_at: nowIso
@@ -328,6 +334,7 @@ Deno.serve(async (req: Request) => {
               body: JSON.stringify({
                 deposit_status: nextDepositStatus,
                 deposit_refund_id: refundId,
+                stripe_refund_id: refundId,
                 refunded_amount_cents: newRefunded,
                 refunded_at: nowIso,
                 updated_at: nowIso

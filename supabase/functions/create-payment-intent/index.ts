@@ -24,6 +24,9 @@ const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay
 const VALID_CHANNELS = new Set(['direct', 'airbnb', 'vrbo', 'booking_com', 'lodgify']);
 const MIN_DEPOSIT_CENTS = 2500;
 const MAX_DEPOSIT_CENTS = 250000;
+const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
+const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h = 2 days post-checkout
+const MAX_AUTO_REFUND_DELAY_HOURS = 336;
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -59,6 +62,28 @@ function resolveDefaultDepositCents(): number {
     return raw;
   }
   return 10000;
+}
+
+function resolveAutoRefundDelayHours(requested: unknown): number {
+  const envDefaultRaw = Number(Deno.env.get('OVR_AUTO_REFUND_DELAY_HOURS') || String(DEFAULT_AUTO_REFUND_DELAY_HOURS));
+  const envDefault =
+    Number.isInteger(envDefaultRaw) && envDefaultRaw >= 1 && envDefaultRaw <= MAX_AUTO_REFUND_DELAY_HOURS
+      ? envDefaultRaw
+      : DEFAULT_AUTO_REFUND_DELAY_HOURS;
+
+  if (requested == null || requested === '') return envDefault;
+  const parsed = Number(requested);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_AUTO_REFUND_DELAY_HOURS) {
+    return parsed;
+  }
+  return envDefault;
+}
+
+function computeAutoRefundAt(checkoutDate: string, delayHours: number): string | null {
+  const checkoutMs = parseIsoUtc(checkoutDate);
+  if (checkoutMs === null) return null;
+  const refundMs = checkoutMs + (DEFAULT_CHECKOUT_HOUR_UTC + delayHours) * 3600000;
+  return new Date(refundMs).toISOString();
 }
 
 Deno.serve(async (req: Request) => {
@@ -133,8 +158,9 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  const arrival = String(body.arrival || '').trim();
-  const departure = String(body.departure || '').trim();
+  const arrival = String(body.checkinDate || body.checkin_date || body.arrival || '').trim();
+  const departure = String(body.checkoutDate || body.checkout_date || body.departure || '').trim();
+  const autoRefundDelayHours = resolveAutoRefundDelayHours(body.autoRefundDelayHours ?? body.auto_refund_delay_hours);
   let nights = 0;
   let guests = Number(body.guests || 2);
   let lodgingSubtotalCents = 0;
@@ -143,10 +169,13 @@ Deno.serve(async (req: Request) => {
   let totalCents = depositAmountCents;
 
   if (checkoutMode === 'security_deposit_only') {
-    if (arrival || departure) {
+    const endMs = parseIsoUtc(departure);
+    if (!endMs) {
+      return jsonResponse({ error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.' }, 400, origin);
+    }
+    if (arrival) {
       const startMs = parseIsoUtc(arrival);
-      const endMs = parseIsoUtc(departure);
-      if (!startMs || !endMs || endMs <= startMs) {
+      if (!startMs || endMs <= startMs) {
         return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
       }
       nights = Math.round((endMs - startMs) / 86400000);
@@ -188,6 +217,11 @@ Deno.serve(async (req: Request) => {
     ? `OVR-DEP-${propertyId}-${dateTag}-${randomSuffix}`
     : null;
 
+  const autoRefundAt = depositAmountCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null;
+  if (depositAmountCents > 0 && !autoRefundAt) {
+    return jsonResponse({ error: 'A valid check-out date is required to schedule automatic security deposit refund.' }, 400, origin);
+  }
+
   const description = checkoutMode === 'security_deposit_only'
     ? `Refundable security deposit - ${prop.name} (Reservation ${lodgifyReservationId}, ${channelSource})`
     : `${prop.name} (${arrival} to ${departure}, ${guests} guests${depositAmountCents > 0 ? ', includes refundable security deposit' : ''})`;
@@ -219,8 +253,18 @@ Deno.serve(async (req: Request) => {
   if (bookingRef) {
     formParams.set('metadata[booking_ref]', bookingRef);
   }
-  if (arrival) formParams.set('metadata[arrival]', arrival);
-  if (departure) formParams.set('metadata[departure]', departure);
+  if (arrival) {
+    formParams.set('metadata[arrival]', arrival);
+    formParams.set('metadata[checkin_date]', arrival);
+  }
+  if (departure) {
+    formParams.set('metadata[departure]', departure);
+    formParams.set('metadata[checkout_date]', departure);
+  }
+  if (autoRefundAt) {
+    formParams.set('metadata[auto_refund_at]', autoRefundAt);
+    formParams.set('metadata[auto_refund_delay_hours]', String(autoRefundDelayHours));
+  }
   if (nights > 0) formParams.set('metadata[nights]', String(nights));
   if (checkoutMode !== 'security_deposit_only') {
     formParams.set('metadata[guests]', String(guests));
@@ -285,6 +329,8 @@ Deno.serve(async (req: Request) => {
           deposit_amount_cents: depositAmountCents,
           deposit_status: depositAmountCents > 0 ? 'pending' : 'not_applicable',
           deposit_payment_intent_id: depositAmountCents > 0 ? stripeJson.id : null,
+          auto_refund_at: autoRefundAt,
+          claim_hold: false,
           total_cents: totalCents,
           currency: 'usd',
           stripe_payment_intent_id: stripeJson.id,
@@ -316,6 +362,10 @@ Deno.serve(async (req: Request) => {
           lodgify_reservation_id: lodgifyReservationId || null,
           arrival: arrival || null,
           departure: departure || null,
+          checkin_date: arrival || null,
+          checkout_date: departure || null,
+          auto_refund_at: autoRefundAt,
+          claim_hold: false,
           guest_name: guestName || 'Pending Guest Details',
           guest_email: guestEmail || 'pending@example.invalid',
           guest_phone: guestPhone || null,
@@ -339,6 +389,10 @@ Deno.serve(async (req: Request) => {
     captureMethod: 'automatic',
     channelSource,
     lodgifyReservationId: lodgifyReservationId || null,
+    checkinDate: arrival || null,
+    checkoutDate: departure || null,
+    autoRefundAt,
+    autoRefundDelayHours: depositAmountCents > 0 ? autoRefundDelayHours : null,
     mode: stripeMode,
     quote: {
       nights,

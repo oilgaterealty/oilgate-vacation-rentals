@@ -13,6 +13,7 @@
 import {
   PROPERTIES,
   DEFAULT_DEPOSIT_CENTS,
+  DEFAULT_AUTO_REFUND_DELAY_HOURS,
   calculateStayQuote,
   calculateDepositQuote,
   parseCheckoutUrlMode,
@@ -179,13 +180,19 @@ export async function mountUniversalCheckout({
       ? configuredDepositCents
       : DEFAULT_DEPOSIT_CENTS;
 
+  const configuredDelayHours = Number(resolvedConfig?.securityDeposit?.autoRefundDelayHours);
+  const autoRefundDelayHours =
+    Number.isInteger(configuredDelayHours) && configuredDelayHours > 0
+      ? configuredDelayHours
+      : DEFAULT_AUTO_REFUND_DELAY_HOURS;
+
   const state = {
     checkoutMode,
     propertyId:
       urlMode.propertyId ||
       (PROPERTIES[initialSelection?.propertyId] ? initialSelection.propertyId : '603326'),
-    arrival: urlMode.arrival || initialSelection?.arrival || (isDepositOnly ? '' : fallbackDates.arrival),
-    departure: urlMode.departure || initialSelection?.departure || (isDepositOnly ? '' : fallbackDates.departure),
+    arrival: urlMode.arrival || initialSelection?.arrival || fallbackDates.arrival,
+    departure: urlMode.departure || initialSelection?.departure || fallbackDates.departure,
     guests: Number(urlMode.guests || initialSelection?.guests || 2),
     lodgifyReservationId: urlMode.lodgifyReservationId || initialSelection?.lodgifyReservationId || '',
     channelSource:
@@ -196,6 +203,7 @@ export async function mountUniversalCheckout({
       urlMode.depositAmountCents ||
       initialSelection?.depositAmountCents ||
       defaultDepositCents,
+    autoRefundDelayHours,
     guestName: '',
     guestEmail: '',
     guestPhone: '',
@@ -211,7 +219,7 @@ export async function mountUniversalCheckout({
   if (!Number.isInteger(state.guests) || state.guests < 1 || state.guests > 6) {
     state.guests = 2;
   }
-  if (!isDepositOnly && state.departure <= state.arrival) {
+  if (state.departure <= state.arrival) {
     state.departure = addDaysIso(state.arrival, 3);
   }
 
@@ -222,7 +230,7 @@ export async function mountUniversalCheckout({
     if (heroTitleEl) heroTitleEl.textContent = 'Refundable security deposit';
     if (heroLeadEl) {
       heroLeadEl.textContent =
-        'Collected once for your full stay · Refunded after checkout inspection · No cleaning fees, ever';
+        `Collected once for your full stay · Automatically refunded ${autoRefundDelayHours} hours after checkout · No cleaning fees, ever`;
     }
   }
 
@@ -237,7 +245,8 @@ export async function mountUniversalCheckout({
         lodgifyReservationId: state.lodgifyReservationId,
         channelSource: state.channelSource,
         arrival: state.arrival,
-        departure: state.departure
+        departure: state.departure,
+        autoRefundDelayHours: state.autoRefundDelayHours
       });
     }
     return calculateStayQuote({
@@ -247,7 +256,8 @@ export async function mountUniversalCheckout({
       guests: state.guests,
       pricesData: resolvedPrices,
       includeDeposit,
-      depositAmountCents: state.depositAmountCents
+      depositAmountCents: state.depositAmountCents,
+      autoRefundDelayHours: state.autoRefundDelayHours
     });
   };
 
@@ -271,7 +281,7 @@ export async function mountUniversalCheckout({
     ? 'Pay your refundable security deposit'
     : 'Complete your reservation';
   const panelLead = isDepositOnly
-    ? 'Your deposit is collected once for the entire stay (never an expiring temporary hold) and refunded to your original payment method after checkout inspection.'
+    ? `Your deposit is tied to your stay dates (never an expiring temporary hold) and automatically refunded in full to your original payment method ${autoRefundDelayHours} hours after checkout with no action needed on clean stays.`
     : 'Select your payment method below. Every Akron home includes free parking, smart lock entry, and no cleaning fees.';
 
   root.innerHTML = `
@@ -393,7 +403,7 @@ export async function mountUniversalCheckout({
                 <label for="up-stay-select">Home</label>
                 <select id="up-stay-select" name="stay">${propertyOptionsHtml}</select>
               </div>
-              <div data-up-stay-dates-wrap ${isDepositOnly ? 'hidden' : ''}>
+              <div data-up-stay-dates-wrap>
                 <div class="up-fields-two">
                   <div class="up-field">
                     <label for="up-arrival">Check in</label>
@@ -401,10 +411,11 @@ export async function mountUniversalCheckout({
                   </div>
                   <div class="up-field">
                     <label for="up-departure">Check out</label>
-                    <input id="up-departure" name="departure" type="date" value="${escapeHtml(state.departure)}">
+                    <input id="up-departure" name="departure" type="date" required value="${escapeHtml(state.departure)}">
+                    <p class="up-field-error" id="up-err-departure" hidden></p>
                   </div>
                 </div>
-                <div class="up-field">
+                <div class="up-field" data-up-guests-wrap ${isDepositOnly ? 'hidden' : ''}>
                   <label for="up-guests">Guests</label>
                   <select id="up-guests" name="guests">${guestOptionsHtml}</select>
                 </div>
@@ -433,10 +444,11 @@ export async function mountUniversalCheckout({
             </dl>
 
             <div class="up-deposit-card" data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
-              <p class="up-deposit-card-title">Refunded after checkout inspection</p>
+              <p class="up-deposit-card-title">Automatic refund ${autoRefundDelayHours} hours after checkout</p>
               <p class="up-deposit-card-copy">
-                Collected once with checkout — never a 5-day card hold that expires mid-stay — and refunded in full to your original payment method after checkout inspection when house rules are met.
+                Collected once with checkout — never a 5-day card hold that expires mid-stay — and automatically refunded in full to your original payment method ${autoRefundDelayHours} hours after checkout with zero steps needed on clean stays.
               </p>
+              <p class="up-deposit-card-copy" data-up-auto-refund-date style="margin-top:6px;font-weight:600;"></p>
             </div>
 
             <p class="up-summary-note">Door code arrives at 2:45 PM on check-in day. Check-in 3:00 PM · Check-out 11:00 AM.</p>
@@ -549,9 +561,23 @@ export async function mountUniversalCheckout({
 
     const depositRow = root.querySelector('[data-up-deposit-row]');
     const depositCard = root.querySelector('[data-up-deposit-card]');
+    const autoRefundDateEl = root.querySelector('[data-up-auto-refund-date]');
     const showDeposit = (quote.depositAmountCents || 0) > 0;
     if (depositRow) depositRow.hidden = !showDeposit;
     if (depositCard) depositCard.hidden = !showDeposit;
+    if (autoRefundDateEl) {
+      if (showDeposit && quote.autoRefundAt) {
+        const formattedRefundDate = new Intl.DateTimeFormat('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+          timeZone: 'UTC'
+        }).format(new Date(quote.autoRefundAt));
+        autoRefundDateEl.textContent = `Scheduled automatic refund: ${formattedRefundDate}`;
+      } else {
+        autoRefundDateEl.textContent = '';
+      }
+    }
     root.querySelector('[data-up-deposit]').textContent = quote.formatted.securityDeposit || '$0.00';
     root.querySelector('[data-up-total]').textContent = quote.formatted.total;
     if (btnTotal) btnTotal.textContent = quote.formatted.total;
@@ -571,6 +597,16 @@ export async function mountUniversalCheckout({
     state.termsAccepted = termsInput.checked;
 
     let firstInvalid = null;
+
+    if (departureInput) {
+      state.departure = departureInput.value.trim();
+      if (!state.departure) {
+        setFieldError(departureInput, 'up-err-departure', 'Select your check-out date.');
+        firstInvalid ||= departureInput;
+      } else {
+        setFieldError(departureInput, 'up-err-departure', '');
+      }
+    }
 
     if (isDepositOnly && reservationInput) {
       if (state.lodgifyReservationId.length < 2) {
@@ -651,6 +687,9 @@ export async function mountUniversalCheckout({
         propertyId: state.propertyId,
         arrival: state.arrival,
         departure: state.departure,
+        checkinDate: state.arrival,
+        checkoutDate: state.departure,
+        autoRefundDelayHours: state.autoRefundDelayHours,
         guests: state.guests,
         guestName: state.guestName || 'Guest Checkout',
         guestEmail: state.guestEmail || '',

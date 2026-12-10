@@ -11,7 +11,8 @@
     "enabled": true,
     "defaultAmountCents": 10000,
     "captureMethod": "automatic",
-    "refundWindowNote": "Collected once at checkout so the deposit stays active for your entire stay, then refunded in full after checkout inspection when house rules are met."
+    "autoRefundDelayHours": 48,
+    "refundWindowNote": "Collected once with your stay and automatically refunded in full to your original payment method 48 hours after checkout with no action needed on clean stays."
   },
   "lodgifyChannelSync": {
     "enabled": true,

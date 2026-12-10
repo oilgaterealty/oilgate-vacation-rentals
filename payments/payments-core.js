@@ -12,6 +12,9 @@ export const MAX_NIGHTS = 90;
 export const DEFAULT_DEPOSIT_CENTS = 10000;
 export const MIN_DEPOSIT_CENTS = 2500;
 export const MAX_DEPOSIT_CENTS = 250000;
+export const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
+export const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h
+export const MAX_AUTO_REFUND_DELAY_HOURS = 336;
 
 export const CHANNEL_SOURCES = Object.freeze([
   'direct',
@@ -99,6 +102,109 @@ const SECRET_KEY_PATTERN = /^(sk|rk|whsec)_(test|live)_/i;
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
+ * Compute scheduled automatic deposit refund timestamp (`checkoutDate + delayHours`).
+ * Date-only values (`YYYY-MM-DD`) anchor to Akron 11:00 AM EST checkout (`16:00:00Z`).
+ */
+export function computeAutoRefundAt({
+  checkoutDate,
+  delayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS,
+  checkoutHourUtc = DEFAULT_CHECKOUT_HOUR_UTC
+} = {}) {
+  const numericDelay = Number(delayHours);
+  if (!Number.isFinite(numericDelay) || numericDelay < 1 || numericDelay > MAX_AUTO_REFUND_DELAY_HOURS) {
+    return null;
+  }
+
+  const cleanDate = typeof checkoutDate === 'string' ? checkoutDate.trim() : '';
+  if (!cleanDate) return null;
+
+  const midnightMs = parseIsoDateUtc(cleanDate);
+  if (midnightMs !== null) {
+    const hourOffset = Number.isFinite(Number(checkoutHourUtc)) ? Number(checkoutHourUtc) : DEFAULT_CHECKOUT_HOUR_UTC;
+    return new Date(midnightMs + (hourOffset + numericDelay) * 3600000).toISOString();
+  }
+
+  const parsedMs = Date.parse(cleanDate);
+  if (!Number.isFinite(parsedMs)) return null;
+  return new Date(parsedMs + numericDelay * 3600000).toISOString();
+}
+
+/**
+ * Build deterministic Stripe Refunds Idempotency-Key for automatic deposit refunds.
+ */
+export function buildAutoRefundIdempotencyKey(depositId) {
+  const cleanId = String(depositId || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._:-]/g, '')
+    .slice(0, 100);
+  if (!cleanId) return null;
+  return `ovr-auto-refund-${cleanId}`;
+}
+
+/**
+ * Evaluate whether a collected security deposit is eligible for scheduled automatic refund.
+ * Skips any deposit with `claim_hold = true`, prior `stripe_refund_id`, or future `auto_refund_at`.
+ */
+export function evaluateAutoRefundEligibility(
+  deposit = {},
+  { now = new Date(), stripeMode = 'test', stripeSecretKey = '' } = {}
+) {
+  const normalizedMode = stripeMode === 'live' ? 'live' : 'test';
+  if (normalizedMode !== 'live' && typeof stripeSecretKey === 'string' && stripeSecretKey.startsWith('sk_live_')) {
+    return {
+      eligible: false,
+      reason: 'live_key_blocked',
+      error: 'Refused live Stripe secret key while STRIPE_MODE is not live.'
+    };
+  }
+
+  const status = String(deposit?.deposit_status ?? deposit?.depositStatus ?? deposit?.status ?? '').trim();
+  if (status !== 'collected') {
+    return { eligible: false, reason: 'invalid_status', status };
+  }
+
+  const existingRefundId =
+    deposit?.stripe_refund_id ?? deposit?.stripeRefundId ?? deposit?.deposit_refund_id ?? deposit?.depositRefundId ?? null;
+  if (existingRefundId) {
+    return { eligible: false, reason: 'already_refunded', refundId: String(existingRefundId) };
+  }
+
+  if (deposit?.claim_hold === true || deposit?.claimHold === true) {
+    return { eligible: false, reason: 'claim_hold_active' };
+  }
+
+  const autoRefundAtRaw = deposit?.auto_refund_at ?? deposit?.autoRefundAt ?? null;
+  const scheduledMs = typeof autoRefundAtRaw === 'string' ? Date.parse(autoRefundAtRaw) : Number(autoRefundAtRaw);
+  if (!Number.isFinite(scheduledMs)) {
+    return { eligible: false, reason: 'missing_auto_refund_at' };
+  }
+
+  const nowMs = now instanceof Date ? now.getTime() : Date.parse(String(now));
+  if (!Number.isFinite(nowMs) || nowMs < scheduledMs) {
+    return { eligible: false, reason: 'before_auto_refund_at' };
+  }
+
+  const totalCollected = Number(deposit?.deposit_amount_cents ?? deposit?.depositAmountCents ?? 0);
+  const alreadyRefunded = Number(deposit?.refunded_amount_cents ?? deposit?.refundedAmountCents ?? 0);
+  const remainingCents = totalCollected - alreadyRefunded;
+  if (!Number.isInteger(totalCollected) || !Number.isInteger(remainingCents) || remainingCents <= 0) {
+    return { eligible: false, reason: 'zero_remaining_balance' };
+  }
+
+  const idempotencyKey = buildAutoRefundIdempotencyKey(deposit?.id ?? deposit?.depositId ?? deposit?.deposit_ref ?? deposit?.depositRef);
+  if (!idempotencyKey) {
+    return { eligible: false, reason: 'missing_deposit_id' };
+  }
+
+  return {
+    eligible: true,
+    reason: 'eligible',
+    refundAmountCents: remainingCents,
+    idempotencyKey
+  };
+}
+
+/**
  * Format cents as USD currency string.
  */
 export function formatUsd(cents) {
@@ -154,7 +260,8 @@ export function calculateStayQuote({
   pricesData = null,
   taxRate = DEFAULT_TAX_RATE,
   includeDeposit = false,
-  depositAmountCents = null
+  depositAmountCents = null,
+  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) {
@@ -210,6 +317,12 @@ export function calculateStayQuote({
   const stayTotalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
   const totalCents = stayTotalCents + resolvedDepositCents;
   const checkoutMode = resolvedDepositCents > 0 ? 'stay_with_deposit' : 'stay_only';
+  const resolvedDelayHours = Number.isInteger(Number(autoRefundDelayHours)) && Number(autoRefundDelayHours) > 0
+    ? Number(autoRefundDelayHours)
+    : DEFAULT_AUTO_REFUND_DELAY_HOURS;
+  const autoRefundAt = resolvedDepositCents > 0
+    ? computeAutoRefundAt({ checkoutDate: departure, delayHours: resolvedDelayHours })
+    : null;
 
   return {
     ok: true,
@@ -219,6 +332,10 @@ export function calculateStayQuote({
     propertyId: prop.id,
     arrival,
     departure,
+    checkinDate: arrival,
+    checkoutDate: departure,
+    autoRefundDelayHours: resolvedDepositCents > 0 ? resolvedDelayHours : null,
+    autoRefundAt,
     nights,
     guests: guestCount,
     currency: 'usd',
@@ -244,7 +361,7 @@ export function calculateStayQuote({
 
 /**
  * Calculate a standalone refundable security deposit quote for Lodgify/OTA stays
- * (Option A: real captured charge, refunded after checkout inspection).
+ * (Option A: real captured charge, tied to stay dates and auto-refunded after checkout).
  */
 export function calculateDepositQuote({
   propertyId = '603326',
@@ -252,7 +369,10 @@ export function calculateDepositQuote({
   lodgifyReservationId = '',
   channelSource = 'lodgify',
   arrival = '',
-  departure = ''
+  departure = '',
+  checkinDate = '',
+  checkoutDate = '',
+  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) {
@@ -289,16 +409,30 @@ export function calculateDepositQuote({
   }
 
   let nights = 0;
-  const cleanArrival = String(arrival || '').trim();
-  const cleanDeparture = String(departure || '').trim();
-  if (cleanArrival || cleanDeparture) {
+  const cleanArrival = String(checkinDate || arrival || '').trim();
+  const cleanDeparture = String(checkoutDate || departure || '').trim();
+  const endMs = parseIsoDateUtc(cleanDeparture);
+  if (!endMs) {
+    return {
+      ok: false,
+      error: 'Enter your stay check-out date so your deposit refund can be scheduled automatically.'
+    };
+  }
+  if (cleanArrival) {
     const startMs = parseIsoDateUtc(cleanArrival);
-    const endMs = parseIsoDateUtc(cleanDeparture);
-    if (!startMs || !endMs || endMs <= startMs) {
+    if (!startMs || endMs <= startMs) {
       return { ok: false, error: 'Check-out date must be after check-in date.' };
     }
     nights = Math.round((endMs - startMs) / 86400000);
   }
+
+  const resolvedDelayHours = Number.isInteger(Number(autoRefundDelayHours)) && Number(autoRefundDelayHours) > 0
+    ? Number(autoRefundDelayHours)
+    : DEFAULT_AUTO_REFUND_DELAY_HOURS;
+  const autoRefundAt = computeAutoRefundAt({
+    checkoutDate: cleanDeparture,
+    delayHours: resolvedDelayHours
+  });
 
   return {
     ok: true,
@@ -310,6 +444,10 @@ export function calculateDepositQuote({
     channelSource: cleanChannel,
     arrival: cleanArrival,
     departure: cleanDeparture,
+    checkinDate: cleanArrival,
+    checkoutDate: cleanDeparture,
+    autoRefundDelayHours: resolvedDelayHours,
+    autoRefundAt,
     nights,
     currency: 'usd',
     lodgingSubtotalCents: 0,
@@ -375,8 +513,10 @@ export function parseCheckoutUrlMode(search = '') {
   const guestsRaw = Number(params.get('guests'));
   const guests = Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6 ? guestsRaw : null;
 
-  const arrivalRaw = (params.get('arrival') || '').trim();
-  const departureRaw = (params.get('departure') || '').trim();
+  const arrivalRaw = (params.get('checkin_date') || params.get('checkin') || params.get('arrival') || '').trim();
+  const departureRaw = (params.get('checkout_date') || params.get('checkout') || params.get('departure') || '').trim();
+  const safeArrival = parseIsoDateUtc(arrivalRaw) ? arrivalRaw : '';
+  const safeDeparture = parseIsoDateUtc(departureRaw) ? departureRaw : '';
 
   return {
     checkoutMode,
@@ -384,8 +524,10 @@ export function parseCheckoutUrlMode(search = '') {
     lodgifyReservationId: reservation,
     channelSource,
     depositAmountCents,
-    arrival: parseIsoDateUtc(arrivalRaw) ? arrivalRaw : '',
-    departure: parseIsoDateUtc(departureRaw) ? departureRaw : '',
+    arrival: safeArrival,
+    departure: safeDeparture,
+    checkinDate: safeArrival,
+    checkoutDate: safeDeparture,
     guests
   };
 }
@@ -399,6 +541,9 @@ export function buildPaymentIntentPayload({
   propertyId = '603326',
   arrival = '',
   departure = '',
+  checkinDate = '',
+  checkoutDate = '',
+  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS,
   guests = 2,
   guestName = '',
   guestEmail = '',
@@ -419,14 +564,26 @@ export function buildPaymentIntentPayload({
     .replace(/[^A-Za-z0-9._-]/g, '')
     .slice(0, 80);
   const resolvedDepositCents = mode === 'stay_only' ? 0 : Number(depositAmountCents ?? DEFAULT_DEPOSIT_CENTS);
+  const resolvedCheckin = String(checkinDate || arrival || '').trim();
+  const resolvedCheckout = String(checkoutDate || departure || '').trim();
+  const resolvedDelayHours = Number.isInteger(Number(autoRefundDelayHours)) && Number(autoRefundDelayHours) > 0
+    ? Number(autoRefundDelayHours)
+    : DEFAULT_AUTO_REFUND_DELAY_HOURS;
+  const autoRefundAt = resolvedDepositCents > 0
+    ? computeAutoRefundAt({ checkoutDate: resolvedCheckout, delayHours: resolvedDelayHours })
+    : null;
 
   return {
     mode,
     checkoutMode: mode,
     captureMethod: 'automatic',
     propertyId: String(propertyId),
-    arrival: String(arrival || ''),
-    departure: String(departure || ''),
+    arrival: resolvedCheckin,
+    departure: resolvedCheckout,
+    checkinDate: resolvedCheckin,
+    checkoutDate: resolvedCheckout,
+    autoRefundDelayHours: resolvedDepositCents > 0 ? resolvedDelayHours : null,
+    autoRefundAt,
     guests: Number(guests) || 2,
     guestName: String(guestName || '').trim(),
     guestEmail: String(guestEmail || '').trim(),
@@ -441,22 +598,29 @@ export function buildPaymentIntentPayload({
       property_id: String(propertyId),
       channel_source: cleanChannel,
       lodgify_reservation_id: cleanReservation,
-      deposit_amount_cents: String(resolvedDepositCents)
+      deposit_amount_cents: String(resolvedDepositCents),
+      checkin_date: resolvedCheckin,
+      checkout_date: resolvedCheckout,
+      auto_refund_at: autoRefundAt || '',
+      auto_refund_delay_hours: resolvedDepositCents > 0 ? String(resolvedDelayHours) : ''
     }
   };
 }
 
 /**
- * Validate a post-checkout security deposit refund or retention action.
- * Strictly blocks live keys in test mode and refuses refunds exceeding remaining deposit.
+ * Validate 1-click "Pause Auto-Refund (Damage Claim)" toggle and damage claim resolution actions.
+ * Clean stays require zero manual intervention; partial refunds and retentions are allowed ONLY
+ * when `claimHold === true`.
  */
-export function validateSecurityDepositRefund({
-  depositAmountCents,
+export function validateClaimHoldAction({
+  action = 'pause_claim_hold',
+  depositStatus = 'collected',
+  claimHold = false,
+  claimHoldReason = '',
+  inspectionNotes = '',
+  depositAmountCents = 0,
   previouslyRefundedCents = 0,
   refundAmountCents = null,
-  depositStatus = 'collected',
-  action = 'refund',
-  inspectionNotes = '',
   stripeMode = 'test',
   stripeSecretKey = ''
 } = {}) {
@@ -465,20 +629,67 @@ export function validateSecurityDepositRefund({
     return { ok: false, error: 'Refused live Stripe secret key while STRIPE_MODE is not live.' };
   }
 
-  const normalizedAction = String(action || 'refund').trim().toLowerCase();
+  const rawAction = String(action || 'pause_claim_hold').trim().toLowerCase();
+  const normalizedAction =
+    rawAction === 'pause' || rawAction === 'claim_hold'
+      ? 'pause_claim_hold'
+      : rawAction === 'release' || rawAction === 'resume'
+        ? 'release_claim_hold'
+        : rawAction === 'partial_refund' || rawAction === 'resolve_refund'
+          ? 'resolve_partial_refund'
+          : rawAction === 'resolve_retain'
+            ? 'retain'
+            : rawAction;
+
+  if (normalizedAction === 'refund') {
+    return {
+      ok: false,
+      error:
+        'Manual refunds on clean stays are eliminated. Clean stays auto-refund after checkout; activate Pause Auto-Refund (Damage Claim) first for damage resolution.'
+    };
+  }
+
+  if (normalizedAction === 'pause_claim_hold') {
+    if (depositStatus !== 'collected') {
+      return { ok: false, error: `Cannot pause auto-refund for deposit in status "${depositStatus}".` };
+    }
+    return {
+      ok: true,
+      action: 'pause_claim_hold',
+      nextClaimHold: true,
+      claimHoldReason: String(claimHoldReason || inspectionNotes || '').trim() || null
+    };
+  }
+
   if (!REFUNDABLE_DEPOSIT_STATUSES.has(depositStatus)) {
     return { ok: false, error: `Deposit in status "${depositStatus}" cannot be modified.` };
   }
 
+  if (normalizedAction === 'release_claim_hold') {
+    if (!claimHold) {
+      return { ok: false, error: 'Claim hold is not active on this deposit.' };
+    }
+    return {
+      ok: true,
+      action: 'release_claim_hold',
+      nextClaimHold: false,
+      claimHoldReason: null
+    };
+  }
+
   if (normalizedAction === 'retain') {
-    const cleanNotes = String(inspectionNotes || '').trim();
+    if (!claimHold) {
+      return { ok: false, error: 'Pause Auto-Refund (Damage Claim) must be active before retaining a deposit.' };
+    }
+    const cleanNotes = String(claimHoldReason || inspectionNotes || '').trim();
     if (!cleanNotes) {
-      return { ok: false, error: 'Inspection notes are required when retaining a security deposit.' };
+      return { ok: false, error: 'Damage claim notes are required when retaining a security deposit.' };
     }
     return {
       ok: true,
       action: 'retain',
       nextDepositStatus: 'retained',
+      nextClaimHold: true,
       refundAmountCents: 0,
       totalRefundedCents: Number(previouslyRefundedCents) || 0,
       remainingRefundableCents: 0,
@@ -486,8 +697,18 @@ export function validateSecurityDepositRefund({
     };
   }
 
-  if (normalizedAction !== 'refund') {
-    return { ok: false, error: 'Unsupported action. Use "refund" or "retain".' };
+  if (normalizedAction !== 'resolve_partial_refund') {
+    return {
+      ok: false,
+      error: 'Unsupported action. Use "pause_claim_hold", "release_claim_hold", "resolve_partial_refund", or "retain".'
+    };
+  }
+
+  if (!claimHold) {
+    return {
+      ok: false,
+      error: 'Claim hold must be active (Pause Auto-Refund) before resolving a damage claim refund.'
+    };
   }
 
   const totalCollected = Number(depositAmountCents);
@@ -516,16 +737,47 @@ export function validateSecurityDepositRefund({
   }
 
   const newTotalRefunded = alreadyRefunded + requestedRefund;
-  const nextDepositStatus = newTotalRefunded >= totalCollected ? 'refunded_full' : 'refunded_partial';
+  const isFullRefund = newTotalRefunded >= totalCollected;
+  const nextDepositStatus = isFullRefund ? 'refunded_full' : 'refunded_partial';
 
   return {
     ok: true,
-    action: 'refund',
+    action: 'resolve_partial_refund',
     nextDepositStatus,
+    nextClaimHold: !isFullRefund,
     refundAmountCents: requestedRefund,
     totalRefundedCents: newTotalRefunded,
     remainingRefundableCents: totalCollected - newTotalRefunded
   };
+}
+
+/**
+ * Validate a damage-claim resolution action (manual refunds on clean stays are refused).
+ */
+export function validateSecurityDepositRefund({
+  depositAmountCents,
+  previouslyRefundedCents = 0,
+  refundAmountCents = null,
+  depositStatus = 'collected',
+  claimHold = false,
+  action = 'resolve_partial_refund',
+  inspectionNotes = '',
+  claimHoldReason = '',
+  stripeMode = 'test',
+  stripeSecretKey = ''
+} = {}) {
+  return validateClaimHoldAction({
+    action,
+    depositStatus,
+    claimHold,
+    claimHoldReason,
+    inspectionNotes,
+    depositAmountCents,
+    previouslyRefundedCents,
+    refundAmountCents,
+    stripeMode,
+    stripeSecretKey
+  });
 }
 
 /**

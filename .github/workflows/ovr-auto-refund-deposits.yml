@@ -1,0 +1,40 @@
+name: OVR Auto-Refund Security Deposits
+on:
+  schedule:
+    - cron: '15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Evaluate eligible deposits without calling Stripe Refunds'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  auto-refund-deposits:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger auto-refund-deposits Edge Function (or skip cleanly if unconfigured)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          OVR_CRON_SECRET: ${{ secrets.OVR_CRON_SECRET }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${OVR_CRON_SECRET:-}" ]; then
+            echo "Skipping auto-refund-deposits sweep: SUPABASE_URL and/or OVR_CRON_SECRET secrets are not configured yet."
+            exit 0
+          fi
+
+          ENDPOINT="${SUPABASE_URL%/}/functions/v1/auto-refund-deposits"
+          BODY="{\"source\":\"github-actions\",\"dryRun\":${DRY_RUN}}"
+
+          RESPONSE="$(curl --fail-with-body -sS -X POST "${ENDPOINT}" \
+            -H "Authorization: Bearer ${OVR_CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "${BODY}")"
+
+          echo "Auto-refund sweep summary:"
+          echo "${RESPONSE}"
