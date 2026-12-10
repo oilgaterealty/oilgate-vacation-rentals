@@ -472,3 +472,54 @@
     transition: none;
   }
 }
+
+/* Option A: Refundable Security Deposit & Standalone Reservation Summary */
+.up-reservation-meta {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--stone-light, #f7f4ee);
+  border: 1px solid var(--line, #ddd6ca);
+}
+
+.up-res-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 13.5px;
+}
+
+.up-res-row span {
+  color: var(--muted, #535c67);
+}
+
+.up-res-row strong {
+  color: var(--navy, #012342);
+  font-weight: 700;
+  word-break: break-word;
+  text-align: right;
+}
+
+.up-deposit-card {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--stone-light, #f7f4ee);
+  border: 1px solid var(--line, #ddd6ca);
+}
+
+.up-deposit-card-title {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--navy, #012342);
+}
+
+.up-deposit-card-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted, #535c67);
+}

@@ -7,6 +7,20 @@
   "paymentIntentEndpoint": "",
   "returnUrl": "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
   "applePayDomainVerified": false,
+  "securityDeposit": {
+    "enabled": true,
+    "defaultAmountCents": 10000,
+    "captureMethod": "automatic",
+    "refundWindowNote": "Collected once at checkout so the deposit stays active for your entire stay, then refunded in full after checkout inspection when house rules are met."
+  },
+  "lodgifyChannelSync": {
+    "enabled": true,
+    "channels": [
+      "airbnb",
+      "vrbo",
+      "booking_com"
+    ]
+  },
   "wallets": {
     "cards": true,
     "applePay": true,

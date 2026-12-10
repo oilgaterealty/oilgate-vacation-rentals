@@ -4,11 +4,19 @@
  * Mounts Stripe Express Checkout Element + Stripe Payment Element (Cards, Apple Pay,
  * Google Pay, Cash App Pay, PayPal) plus PayPal/Venmo SDK readiness and a safe
  * Test-Mode Preview when live/test Stripe keys are not yet connected.
+ *
+ * Supports:
+ * - Direct stay + collected refundable security deposit (stay_with_deposit)
+ * - Standalone refundable security deposit links for partner/channel reservations (?mode=deposit&reservation=...)
  */
 
 import {
   PROPERTIES,
+  DEFAULT_DEPOSIT_CENTS,
   calculateStayQuote,
+  calculateDepositQuote,
+  parseCheckoutUrlMode,
+  buildPaymentIntentPayload,
   validatePaymentsConfig,
   buildStripeAppearance,
   buildPaymentElementOptions,
@@ -18,6 +26,14 @@ import {
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
+
+const CHANNEL_LABELS = Object.freeze({
+  direct: 'Direct booking',
+  lodgify: 'Lodgify',
+  airbnb: 'Airbnb',
+  vrbo: 'Vrbo',
+  booking_com: 'Booking.com'
+});
 
 function loadExternalScript(src, cacheRef) {
   if (cacheRef === 'stripe' && stripeScriptPromise) return stripeScriptPromise;
@@ -149,13 +165,37 @@ export async function mountUniversalCheckout({
 
   const validation = validatePaymentsConfig(resolvedConfig);
   const urlParams = new URLSearchParams(window.location.search);
+  const urlMode = parseCheckoutUrlMode(window.location.search);
   const fallbackDates = defaultDates();
 
+  const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
+  const isDepositOnly = checkoutMode === 'security_deposit_only';
+  const includeDeposit =
+    checkoutMode !== 'stay_only' && resolvedConfig?.securityDeposit?.enabled !== false;
+
+  const configuredDepositCents = Number(resolvedConfig?.securityDeposit?.defaultAmountCents);
+  const defaultDepositCents =
+    Number.isInteger(configuredDepositCents) && configuredDepositCents > 0
+      ? configuredDepositCents
+      : DEFAULT_DEPOSIT_CENTS;
+
   const state = {
-    propertyId: PROPERTIES[urlParams.get('stay')] ? urlParams.get('stay') : (initialSelection?.propertyId || '603326'),
-    arrival: urlParams.get('arrival') || initialSelection?.arrival || fallbackDates.arrival,
-    departure: urlParams.get('departure') || initialSelection?.departure || fallbackDates.departure,
-    guests: Number(urlParams.get('guests') || initialSelection?.guests || 2),
+    checkoutMode,
+    propertyId:
+      urlMode.propertyId ||
+      (PROPERTIES[initialSelection?.propertyId] ? initialSelection.propertyId : '603326'),
+    arrival: urlMode.arrival || initialSelection?.arrival || (isDepositOnly ? '' : fallbackDates.arrival),
+    departure: urlMode.departure || initialSelection?.departure || (isDepositOnly ? '' : fallbackDates.departure),
+    guests: Number(urlMode.guests || initialSelection?.guests || 2),
+    lodgifyReservationId: urlMode.lodgifyReservationId || initialSelection?.lodgifyReservationId || '',
+    channelSource:
+      urlMode.channelSource ||
+      initialSelection?.channelSource ||
+      (isDepositOnly ? 'lodgify' : 'direct'),
+    depositAmountCents:
+      urlMode.depositAmountCents ||
+      initialSelection?.depositAmountCents ||
+      defaultDepositCents,
     guestName: '',
     guestEmail: '',
     guestPhone: '',
@@ -164,26 +204,50 @@ export async function mountUniversalCheckout({
     stripeReady: false,
     stripeInstance: null,
     elements: null,
-    activeBookingRef: null
+    activeBookingRef: null,
+    activeDepositRef: null
   };
 
   if (!Number.isInteger(state.guests) || state.guests < 1 || state.guests > 6) {
     state.guests = 2;
   }
-  if (state.departure <= state.arrival) {
+  if (!isDepositOnly && state.departure <= state.arrival) {
     state.departure = addDaysIso(state.arrival, 3);
+  }
+
+  // Update page hero copy cleanly when opening standalone deposit link
+  const heroTitleEl = document.querySelector('[data-checkout-hero-title]');
+  const heroLeadEl = document.querySelector('[data-checkout-hero-lead]');
+  if (isDepositOnly) {
+    if (heroTitleEl) heroTitleEl.textContent = 'Refundable security deposit';
+    if (heroLeadEl) {
+      heroLeadEl.textContent =
+        'Collected once for your full stay · Refunded after checkout inspection · No cleaning fees, ever';
+    }
   }
 
   const computeQuote = () => {
     if (typeof quoteResolver === 'function') {
       return quoteResolver({ ...state, pricesData: resolvedPrices });
     }
+    if (isDepositOnly) {
+      return calculateDepositQuote({
+        propertyId: state.propertyId,
+        depositAmountCents: state.depositAmountCents,
+        lodgifyReservationId: state.lodgifyReservationId,
+        channelSource: state.channelSource,
+        arrival: state.arrival,
+        departure: state.departure
+      });
+    }
     return calculateStayQuote({
       propertyId: state.propertyId,
       arrival: state.arrival,
       departure: state.departure,
       guests: state.guests,
-      pricesData: resolvedPrices
+      pricesData: resolvedPrices,
+      includeDeposit,
+      depositAmountCents: state.depositAmountCents
     });
   };
 
@@ -195,19 +259,30 @@ export async function mountUniversalCheckout({
     .map(n => `<option value="${n}"${n === state.guests ? ' selected' : ''}>${n} ${n === 1 ? 'guest' : 'guests'}</option>`)
     .join('');
 
+  const channelOptionsHtml = Object.entries(CHANNEL_LABELS)
+    .map(([val, label]) => `<option value="${escapeHtml(val)}"${val === state.channelSource ? ' selected' : ''}>${escapeHtml(label)}</option>`)
+    .join('');
+
   const testBadgeHtml = validation.mode === 'test'
     ? '<span class="up-mode-pill is-test">Test Mode</span>'
     : '<span class="up-mode-pill is-live">Encrypted Checkout</span>';
+
+  const panelTitle = isDepositOnly
+    ? 'Pay your refundable security deposit'
+    : 'Complete your reservation';
+  const panelLead = isDepositOnly
+    ? 'Your deposit is collected once for the entire stay (never an expiring temporary hold) and refunded to your original payment method after checkout inspection.'
+    : 'Select your payment method below. Every Akron home includes free parking, smart lock entry, and no cleaning fees.';
 
   root.innerHTML = `
     <div class="up-shell">
       <div class="up-grid">
         <section class="up-panel" aria-labelledby="up-checkout-title">
           <div class="up-panel-head">
-            <h2 id="up-checkout-title" class="up-title">Complete your reservation</h2>
+            <h2 id="up-checkout-title" class="up-title">${escapeHtml(panelTitle)}</h2>
             ${testBadgeHtml}
           </div>
-          <p class="up-lead">Select your payment method below. Every Akron home includes free parking, smart lock entry, and no cleaning fees.</p>
+          <p class="up-lead">${escapeHtml(panelLead)}</p>
 
           <div class="up-badges" aria-label="Supported payment methods">
             ${renderMethodBadges(validation.capabilities.wallets)}
@@ -218,6 +293,23 @@ export async function mountUniversalCheckout({
           <form class="up-form" data-up-form novalidate>
             <div class="up-section">
               <h3 class="up-section-title">1. Guest details</h3>
+              ${
+                isDepositOnly
+                  ? `
+              <div class="up-fields-two">
+                <div class="up-field">
+                  <label for="up-reservation-id">Reservation confirmation ID</label>
+                  <input id="up-reservation-id" name="lodgifyReservationId" type="text" required value="${escapeHtml(state.lodgifyReservationId)}" placeholder="LDG-12345">
+                  <p class="up-field-error" id="up-err-reservation" hidden></p>
+                </div>
+                <div class="up-field">
+                  <label for="up-channel-source">Booking channel</label>
+                  <select id="up-channel-source" name="channelSource">${channelOptionsHtml}</select>
+                </div>
+              </div>
+              `
+                  : ''
+              }
               <div class="up-fields-two">
                 <div class="up-field">
                   <label for="up-guest-name">Full name</label>
@@ -225,7 +317,7 @@ export async function mountUniversalCheckout({
                   <p class="up-field-error" id="up-err-name" hidden></p>
                 </div>
                 <div class="up-field">
-                  <label for="up-guest-email">Email for confirmation &amp; door code</label>
+                  <label for="up-guest-email">Email for receipt &amp; refund confirmation</label>
                   <input id="up-guest-email" name="guestEmail" type="email" autocomplete="email" required placeholder="alex@example.com">
                   <p class="up-field-error" id="up-err-email" hidden></p>
                 </div>
@@ -270,7 +362,7 @@ export async function mountUniversalCheckout({
             <div class="up-terms-row">
               <label class="up-checkbox">
                 <input type="checkbox" id="up-terms" name="termsAccepted" required>
-                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM – 10 AM).</span>
+                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM – 10 AM) and refundable security deposit terms.</span>
               </label>
               <p class="up-field-error" id="up-err-terms" hidden></p>
             </div>
@@ -287,7 +379,7 @@ export async function mountUniversalCheckout({
 
         <aside class="up-summary" aria-labelledby="up-summary-title">
           <div class="up-summary-card">
-            <h2 id="up-summary-title" class="up-summary-heading">Your stay summary</h2>
+            <h2 id="up-summary-title" class="up-summary-heading">${isDepositOnly ? 'Deposit summary' : 'Your stay summary'}</h2>
             <div class="up-stay-hero">
               <img data-up-prop-img src="../v4-preview/photos/u1/hero.webp" width="320" height="200" alt="Oakdale / Unit 1">
               <div>
@@ -301,28 +393,52 @@ export async function mountUniversalCheckout({
                 <label for="up-stay-select">Home</label>
                 <select id="up-stay-select" name="stay">${propertyOptionsHtml}</select>
               </div>
-              <div class="up-fields-two">
-                <div class="up-field">
-                  <label for="up-arrival">Check in</label>
-                  <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+              <div data-up-stay-dates-wrap ${isDepositOnly ? 'hidden' : ''}>
+                <div class="up-fields-two">
+                  <div class="up-field">
+                    <label for="up-arrival">Check in</label>
+                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+                  </div>
+                  <div class="up-field">
+                    <label for="up-departure">Check out</label>
+                    <input id="up-departure" name="departure" type="date" value="${escapeHtml(state.departure)}">
+                  </div>
                 </div>
                 <div class="up-field">
-                  <label for="up-departure">Check out</label>
-                  <input id="up-departure" name="departure" type="date" value="${escapeHtml(state.departure)}">
+                  <label for="up-guests">Guests</label>
+                  <select id="up-guests" name="guests">${guestOptionsHtml}</select>
                 </div>
               </div>
-              <div class="up-field">
-                <label for="up-guests">Guests</label>
-                <select id="up-guests" name="guests">${guestOptionsHtml}</select>
+              <div class="up-reservation-meta" data-up-reservation-meta ${isDepositOnly ? '' : 'hidden'}>
+                <div class="up-res-row">
+                  <span>Reservation</span>
+                  <strong data-up-res-label>${escapeHtml(state.lodgifyReservationId || 'Enter ID')}</strong>
+                </div>
+                <div class="up-res-row">
+                  <span>Channel</span>
+                  <strong data-up-channel-label>${escapeHtml(CHANNEL_LABELS[state.channelSource] || state.channelSource)}</strong>
+                </div>
               </div>
             </div>
 
             <dl class="up-breakdown" data-up-breakdown>
-              <div><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
+              <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
               <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
-              <div><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
-              <div class="up-total-row"><dt>Estimated total (USD)</dt><dd data-up-total>$0.00</dd></div>
+              <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
+              <div data-up-deposit-row ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
+                <dt>Refundable security deposit</dt>
+                <dd data-up-deposit>$100.00</dd>
+              </div>
+              <div class="up-total-row"><dt>Total due today (USD)</dt><dd data-up-total>$0.00</dd></div>
             </dl>
+
+            <div class="up-deposit-card" data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
+              <p class="up-deposit-card-title">Refunded after checkout inspection</p>
+              <p class="up-deposit-card-copy">
+                Collected once with checkout — never a 5-day card hold that expires mid-stay — and refunded in full to your original payment method after checkout inspection when house rules are met.
+              </p>
+            </div>
+
             <p class="up-summary-note">Door code arrives at 2:45 PM on check-in day. Check-in 3:00 PM · Check-out 11:00 AM.</p>
             <p class="up-summary-alt">
               Prefer our partner booking portal?
@@ -339,6 +455,8 @@ export async function mountUniversalCheckout({
   const arrivalInput = root.querySelector('#up-arrival');
   const departureInput = root.querySelector('#up-departure');
   const guestsSelect = root.querySelector('#up-guests');
+  const reservationInput = root.querySelector('#up-reservation-id');
+  const channelSelect = root.querySelector('#up-channel-source');
   const nameInput = root.querySelector('#up-guest-name');
   const emailInput = root.querySelector('#up-guest-email');
   const phoneInput = root.querySelector('#up-guest-phone');
@@ -353,8 +471,8 @@ export async function mountUniversalCheckout({
   const btnTotal = root.querySelector('[data-up-btn-total]');
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  arrivalInput.min = todayIso;
-  departureInput.min = addDaysIso(todayIso, 1);
+  if (arrivalInput) arrivalInput.min = todayIso;
+  if (departureInput) departureInput.min = addDaysIso(todayIso, 1);
 
   const setFieldError = (inputEl, errId, text) => {
     const errEl = root.querySelector(`#${errId}`);
@@ -395,16 +513,26 @@ export async function mountUniversalCheckout({
       root.querySelector('[data-up-prop-meta]').textContent = prop.subtitle;
     }
 
+    const resLabel = root.querySelector('[data-up-res-label]');
+    const channelLabel = root.querySelector('[data-up-channel-label]');
+    if (resLabel) resLabel.textContent = state.lodgifyReservationId || 'Enter ID';
+    if (channelLabel) channelLabel.textContent = CHANNEL_LABELS[state.channelSource] || state.channelSource;
+
     syncFallbackLinks();
 
     if (!quote.ok) {
-      root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
-      root.querySelector('[data-up-subtotal]').textContent = '—';
-      root.querySelector('[data-up-tax]').textContent = '—';
+      if (!isDepositOnly) {
+        root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
+        root.querySelector('[data-up-subtotal]').textContent = '—';
+        root.querySelector('[data-up-tax]').textContent = '—';
+      }
+      root.querySelector('[data-up-deposit]').textContent = '—';
       root.querySelector('[data-up-total]').textContent = '—';
       if (btnTotal) btnTotal.textContent = '';
-      msgEl.className = 'up-form-msg is-error';
-      msgEl.textContent = quote.error;
+      if (!isDepositOnly || state.lodgifyReservationId) {
+        msgEl.className = 'up-form-msg is-error';
+        msgEl.textContent = quote.error;
+      }
       return quote;
     }
 
@@ -413,21 +541,46 @@ export async function mountUniversalCheckout({
       msgEl.className = 'up-form-msg';
     }
 
-    root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} × ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
-    root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
-    root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
+    if (!isDepositOnly) {
+      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} × ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
+      root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
+      root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
+    }
+
+    const depositRow = root.querySelector('[data-up-deposit-row]');
+    const depositCard = root.querySelector('[data-up-deposit-card]');
+    const showDeposit = (quote.depositAmountCents || 0) > 0;
+    if (depositRow) depositRow.hidden = !showDeposit;
+    if (depositCard) depositCard.hidden = !showDeposit;
+    root.querySelector('[data-up-deposit]').textContent = quote.formatted.securityDeposit || '$0.00';
     root.querySelector('[data-up-total]').textContent = quote.formatted.total;
     if (btnTotal) btnTotal.textContent = quote.formatted.total;
     return quote;
   };
 
   const validateGuestInputs = () => {
+    if (reservationInput) {
+      state.lodgifyReservationId = reservationInput.value.trim();
+    }
+    if (channelSelect) {
+      state.channelSource = channelSelect.value;
+    }
     state.guestName = nameInput.value.trim();
     state.guestEmail = emailInput.value.trim();
     state.guestPhone = phoneInput.value.trim();
     state.termsAccepted = termsInput.checked;
 
     let firstInvalid = null;
+
+    if (isDepositOnly && reservationInput) {
+      if (state.lodgifyReservationId.length < 2) {
+        setFieldError(reservationInput, 'up-err-reservation', 'Enter your reservation confirmation ID.');
+        firstInvalid ||= reservationInput;
+      } else {
+        setFieldError(reservationInput, 'up-err-reservation', '');
+      }
+    }
+
     if (state.guestName.length < 2) {
       setFieldError(nameInput, 'up-err-name', 'Enter the primary guest name.');
       firstInvalid ||= nameInput;
@@ -436,7 +589,7 @@ export async function mountUniversalCheckout({
     }
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(state.guestEmail)) {
-      setFieldError(emailInput, 'up-err-email', 'Enter a valid email address for check-in details.');
+      setFieldError(emailInput, 'up-err-email', 'Enter a valid email address for receipt and refund confirmation.');
       firstInvalid ||= emailInput;
     } else {
       setFieldError(emailInput, 'up-err-email', '');
@@ -480,7 +633,9 @@ export async function mountUniversalCheckout({
           returnStatusEl.hidden = false;
           if (paymentIntent.status === 'succeeded') {
             returnStatusEl.className = 'up-status-banner is-success';
-            returnStatusEl.textContent = `Payment received (${paymentIntent.id}). Check your email for your arrival details.`;
+            returnStatusEl.textContent = isDepositOnly
+              ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
+              : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.className = 'up-status-banner is-info';
             returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly.';
@@ -491,19 +646,25 @@ export async function mountUniversalCheckout({
         }
       }
 
+      const payload = buildPaymentIntentPayload({
+        checkoutMode: state.checkoutMode,
+        propertyId: state.propertyId,
+        arrival: state.arrival,
+        departure: state.departure,
+        guests: state.guests,
+        guestName: state.guestName || 'Guest Checkout',
+        guestEmail: state.guestEmail || '',
+        guestPhone: state.guestPhone || '',
+        termsAccepted: state.termsAccepted,
+        depositAmountCents: quote.depositAmountCents,
+        lodgifyReservationId: state.lodgifyReservationId,
+        channelSource: state.channelSource
+      });
+
       const response = await fetch(resolvedConfig.paymentIntentEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          propertyId: state.propertyId,
-          arrival: state.arrival,
-          departure: state.departure,
-          guests: state.guests,
-          guestName: state.guestName || 'Guest Checkout',
-          guestEmail: state.guestEmail || '',
-          guestPhone: state.guestPhone || '',
-          termsAccepted: state.termsAccepted
-        })
+        body: JSON.stringify(payload)
       });
 
       const data = await response.json();
@@ -512,6 +673,7 @@ export async function mountUniversalCheckout({
       }
 
       state.activeBookingRef = data.bookingRef || null;
+      state.activeDepositRef = data.depositRef || null;
       const appearance = buildStripeAppearance(brandTokens || {});
       const elements = stripe.elements({
         clientSecret: data.clientSecret,
@@ -524,7 +686,7 @@ export async function mountUniversalCheckout({
       if (validation.capabilities.expressCheckoutElement && expressMount) {
         const expressEl = elements.create(
           'expressCheckout',
-          buildExpressCheckoutOptions({ buttonType: 'book', wallets: resolvedConfig.wallets })
+          buildExpressCheckoutOptions({ buttonType: isDepositOnly ? 'pay' : 'book', wallets: resolvedConfig.wallets })
         );
         expressEl.on('ready', ({ availablePaymentMethods }) => {
           if (availablePaymentMethods) expressWrap.hidden = false;
@@ -597,7 +759,9 @@ export async function mountUniversalCheckout({
           if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
           return actions.order.create({
             purchase_units: [{
-              description: `${quote.property.name} (${quote.arrival} to ${quote.departure})`,
+              description: isDepositOnly
+                ? `Refundable security deposit - ${quote.property.name} (${quote.lodgifyReservationId})`
+                : `${quote.property.name} (${quote.arrival} to ${quote.departure})`,
               amount: { currency_code: 'USD', value: (quote.totalCents / 100).toFixed(2) }
             }]
           });
@@ -608,50 +772,86 @@ export async function mountUniversalCheckout({
     }
   };
 
-  // Event wiring for live stay & date updates
+  // Event wiring for live stay & deposit updates
   staySelect.addEventListener('change', () => {
     state.propertyId = staySelect.value;
     renderQuote();
   });
 
-  arrivalInput.addEventListener('change', () => {
-    if (arrivalInput.value) {
-      state.arrival = arrivalInput.value;
-      const nextIso = addDaysIso(state.arrival, 1);
-      departureInput.min = nextIso;
-      if (!departureInput.value || departureInput.value <= state.arrival) {
-        state.departure = nextIso;
-        departureInput.value = nextIso;
+  if (arrivalInput) {
+    arrivalInput.addEventListener('change', () => {
+      if (arrivalInput.value) {
+        state.arrival = arrivalInput.value;
+        const nextIso = addDaysIso(state.arrival, 1);
+        if (departureInput) {
+          departureInput.min = nextIso;
+          if (!departureInput.value || departureInput.value <= state.arrival) {
+            state.departure = nextIso;
+            departureInput.value = nextIso;
+          }
+        }
       }
-    }
-    renderQuote();
-  });
+      renderQuote();
+    });
+  }
 
-  departureInput.addEventListener('change', () => {
-    if (departureInput.value) state.departure = departureInput.value;
-    renderQuote();
-  });
+  if (departureInput) {
+    departureInput.addEventListener('change', () => {
+      if (departureInput.value) state.departure = departureInput.value;
+      renderQuote();
+    });
+  }
 
-  guestsSelect.addEventListener('change', () => {
-    state.guests = Number(guestsSelect.value) || 2;
-    renderQuote();
-  });
+  if (guestsSelect) {
+    guestsSelect.addEventListener('change', () => {
+      state.guests = Number(guestsSelect.value) || 2;
+      renderQuote();
+    });
+  }
+
+  if (reservationInput) {
+    reservationInput.addEventListener('input', () => {
+      state.lodgifyReservationId = reservationInput.value.trim();
+      renderQuote();
+    });
+  }
+
+  if (channelSelect) {
+    channelSelect.addEventListener('change', () => {
+      state.channelSource = channelSelect.value;
+      renderQuote();
+    });
+  }
 
   previewBtn.addEventListener('click', () => {
+    if (!validateGuestInputs()) return;
     const quote = renderQuote();
-    if (!quote.ok || !validateGuestInputs()) return;
-    const previewRef = `TEST-${state.propertyId}-${state.arrival.replace(/-/g, '')}`;
-    returnStatusEl.hidden = false;
-    returnStatusEl.className = 'up-status-banner is-info';
-    returnStatusEl.textContent = `Test preview verified (${previewRef}): ${quote.property.name}, ${quote.nights} nights (${quote.formatted.total}, $0 cleaning fee) for ${state.guestName}. No charge was made.`;
+    if (!quote.ok) return;
+
+    if (isDepositOnly) {
+      const previewRef = `TEST-DEP-${state.propertyId}-${state.lodgifyReservationId}`;
+      const channelName = CHANNEL_LABELS[state.channelSource] || state.channelSource;
+      returnStatusEl.hidden = false;
+      returnStatusEl.className = 'up-status-banner is-info';
+      returnStatusEl.textContent = `Test preview verified (${previewRef}): ${quote.property.name} refundable security deposit (${quote.formatted.securityDeposit}) for reservation ${state.lodgifyReservationId} (${channelName}) by ${state.guestName}. No charge was made.`;
+    } else {
+      const previewRef = `TEST-${state.propertyId}-${state.arrival.replace(/-/g, '')}`;
+      const depositPart = quote.depositAmountCents > 0
+        ? `, includes ${quote.formatted.securityDeposit} refundable security deposit`
+        : '';
+      returnStatusEl.hidden = false;
+      returnStatusEl.className = 'up-status-banner is-info';
+      returnStatusEl.textContent = `Test preview verified (${previewRef}): ${quote.property.name}, ${quote.nights} nights (${quote.formatted.total}, $0 cleaning fee${depositPart}) for ${state.guestName}. No charge was made.`;
+    }
     msgEl.className = 'up-form-msg is-success';
     msgEl.textContent = 'Test checkout flow validated cleanly. Use partner checkout when ready to place a live reservation.';
   });
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!validateGuestInputs()) return;
     const quote = renderQuote();
-    if (!quote.ok || !validateGuestInputs()) return;
+    if (!quote.ok) return;
     if (!state.stripeReady || !state.stripeInstance || !state.elements) {
       previewBtn.click();
       return;

@@ -1,13 +1,48 @@
 /**
  * Oilgate Universal Online Payments — Core Logic (Isomorphic ES Module)
  *
- * Pure, dependency-free pricing, config validation, Stripe Elements option builders,
+ * Pure, dependency-free pricing, refundable security deposit quotes, config validation,
+ * Stripe Elements option builders, refund validation, webhook refund resolution,
  * Lodgify fallback URL builder, and Web Crypto HMAC-SHA256 webhook signature verifier.
  * Reusable across static GitHub Pages sites, booking-site-starter, and Pam's Site Builder.
  */
 
 export const DEFAULT_TAX_RATE = 0.1225; // Summit County + Ohio lodging/sales tax estimate
 export const MAX_NIGHTS = 90;
+export const DEFAULT_DEPOSIT_CENTS = 10000;
+export const MIN_DEPOSIT_CENTS = 2500;
+export const MAX_DEPOSIT_CENTS = 250000;
+
+export const CHANNEL_SOURCES = Object.freeze([
+  'direct',
+  'airbnb',
+  'vrbo',
+  'booking_com',
+  'lodgify'
+]);
+
+export const DEPOSIT_STATUSES = Object.freeze([
+  'not_applicable',
+  'pending',
+  'collected',
+  'inspection_pending',
+  'refunded_full',
+  'refunded_partial',
+  'retained',
+  'failed'
+]);
+
+export const CHECKOUT_MODES = Object.freeze([
+  'stay_with_deposit',
+  'security_deposit_only',
+  'stay_only'
+]);
+
+const REFUNDABLE_DEPOSIT_STATUSES = new Set([
+  'collected',
+  'inspection_pending',
+  'refunded_partial'
+]);
 
 export const PROPERTIES = Object.freeze({
   '603326': {
@@ -19,6 +54,8 @@ export const PROPERTIES = Object.freeze({
     fallbackNightlyUsd: 113.02,
     baseNightlyUsd: 125,
     cleaningFeeUsd: 0,
+    securityDepositUsd: 100,
+    securityDepositCents: 10000,
     maxGuests: 6,
     minAge: 18,
     image: '../v4-preview/photos/u1/hero.webp',
@@ -33,6 +70,8 @@ export const PROPERTIES = Object.freeze({
     fallbackNightlyUsd: 116.74,
     baseNightlyUsd: 130,
     cleaningFeeUsd: 0,
+    securityDepositUsd: 100,
+    securityDepositCents: 10000,
     maxGuests: 6,
     minAge: 18,
     image: '../v4-preview/photos/u2/hero.webp',
@@ -47,6 +86,8 @@ export const PROPERTIES = Object.freeze({
     fallbackNightlyUsd: 117.38,
     baseNightlyUsd: 133,
     cleaningFeeUsd: 0,
+    securityDepositUsd: 100,
+    securityDepositCents: 10000,
     maxGuests: 6,
     minAge: 18,
     image: '../v4-preview/photos/pg/hero.webp',
@@ -102,7 +143,8 @@ export function resolveNightlyRateCents(propertyId, pricesData = null) {
 }
 
 /**
- * Calculate a deterministic stay quote with $0 cleaning fee and estimated lodging tax.
+ * Calculate a deterministic stay quote with $0 cleaning fee, estimated lodging tax,
+ * and optional collected refundable security deposit (Option A: automatic capture).
  */
 export function calculateStayQuote({
   propertyId,
@@ -110,7 +152,9 @@ export function calculateStayQuote({
   departure,
   guests = 2,
   pricesData = null,
-  taxRate = DEFAULT_TAX_RATE
+  taxRate = DEFAULT_TAX_RATE,
+  includeDeposit = false,
+  depositAmountCents = null
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) {
@@ -139,15 +183,38 @@ export function calculateStayQuote({
     };
   }
 
+  let resolvedDepositCents = 0;
+  if (includeDeposit) {
+    resolvedDepositCents =
+      depositAmountCents == null
+        ? (prop.securityDepositCents ?? DEFAULT_DEPOSIT_CENTS)
+        : Number(depositAmountCents);
+    if (
+      resolvedDepositCents !== 0 &&
+      (!Number.isInteger(resolvedDepositCents) ||
+        resolvedDepositCents < MIN_DEPOSIT_CENTS ||
+        resolvedDepositCents > MAX_DEPOSIT_CENTS)
+    ) {
+      return {
+        ok: false,
+        error: `Refundable security deposit must be between ${formatUsd(MIN_DEPOSIT_CENTS)} and ${formatUsd(MAX_DEPOSIT_CENTS)}.`
+      };
+    }
+  }
+
   const nightlyRateCents = resolveNightlyRateCents(prop.id, pricesData);
   const lodgingSubtotalCents = nightlyRateCents * nights;
   const cleaningFeeCents = 0;
   const safeTaxRate = Number.isFinite(Number(taxRate)) && Number(taxRate) >= 0 ? Number(taxRate) : DEFAULT_TAX_RATE;
   const estimatedTaxCents = Math.round(lodgingSubtotalCents * safeTaxRate);
-  const totalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
+  const stayTotalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
+  const totalCents = stayTotalCents + resolvedDepositCents;
+  const checkoutMode = resolvedDepositCents > 0 ? 'stay_with_deposit' : 'stay_only';
 
   return {
     ok: true,
+    checkoutMode,
+    captureMethod: 'automatic',
     property: prop,
     propertyId: prop.id,
     arrival,
@@ -160,14 +227,376 @@ export function calculateStayQuote({
     cleaningFeeCents,
     taxRate: safeTaxRate,
     estimatedTaxCents,
+    stayTotalCents,
+    depositAmountCents: resolvedDepositCents,
     totalCents,
     formatted: {
       nightlyRate: formatUsd(nightlyRateCents),
       lodgingSubtotal: formatUsd(lodgingSubtotalCents),
       cleaningFee: formatUsd(cleaningFeeCents),
       estimatedTax: formatUsd(estimatedTaxCents),
+      stayTotal: formatUsd(stayTotalCents),
+      securityDeposit: formatUsd(resolvedDepositCents),
       total: formatUsd(totalCents)
     }
+  };
+}
+
+/**
+ * Calculate a standalone refundable security deposit quote for Lodgify/OTA stays
+ * (Option A: real captured charge, refunded after checkout inspection).
+ */
+export function calculateDepositQuote({
+  propertyId = '603326',
+  depositAmountCents = DEFAULT_DEPOSIT_CENTS,
+  lodgifyReservationId = '',
+  channelSource = 'lodgify',
+  arrival = '',
+  departure = ''
+} = {}) {
+  const prop = PROPERTIES[String(propertyId)];
+  if (!prop) {
+    return { ok: false, error: 'Please select a valid Akron home.' };
+  }
+
+  const cleanChannel = String(channelSource || 'lodgify').trim().toLowerCase();
+  if (!CHANNEL_SOURCES.includes(cleanChannel)) {
+    return { ok: false, error: 'Please select a valid booking channel.' };
+  }
+
+  const cleanReservationId = String(lodgifyReservationId || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, 80);
+  if (!cleanReservationId) {
+    return { ok: false, error: 'Enter your reservation confirmation ID.' };
+  }
+
+  const resolvedDepositCents =
+    depositAmountCents == null
+      ? (prop.securityDepositCents ?? DEFAULT_DEPOSIT_CENTS)
+      : Number(depositAmountCents);
+
+  if (
+    !Number.isInteger(resolvedDepositCents) ||
+    resolvedDepositCents < MIN_DEPOSIT_CENTS ||
+    resolvedDepositCents > MAX_DEPOSIT_CENTS
+  ) {
+    return {
+      ok: false,
+      error: `Refundable security deposit must be between ${formatUsd(MIN_DEPOSIT_CENTS)} and ${formatUsd(MAX_DEPOSIT_CENTS)}.`
+    };
+  }
+
+  let nights = 0;
+  const cleanArrival = String(arrival || '').trim();
+  const cleanDeparture = String(departure || '').trim();
+  if (cleanArrival || cleanDeparture) {
+    const startMs = parseIsoDateUtc(cleanArrival);
+    const endMs = parseIsoDateUtc(cleanDeparture);
+    if (!startMs || !endMs || endMs <= startMs) {
+      return { ok: false, error: 'Check-out date must be after check-in date.' };
+    }
+    nights = Math.round((endMs - startMs) / 86400000);
+  }
+
+  return {
+    ok: true,
+    checkoutMode: 'security_deposit_only',
+    captureMethod: 'automatic',
+    property: prop,
+    propertyId: prop.id,
+    lodgifyReservationId: cleanReservationId,
+    channelSource: cleanChannel,
+    arrival: cleanArrival,
+    departure: cleanDeparture,
+    nights,
+    currency: 'usd',
+    lodgingSubtotalCents: 0,
+    cleaningFeeCents: 0,
+    estimatedTaxCents: 0,
+    stayTotalCents: 0,
+    depositAmountCents: resolvedDepositCents,
+    totalCents: resolvedDepositCents,
+    formatted: {
+      securityDeposit: formatUsd(resolvedDepositCents),
+      cleaningFee: formatUsd(0),
+      stayTotal: formatUsd(0),
+      total: formatUsd(resolvedDepositCents)
+    }
+  };
+}
+
+/**
+ * Parse checkout query parameters for direct stay or standalone deposit mode.
+ */
+export function parseCheckoutUrlMode(search = '') {
+  const raw = typeof search === 'string' ? search : '';
+  const params = new URLSearchParams(raw.startsWith('?') ? raw.slice(1) : raw);
+  const modeParam = (params.get('mode') || '').trim().toLowerCase();
+
+  let checkoutMode = 'stay_with_deposit';
+  if (modeParam === 'deposit' || modeParam === 'security_deposit_only') {
+    checkoutMode = 'security_deposit_only';
+  } else if (modeParam === 'stay_only') {
+    checkoutMode = 'stay_only';
+  }
+
+  const stayParam = (params.get('stay') || '').trim();
+  const propertyId = PROPERTIES[stayParam] ? stayParam : null;
+
+  const reservation = (params.get('reservation') || params.get('lodgify_reservation_id') || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, 80);
+
+  const channelRaw = (params.get('channel') || '').trim().toLowerCase();
+  const channelSource = CHANNEL_SOURCES.includes(channelRaw)
+    ? channelRaw
+    : checkoutMode === 'security_deposit_only'
+      ? 'lodgify'
+      : 'direct';
+
+  let depositAmountCents = null;
+  const amountCentsParam = params.get('amountCents');
+  const amountDollarsParam = params.get('amount');
+  if (amountCentsParam !== null && amountCentsParam !== '') {
+    const parsed = Number(amountCentsParam);
+    if (Number.isInteger(parsed) && parsed >= MIN_DEPOSIT_CENTS && parsed <= MAX_DEPOSIT_CENTS) {
+      depositAmountCents = parsed;
+    }
+  } else if (amountDollarsParam !== null && amountDollarsParam !== '') {
+    const parsedCents = Math.round(Number(amountDollarsParam) * 100);
+    if (Number.isInteger(parsedCents) && parsedCents >= MIN_DEPOSIT_CENTS && parsedCents <= MAX_DEPOSIT_CENTS) {
+      depositAmountCents = parsedCents;
+    }
+  }
+
+  const guestsRaw = Number(params.get('guests'));
+  const guests = Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6 ? guestsRaw : null;
+
+  const arrivalRaw = (params.get('arrival') || '').trim();
+  const departureRaw = (params.get('departure') || '').trim();
+
+  return {
+    checkoutMode,
+    propertyId,
+    lodgifyReservationId: reservation,
+    channelSource,
+    depositAmountCents,
+    arrival: parseIsoDateUtc(arrivalRaw) ? arrivalRaw : '',
+    departure: parseIsoDateUtc(departureRaw) ? departureRaw : '',
+    guests
+  };
+}
+
+/**
+ * Build request payload + metadata contract for creating a Stripe charge intent.
+ * Option A enforces captureMethod='automatic' (never expiring manual pre-auth).
+ */
+export function buildPaymentIntentPayload({
+  checkoutMode = 'stay_with_deposit',
+  propertyId = '603326',
+  arrival = '',
+  departure = '',
+  guests = 2,
+  guestName = '',
+  guestEmail = '',
+  guestPhone = '',
+  termsAccepted = false,
+  depositAmountCents = DEFAULT_DEPOSIT_CENTS,
+  lodgifyReservationId = '',
+  channelSource = 'direct'
+} = {}) {
+  const mode = CHECKOUT_MODES.includes(checkoutMode) ? checkoutMode : 'stay_with_deposit';
+  const cleanChannel = CHANNEL_SOURCES.includes(channelSource)
+    ? channelSource
+    : mode === 'security_deposit_only'
+      ? 'lodgify'
+      : 'direct';
+  const cleanReservation = String(lodgifyReservationId || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, 80);
+  const resolvedDepositCents = mode === 'stay_only' ? 0 : Number(depositAmountCents ?? DEFAULT_DEPOSIT_CENTS);
+
+  return {
+    mode,
+    checkoutMode: mode,
+    captureMethod: 'automatic',
+    propertyId: String(propertyId),
+    arrival: String(arrival || ''),
+    departure: String(departure || ''),
+    guests: Number(guests) || 2,
+    guestName: String(guestName || '').trim(),
+    guestEmail: String(guestEmail || '').trim(),
+    guestPhone: String(guestPhone || '').trim(),
+    termsAccepted: Boolean(termsAccepted),
+    depositAmountCents: resolvedDepositCents,
+    lodgifyReservationId: cleanReservation,
+    channelSource: cleanChannel,
+    metadata: {
+      purpose: resolvedDepositCents > 0 ? 'refundable_security_deposit' : 'direct_stay',
+      checkout_mode: mode,
+      property_id: String(propertyId),
+      channel_source: cleanChannel,
+      lodgify_reservation_id: cleanReservation,
+      deposit_amount_cents: String(resolvedDepositCents)
+    }
+  };
+}
+
+/**
+ * Validate a post-checkout security deposit refund or retention action.
+ * Strictly blocks live keys in test mode and refuses refunds exceeding remaining deposit.
+ */
+export function validateSecurityDepositRefund({
+  depositAmountCents,
+  previouslyRefundedCents = 0,
+  refundAmountCents = null,
+  depositStatus = 'collected',
+  action = 'refund',
+  inspectionNotes = '',
+  stripeMode = 'test',
+  stripeSecretKey = ''
+} = {}) {
+  const normalizedMode = stripeMode === 'live' ? 'live' : 'test';
+  if (normalizedMode !== 'live' && typeof stripeSecretKey === 'string' && stripeSecretKey.startsWith('sk_live_')) {
+    return { ok: false, error: 'Refused live Stripe secret key while STRIPE_MODE is not live.' };
+  }
+
+  const normalizedAction = String(action || 'refund').trim().toLowerCase();
+  if (!REFUNDABLE_DEPOSIT_STATUSES.has(depositStatus)) {
+    return { ok: false, error: `Deposit in status "${depositStatus}" cannot be modified.` };
+  }
+
+  if (normalizedAction === 'retain') {
+    const cleanNotes = String(inspectionNotes || '').trim();
+    if (!cleanNotes) {
+      return { ok: false, error: 'Inspection notes are required when retaining a security deposit.' };
+    }
+    return {
+      ok: true,
+      action: 'retain',
+      nextDepositStatus: 'retained',
+      refundAmountCents: 0,
+      totalRefundedCents: Number(previouslyRefundedCents) || 0,
+      remainingRefundableCents: 0,
+      inspectionNotes: cleanNotes
+    };
+  }
+
+  if (normalizedAction !== 'refund') {
+    return { ok: false, error: 'Unsupported action. Use "refund" or "retain".' };
+  }
+
+  const totalCollected = Number(depositAmountCents);
+  const alreadyRefunded = Number(previouslyRefundedCents || 0);
+  if (!Number.isInteger(totalCollected) || totalCollected <= 0) {
+    return { ok: false, error: 'Collected deposit amount must be a positive integer.' };
+  }
+  if (!Number.isInteger(alreadyRefunded) || alreadyRefunded < 0 || alreadyRefunded > totalCollected) {
+    return { ok: false, error: 'Invalid previously refunded amount.' };
+  }
+
+  const remaining = totalCollected - alreadyRefunded;
+  if (remaining <= 0) {
+    return { ok: false, error: 'Security deposit has already been refunded in full.' };
+  }
+
+  const requestedRefund = refundAmountCents == null ? remaining : Number(refundAmountCents);
+  if (!Number.isInteger(requestedRefund) || requestedRefund <= 0) {
+    return { ok: false, error: 'Refund amount must be a positive integer in cents.' };
+  }
+  if (requestedRefund > remaining) {
+    return {
+      ok: false,
+      error: `Refund amount (${requestedRefund}) cannot exceed remaining collected deposit (${remaining}).`
+    };
+  }
+
+  const newTotalRefunded = alreadyRefunded + requestedRefund;
+  const nextDepositStatus = newTotalRefunded >= totalCollected ? 'refunded_full' : 'refunded_partial';
+
+  return {
+    ok: true,
+    action: 'refund',
+    nextDepositStatus,
+    refundAmountCents: requestedRefund,
+    totalRefundedCents: newTotalRefunded,
+    remainingRefundableCents: totalCollected - newTotalRefunded
+  };
+}
+
+/**
+ * Resolve idempotent Supabase updates for Stripe refund webhook events
+ * (`charge.refunded`, `charge.refund.updated`, `refund.updated`).
+ */
+export function resolveRefundWebhookUpdate({
+  eventType,
+  eventObject = {},
+  existingDeposit = null
+} = {}) {
+  const type = String(eventType || '');
+  const obj = eventObject || {};
+
+  if (type === 'charge.refunded') {
+    const amountRefunded = Number(obj.amount_refunded || 0);
+    const amountTotal = Number(obj.amount || 0);
+    const refundId = obj.refunds?.data?.[0]?.id || null;
+    const depositCap = existingDeposit ? Number(existingDeposit.deposit_amount_cents || 0) : amountRefunded;
+    const effectiveDepositRefunded = existingDeposit ? Math.min(amountRefunded, depositCap) : amountRefunded;
+
+    const nextDepositStatus = existingDeposit
+      ? (effectiveDepositRefunded >= depositCap
+          ? 'refunded_full'
+          : effectiveDepositRefunded > 0
+            ? 'refunded_partial'
+            : existingDeposit.deposit_status)
+      : (obj.refunded === true ? 'refunded_full' : 'refunded_partial');
+
+    const isFullChargeRefund = obj.refunded === true || (amountTotal > 0 && amountRefunded >= amountTotal);
+
+    return {
+      shouldUpdateDeposit: Boolean(existingDeposit) || effectiveDepositRefunded > 0,
+      nextDepositStatus,
+      refundedAmountCents: effectiveDepositRefunded,
+      refundId,
+      bookingPaymentStatus: isFullChargeRefund ? 'refunded' : null
+    };
+  }
+
+  if (type === 'charge.refund.updated' || type === 'refund.updated') {
+    const status = String(obj.status || '').toLowerCase();
+    if (status !== 'succeeded' || !existingDeposit) {
+      return {
+        shouldUpdateDeposit: false,
+        nextDepositStatus: existingDeposit?.deposit_status || null,
+        refundedAmountCents: existingDeposit?.refunded_amount_cents || 0,
+        refundId: obj.id || null,
+        bookingPaymentStatus: null
+      };
+    }
+    const depositCap = Number(existingDeposit.deposit_amount_cents || 0);
+    const prevRefunded = Number(existingDeposit.refunded_amount_cents || 0);
+    const newRefunded = Math.min(depositCap, Math.max(prevRefunded, Number(obj.amount || 0)));
+    const nextDepositStatus = newRefunded >= depositCap ? 'refunded_full' : 'refunded_partial';
+
+    return {
+      shouldUpdateDeposit: true,
+      nextDepositStatus,
+      refundedAmountCents: newRefunded,
+      refundId: obj.id || null,
+      bookingPaymentStatus: null
+    };
+  }
+
+  return {
+    shouldUpdateDeposit: false,
+    nextDepositStatus: null,
+    refundedAmountCents: 0,
+    refundId: null,
+    bookingPaymentStatus: null
   };
 }
 

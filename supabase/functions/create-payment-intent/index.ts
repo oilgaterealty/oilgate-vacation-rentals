@@ -1,6 +1,9 @@
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
+// Option A: Always uses capture_method=automatic (real captured charge, never an
+// expiring 5-day pre-authorization hold) for stays + refundable security deposits
+// and standalone deposit links for Lodgify-synced OTA stays.
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -16,6 +19,11 @@ const PROPERTIES: Record<string, { name: string; nightlyCents: number; maxGuests
   '603323': { name: 'Oakdale / Unit 2', nightlyCents: 11674, maxGuests: 6 },
   '728474': { name: 'Oilgate at Parkgate', nightlyCents: 11738, maxGuests: 6 }
 };
+
+const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
+const VALID_CHANNELS = new Set(['direct', 'airbnb', 'vrbo', 'booking_com', 'lodgify']);
+const MIN_DEPOSIT_CENTS = 2500;
+const MAX_DEPOSIT_CENTS = 250000;
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -45,6 +53,14 @@ function jsonResponse(body: unknown, status: number, origin: string | null): Res
   });
 }
 
+function resolveDefaultDepositCents(): number {
+  const raw = Number(Deno.env.get('OVR_DEFAULT_DEPOSIT_CENTS') || '10000');
+  if (Number.isInteger(raw) && raw >= MIN_DEPOSIT_CENTS && raw <= MAX_DEPOSIT_CENTS) {
+    return raw;
+  }
+  return 10000;
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
@@ -70,61 +86,148 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400, origin);
   }
 
+  const requestedMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
+  if (!VALID_MODES.has(requestedMode)) {
+    return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
+  }
+  const checkoutMode = requestedMode as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+
   const propertyId = String(body.propertyId || '');
   const prop = PROPERTIES[propertyId];
   if (!prop) {
     return jsonResponse({ error: 'Unsupported property selection.' }, 400, origin);
   }
 
-  const arrival = String(body.arrival || '');
-  const departure = String(body.departure || '');
-  const startMs = parseIsoUtc(arrival);
-  const endMs = parseIsoUtc(departure);
-  if (!startMs || !endMs || endMs <= startMs) {
-    return jsonResponse({ error: 'Valid check-in and check-out dates are required.' }, 400, origin);
+  const defaultChannel = checkoutMode === 'security_deposit_only' ? 'lodgify' : 'direct';
+  const channelSourceRaw = String(body.channelSource || defaultChannel).trim().toLowerCase();
+  if (!VALID_CHANNELS.has(channelSourceRaw)) {
+    return jsonResponse({ error: 'Unsupported booking channel source.' }, 400, origin);
+  }
+  const channelSource = channelSourceRaw;
+
+  const lodgifyReservationId = String(body.lodgifyReservationId || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, 80);
+
+  if (checkoutMode === 'security_deposit_only' && !lodgifyReservationId) {
+    return jsonResponse({ error: 'Lodgify reservation ID is required for standalone security deposits.' }, 400, origin);
   }
 
-  const nights = Math.round((endMs - startMs) / 86400000);
-  if (nights < 1 || nights > 90) {
-    return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
+  let depositAmountCents = 0;
+  if (checkoutMode !== 'stay_only') {
+    depositAmountCents =
+      body.depositAmountCents == null
+        ? resolveDefaultDepositCents()
+        : Number(body.depositAmountCents);
+    if (
+      !Number.isInteger(depositAmountCents) ||
+      depositAmountCents < MIN_DEPOSIT_CENTS ||
+      depositAmountCents > MAX_DEPOSIT_CENTS
+    ) {
+      return jsonResponse(
+        { error: `Refundable security deposit must be between ${MIN_DEPOSIT_CENTS} and ${MAX_DEPOSIT_CENTS} cents.` },
+        400,
+        origin
+      );
+    }
   }
 
-  const guests = Number(body.guests || 2);
-  if (!Number.isInteger(guests) || guests < 1 || guests > prop.maxGuests) {
-    return jsonResponse({ error: `Guest count must be between 1 and ${prop.maxGuests}.` }, 400, origin);
+  const arrival = String(body.arrival || '').trim();
+  const departure = String(body.departure || '').trim();
+  let nights = 0;
+  let guests = Number(body.guests || 2);
+  let lodgingSubtotalCents = 0;
+  const cleaningFeeCents = 0;
+  let estimatedTaxCents = 0;
+  let totalCents = depositAmountCents;
+
+  if (checkoutMode === 'security_deposit_only') {
+    if (arrival || departure) {
+      const startMs = parseIsoUtc(arrival);
+      const endMs = parseIsoUtc(departure);
+      if (!startMs || !endMs || endMs <= startMs) {
+        return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
+      }
+      nights = Math.round((endMs - startMs) / 86400000);
+    }
+  } else {
+    const startMs = parseIsoUtc(arrival);
+    const endMs = parseIsoUtc(departure);
+    if (!startMs || !endMs || endMs <= startMs) {
+      return jsonResponse({ error: 'Valid check-in and check-out dates are required.' }, 400, origin);
+    }
+
+    nights = Math.round((endMs - startMs) / 86400000);
+    if (nights < 1 || nights > 90) {
+      return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
+    }
+
+    if (!Number.isInteger(guests) || guests < 1 || guests > prop.maxGuests) {
+      return jsonResponse({ error: `Guest count must be between 1 and ${prop.maxGuests}.` }, 400, origin);
+    }
+
+    const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
+    const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
+
+    lodgingSubtotalCents = prop.nightlyCents * nights;
+    estimatedTaxCents = Math.round(lodgingSubtotalCents * taxRate);
+    totalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents + depositAmountCents;
   }
 
   const guestName = String(body.guestName || '').trim().slice(0, 120);
   const guestEmail = String(body.guestEmail || '').trim().slice(0, 160);
   const guestPhone = String(body.guestPhone || '').trim().slice(0, 40);
-  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
-  const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
 
-  const lodgingSubtotalCents = prop.nightlyCents * nights;
-  const cleaningFeeCents = 0;
-  const estimatedTaxCents = Math.round(lodgingSubtotalCents * taxRate);
-  const totalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
+  const dateTag = arrival ? arrival.replace(/-/g, '') : new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const randomSuffix = crypto.randomUUID().slice(0, 6).toUpperCase();
+  const bookingRef = checkoutMode === 'security_deposit_only'
+    ? null
+    : `OVR-${propertyId}-${dateTag}-${randomSuffix}`;
+  const depositRef = depositAmountCents > 0
+    ? `OVR-DEP-${propertyId}-${dateTag}-${randomSuffix}`
+    : null;
 
-  const bookingRef = `OVR-${propertyId}-${arrival.replace(/-/g, '')}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+  const description = checkoutMode === 'security_deposit_only'
+    ? `Refundable security deposit - ${prop.name} (Reservation ${lodgifyReservationId}, ${channelSource})`
+    : `${prop.name} (${arrival} to ${departure}, ${guests} guests${depositAmountCents > 0 ? ', includes refundable security deposit' : ''})`;
 
   const formParams = new URLSearchParams();
   formParams.set('amount', String(totalCents));
   formParams.set('currency', 'usd');
+  // Option A: Standard immediate capture (never expiring 5-day card pre-auth holds)
+  formParams.set('capture_method', 'automatic');
   formParams.set('automatic_payment_methods[enabled]', 'true');
   formParams.set('automatic_payment_methods[allow_redirects]', 'always');
-  formParams.set('description', `${prop.name} (${arrival} to ${departure}, ${guests} guests)`);
+  formParams.set('description', description);
   if (guestEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail)) {
     formParams.set('receipt_email', guestEmail);
   }
-  formParams.set('metadata[booking_ref]', bookingRef);
+
+  formParams.set('metadata[purpose]', depositAmountCents > 0 ? 'refundable_security_deposit' : 'direct_stay');
+  formParams.set('metadata[checkout_mode]', checkoutMode);
   formParams.set('metadata[property_id]', propertyId);
   formParams.set('metadata[property_name]', prop.name);
-  formParams.set('metadata[arrival]', arrival);
-  formParams.set('metadata[departure]', departure);
-  formParams.set('metadata[nights]', String(nights));
-  formParams.set('metadata[guests]', String(guests));
+  formParams.set('metadata[channel_source]', channelSource);
+  formParams.set('metadata[deposit_amount_cents]', String(depositAmountCents));
+  if (lodgifyReservationId) {
+    formParams.set('metadata[lodgify_reservation_id]', lodgifyReservationId);
+  }
+  if (depositRef) {
+    formParams.set('metadata[deposit_ref]', depositRef);
+  }
+  if (bookingRef) {
+    formParams.set('metadata[booking_ref]', bookingRef);
+  }
+  if (arrival) formParams.set('metadata[arrival]', arrival);
+  if (departure) formParams.set('metadata[departure]', departure);
+  if (nights > 0) formParams.set('metadata[nights]', String(nights));
+  if (checkoutMode !== 'security_deposit_only') {
+    formParams.set('metadata[guests]', String(guests));
+  }
 
-  const idempotencyKey = `ovr-${propertyId}-${arrival}-${departure}-${guests}-${guestEmail || 'anon'}`.slice(0, 120);
+  const idempotencyKey = `ovr-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-${guestEmail || 'anon'}`
+    .slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
     method: 'POST',
@@ -148,48 +251,102 @@ Deno.serve(async (req: Request) => {
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
   if (supabaseUrl && serviceRoleKey) {
-    await fetch(`${supabaseUrl}/rest/v1/ovr_bookings`, {
-      method: 'POST',
-      headers: {
-        'apikey': serviceRoleKey,
-        'Authorization': `Bearer ${serviceRoleKey}`,
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=ignore-duplicates'
-      },
-      body: JSON.stringify({
-        booking_ref: bookingRef,
-        property_id: propertyId,
-        arrival,
-        departure,
-        nights,
-        guests,
-        guest_name: guestName || 'Pending Guest Details',
-        guest_email: guestEmail || 'pending@example.invalid',
-        guest_phone: guestPhone || null,
-        nightly_rate_cents: prop.nightlyCents,
-        lodging_subtotal_cents: lodgingSubtotalCents,
-        cleaning_fee_cents: 0,
-        estimated_tax_cents: estimatedTaxCents,
-        total_cents: totalCents,
-        currency: 'usd',
-        stripe_payment_intent_id: stripeJson.id,
-        stripe_mode: stripeMode,
-        payment_status: 'pending_payment'
-      })
-    });
+    const dbHeaders = {
+      'apikey': serviceRoleKey,
+      'Authorization': `Bearer ${serviceRoleKey}`,
+      'Content-Type': 'application/json'
+    };
+
+    let createdBookingId: string | null = null;
+    if (bookingRef) {
+      const bookingRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings`, {
+        method: 'POST',
+        headers: {
+          ...dbHeaders,
+          'Prefer': 'return=representation,resolution=ignore-duplicates'
+        },
+        body: JSON.stringify({
+          booking_ref: bookingRef,
+          property_id: propertyId,
+          channel_source: channelSource,
+          lodgify_reservation_id: lodgifyReservationId || null,
+          checkout_mode: checkoutMode,
+          arrival,
+          departure,
+          nights,
+          guests,
+          guest_name: guestName || 'Pending Guest Details',
+          guest_email: guestEmail || 'pending@example.invalid',
+          guest_phone: guestPhone || null,
+          nightly_rate_cents: prop.nightlyCents,
+          lodging_subtotal_cents: lodgingSubtotalCents,
+          cleaning_fee_cents: 0,
+          estimated_tax_cents: estimatedTaxCents,
+          deposit_amount_cents: depositAmountCents,
+          deposit_status: depositAmountCents > 0 ? 'pending' : 'not_applicable',
+          deposit_payment_intent_id: depositAmountCents > 0 ? stripeJson.id : null,
+          total_cents: totalCents,
+          currency: 'usd',
+          stripe_payment_intent_id: stripeJson.id,
+          stripe_mode: stripeMode,
+          payment_status: 'pending_payment'
+        })
+      });
+      if (bookingRes.ok) {
+        const rows = await bookingRes.json().catch(() => []);
+        if (Array.isArray(rows) && rows[0]?.id) {
+          createdBookingId = String(rows[0].id);
+        }
+      }
+    }
+
+    if (depositAmountCents > 0 && depositRef) {
+      await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits`, {
+        method: 'POST',
+        headers: {
+          ...dbHeaders,
+          'Prefer': 'resolution=ignore-duplicates'
+        },
+        body: JSON.stringify({
+          deposit_ref: depositRef,
+          booking_id: createdBookingId,
+          booking_ref: bookingRef,
+          property_id: propertyId,
+          channel_source: channelSource,
+          lodgify_reservation_id: lodgifyReservationId || null,
+          arrival: arrival || null,
+          departure: departure || null,
+          guest_name: guestName || 'Pending Guest Details',
+          guest_email: guestEmail || 'pending@example.invalid',
+          guest_phone: guestPhone || null,
+          deposit_amount_cents: depositAmountCents,
+          currency: 'usd',
+          capture_method: 'automatic',
+          stripe_mode: stripeMode,
+          deposit_status: 'pending',
+          deposit_payment_intent_id: stripeJson.id
+        })
+      });
+    }
   }
 
   return jsonResponse({
     clientSecret: stripeJson.client_secret,
     paymentIntentId: stripeJson.id,
     bookingRef,
+    depositRef,
+    checkoutMode,
+    captureMethod: 'automatic',
+    channelSource,
+    lodgifyReservationId: lodgifyReservationId || null,
     mode: stripeMode,
     quote: {
       nights,
-      nightlyRateCents: prop.nightlyCents,
+      nightlyRateCents: checkoutMode === 'security_deposit_only' ? 0 : prop.nightlyCents,
       lodgingSubtotalCents,
       cleaningFeeCents: 0,
       estimatedTaxCents,
+      depositAmountCents,
       totalCents
     }
   }, 200, origin);
