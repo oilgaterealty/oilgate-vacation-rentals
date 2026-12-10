@@ -1,0 +1,27 @@
+{
+  "enabled": false,
+  "mode": "test",
+  "brandName": "Oilgate Vacation Rentals",
+  "currency": "usd",
+  "stripePublishableKey": "",
+  "paymentIntentEndpoint": "",
+  "returnUrl": "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
+  "applePayDomainVerified": false,
+  "wallets": {
+    "cards": true,
+    "applePay": true,
+    "googlePay": true,
+    "cashAppPay": true,
+    "paypal": true,
+    "venmo": "ready_via_paypal_sdk"
+  },
+  "paypalVenmo": {
+    "enabled": false,
+    "clientId": "",
+    "fundingSources": [
+      "paypal",
+      "venmo"
+    ]
+  },
+  "lodgifyFallback": true
+}

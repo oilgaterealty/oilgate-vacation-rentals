@@ -1,0 +1,704 @@
+/**
+ * Oilgate Universal Online Payments — Browser Adapter
+ *
+ * Mounts Stripe Express Checkout Element + Stripe Payment Element (Cards, Apple Pay,
+ * Google Pay, Cash App Pay, PayPal) plus PayPal/Venmo SDK readiness and a safe
+ * Test-Mode Preview when live/test Stripe keys are not yet connected.
+ */
+
+import {
+  PROPERTIES,
+  calculateStayQuote,
+  validatePaymentsConfig,
+  buildStripeAppearance,
+  buildPaymentElementOptions,
+  buildExpressCheckoutOptions,
+  buildLodgifyFallbackUrl
+} from './payments-core.js';
+
+let stripeScriptPromise = null;
+let paypalScriptPromise = null;
+
+function loadExternalScript(src, cacheRef) {
+  if (cacheRef === 'stripe' && stripeScriptPromise) return stripeScriptPromise;
+  if (cacheRef === 'paypal' && paypalScriptPromise) return paypalScriptPromise;
+
+  const promise = new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${src}"]`);
+    if (existing) {
+      if (cacheRef === 'stripe' && window.Stripe) return resolve(window.Stripe);
+      if (cacheRef === 'paypal' && window.paypal) return resolve(window.paypal);
+      existing.addEventListener('load', () => resolve(cacheRef === 'stripe' ? window.Stripe : window.paypal), { once: true });
+      existing.addEventListener('error', () => reject(new Error(`Unable to load ${src}`)), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.onload = () => resolve(cacheRef === 'stripe' ? window.Stripe : window.paypal);
+    script.onerror = () => reject(new Error(`Unable to load ${src}`));
+    document.head.appendChild(script);
+  });
+
+  if (cacheRef === 'stripe') stripeScriptPromise = promise;
+  if (cacheRef === 'paypal') paypalScriptPromise = promise;
+  return promise;
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function addDaysIso(isoDate, days) {
+  const dt = new Date(`${isoDate}T12:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+function defaultDates() {
+  const now = new Date();
+  const inDt = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 14));
+  const outDt = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 17));
+  return {
+    arrival: inDt.toISOString().slice(0, 10),
+    departure: outDt.toISOString().slice(0, 10)
+  };
+}
+
+function renderMethodBadges(wallets) {
+  const items = [];
+  if (wallets.cards) {
+    items.push({
+      id: 'card',
+      label: 'Cards',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M2 10h20" stroke="currentColor" stroke-width="1.8"/></svg>'
+    });
+  }
+  if (wallets.applePay) {
+    items.push({
+      id: 'apple-pay',
+      label: 'Apple Pay',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 6.2c.6-.8 1-1.8.9-2.9-.9.1-2 .6-2.6 1.4-.6.7-1.1 1.7-.9 2.8 1 .1 2-.5 2.6-1.3zm2.9 9.5c-.4.9-.9 1.7-1.6 2.5-.6.7-1.2 1.3-2 1.3-.8 0-1.1-.5-2.1-.5s-1.3.5-2.1.5c-.8 0-1.5-.7-2.1-1.5-1.4-1.9-2.4-5.4-1-7.8.7-1.2 1.9-1.9 3.2-1.9.9 0 1.7.6 2.2.6.5 0 1.4-.7 2.5-.6.4 0 1.7.2 2.5 1.3-.1.1-1.5.9-1.5 2.6 0 2.1 1.8 2.8 1.9 2.9-.1.1-.2.5-.9 1.6z" fill="currentColor"/></svg>'
+    });
+  }
+  if (wallets.googlePay) {
+    items.push({
+      id: 'google-pay',
+      label: 'Google Pay',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v2.6h3.7c-.2 1.2-1.4 3.4-3.7 3.4-2.2 0-4-1.8-4-4s1.8-4 4-4c1.3 0 2.1.5 2.6 1l1.8-1.7C15.3 7.2 13.8 6.5 12 6.5 8.4 6.5 5.5 9.4 5.5 13s2.9 6.5 6.5 6.5c3.8 0 6.3-2.6 6.3-6.4 0-.4 0-.8-.1-1.1H12z" fill="currentColor"/></svg>'
+    });
+  }
+  if (wallets.cashAppPay) {
+    items.push({
+      id: 'cashapp',
+      label: 'Cash App Pay',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12.4 7v1.2c1.2.1 2 .7 2.4 1.5l-1.3.8c-.3-.5-.8-.8-1.4-.8-.7 0-1.1.3-1.1.8s.4.7 1.4 1l.7.2c1.4.4 2.1 1.1 2.1 2.2 0 1.3-1 2.2-2.4 2.4V17h-1.2v-1.2c-1.3-.1-2.3-.8-2.7-1.8l1.3-.8c.3.7.9 1.1 1.7 1.1.8 0 1.3-.3 1.3-.9 0-.5-.4-.8-1.4-1.1l-.7-.2c-1.2-.4-2-1-2-2.1 0-1.2.9-2.1 2.3-2.3V7h1z" fill="currentColor"/></svg>'
+    });
+  }
+  if (wallets.paypal) {
+    items.push({
+      id: 'paypal',
+      label: 'PayPal',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 18.5H6.2l1.6-10.2A1.2 1.2 0 0 1 9 7.3h4.3c2.4 0 3.9 1.2 3.6 3.3-.4 2.5-2.1 3.7-4.5 3.7h-2.1l-.7 4.2zm2.2-6.1h1.7c1.4 0 2.3-.7 2.5-1.8.2-1-.4-1.5-1.7-1.5H10l-.6 3.3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>'
+    });
+  }
+  if (wallets.venmoReady) {
+    items.push({
+      id: 'venmo',
+      label: 'Venmo',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.9 6.2c.5.9.8 1.9.8 3 0 3.6-3.1 8.3-5.6 11.4H7.6L5.8 6.8l3.7-.4 1 7.9c1-1.6 2.2-4.2 2.2-5.9 0-.9-.2-1.6-.4-2.1l4.6-.1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>'
+    });
+  }
+  return items
+    .map(
+      item =>
+        `<span class="up-badge" data-method="${item.id}">${item.svg}<span>${item.label}</span></span>`
+    )
+    .join('');
+}
+
+export async function mountUniversalCheckout({
+  root,
+  config = null,
+  pricesData = null,
+  initialSelection = null,
+  brandTokens = null,
+  quoteResolver = null
+} = {}) {
+  if (!root) throw new Error('Checkout container element is required.');
+
+  const configUrl = root.getAttribute('data-config-url') || '../payments/payments-config.json';
+  const pricesUrl = root.getAttribute('data-prices-url') || '../data/prices.json';
+
+  const resolvedConfig =
+    config ||
+    (await fetch(configUrl, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : {}))
+      .catch(() => ({})));
+
+  const resolvedPrices =
+    pricesData ||
+    (await fetch(pricesUrl, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .catch(() => null));
+
+  const validation = validatePaymentsConfig(resolvedConfig);
+  const urlParams = new URLSearchParams(window.location.search);
+  const fallbackDates = defaultDates();
+
+  const state = {
+    propertyId: PROPERTIES[urlParams.get('stay')] ? urlParams.get('stay') : (initialSelection?.propertyId || '603326'),
+    arrival: urlParams.get('arrival') || initialSelection?.arrival || fallbackDates.arrival,
+    departure: urlParams.get('departure') || initialSelection?.departure || fallbackDates.departure,
+    guests: Number(urlParams.get('guests') || initialSelection?.guests || 2),
+    guestName: '',
+    guestEmail: '',
+    guestPhone: '',
+    termsAccepted: false,
+    submitting: false,
+    stripeReady: false,
+    stripeInstance: null,
+    elements: null,
+    activeBookingRef: null
+  };
+
+  if (!Number.isInteger(state.guests) || state.guests < 1 || state.guests > 6) {
+    state.guests = 2;
+  }
+  if (state.departure <= state.arrival) {
+    state.departure = addDaysIso(state.arrival, 3);
+  }
+
+  const computeQuote = () => {
+    if (typeof quoteResolver === 'function') {
+      return quoteResolver({ ...state, pricesData: resolvedPrices });
+    }
+    return calculateStayQuote({
+      propertyId: state.propertyId,
+      arrival: state.arrival,
+      departure: state.departure,
+      guests: state.guests,
+      pricesData: resolvedPrices
+    });
+  };
+
+  const propertyOptionsHtml = Object.values(PROPERTIES)
+    .map(p => `<option value="${escapeHtml(p.id)}"${p.id === state.propertyId ? ' selected' : ''}>${escapeHtml(p.name)}</option>`)
+    .join('');
+
+  const guestOptionsHtml = [1, 2, 3, 4, 5, 6]
+    .map(n => `<option value="${n}"${n === state.guests ? ' selected' : ''}>${n} ${n === 1 ? 'guest' : 'guests'}</option>`)
+    .join('');
+
+  const testBadgeHtml = validation.mode === 'test'
+    ? '<span class="up-mode-pill is-test">Test Mode</span>'
+    : '<span class="up-mode-pill is-live">Encrypted Checkout</span>';
+
+  root.innerHTML = `
+    <div class="up-shell">
+      <div class="up-grid">
+        <section class="up-panel" aria-labelledby="up-checkout-title">
+          <div class="up-panel-head">
+            <h2 id="up-checkout-title" class="up-title">Complete your reservation</h2>
+            ${testBadgeHtml}
+          </div>
+          <p class="up-lead">Select your payment method below. Every Akron home includes free parking, smart lock entry, and no cleaning fees.</p>
+
+          <div class="up-badges" aria-label="Supported payment methods">
+            ${renderMethodBadges(validation.capabilities.wallets)}
+          </div>
+
+          <div class="up-status-banner" data-up-return-status hidden role="status" aria-live="polite"></div>
+
+          <form class="up-form" data-up-form novalidate>
+            <div class="up-section">
+              <h3 class="up-section-title">1. Guest details</h3>
+              <div class="up-fields-two">
+                <div class="up-field">
+                  <label for="up-guest-name">Full name</label>
+                  <input id="up-guest-name" name="guestName" type="text" autocomplete="name" required placeholder="Alex Jordan">
+                  <p class="up-field-error" id="up-err-name" hidden></p>
+                </div>
+                <div class="up-field">
+                  <label for="up-guest-email">Email for confirmation &amp; door code</label>
+                  <input id="up-guest-email" name="guestEmail" type="email" autocomplete="email" required placeholder="alex@example.com">
+                  <p class="up-field-error" id="up-err-email" hidden></p>
+                </div>
+              </div>
+              <div class="up-field">
+                <label for="up-guest-phone">Mobile phone (optional for check-in updates)</label>
+                <input id="up-guest-phone" name="guestPhone" type="tel" autocomplete="tel" placeholder="(330) 555-0142">
+              </div>
+            </div>
+
+            <div class="up-section">
+              <h3 class="up-section-title">2. Payment method</h3>
+              <div data-up-stripe-area hidden>
+                <div class="up-express-wrap" data-up-express-wrap hidden>
+                  <div id="up-express-checkout"></div>
+                  <div class="up-divider"><span>Or pay with card, bank wallet, or PayPal</span></div>
+                </div>
+                <div id="up-payment-element" class="up-payment-element"></div>
+                <div id="up-paypal-venmo-slot" class="up-paypal-slot" hidden></div>
+              </div>
+
+              <div class="up-preview-box" data-up-preview-box>
+                <p class="up-preview-title">Online checkout preview</p>
+                <p class="up-preview-copy">
+                  ${
+                    validation.errors.length
+                      ? 'Online checkout paused due to configuration validation.'
+                      : 'Interactive card and digital wallet preview is active in safe test mode. No real charge can be made.'
+                  }
+                </p>
+                <div class="up-preview-actions">
+                  <button type="button" class="btn-reserve up-submit-btn" data-up-preview-submit>
+                    Run test checkout preview
+                  </button>
+                  <a class="btn-ghost up-fallback-link" data-up-fallback-link href="${escapeHtml(buildLodgifyFallbackUrl(state))}" target="_blank" rel="noopener noreferrer">
+                    Continue to partner checkout
+                  </a>
+                </div>
+              </div>
+            </div>
+
+            <div class="up-terms-row">
+              <label class="up-checkbox">
+                <input type="checkbox" id="up-terms" name="termsAccepted" required>
+                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM – 10 AM).</span>
+              </label>
+              <p class="up-field-error" id="up-err-terms" hidden></p>
+            </div>
+
+            <div class="up-form-msg" data-up-msg role="status" aria-live="polite"></div>
+
+            <div class="up-submit-row" data-up-stripe-submit-row hidden>
+              <button type="submit" class="btn-reserve up-submit-btn" data-up-pay-btn>
+                Confirm &amp; Pay <span data-up-btn-total></span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <aside class="up-summary" aria-labelledby="up-summary-title">
+          <div class="up-summary-card">
+            <h2 id="up-summary-title" class="up-summary-heading">Your stay summary</h2>
+            <div class="up-stay-hero">
+              <img data-up-prop-img src="../v4-preview/photos/u1/hero.webp" width="320" height="200" alt="Oakdale / Unit 1">
+              <div>
+                <strong data-up-prop-name>Oakdale / Unit 1</strong>
+                <span data-up-prop-meta>3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests</span>
+              </div>
+            </div>
+
+            <div class="up-stay-controls">
+              <div class="up-field">
+                <label for="up-stay-select">Home</label>
+                <select id="up-stay-select" name="stay">${propertyOptionsHtml}</select>
+              </div>
+              <div class="up-fields-two">
+                <div class="up-field">
+                  <label for="up-arrival">Check in</label>
+                  <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+                </div>
+                <div class="up-field">
+                  <label for="up-departure">Check out</label>
+                  <input id="up-departure" name="departure" type="date" value="${escapeHtml(state.departure)}">
+                </div>
+              </div>
+              <div class="up-field">
+                <label for="up-guests">Guests</label>
+                <select id="up-guests" name="guests">${guestOptionsHtml}</select>
+              </div>
+            </div>
+
+            <dl class="up-breakdown" data-up-breakdown>
+              <div><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
+              <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
+              <div><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
+              <div class="up-total-row"><dt>Estimated total (USD)</dt><dd data-up-total>$0.00</dd></div>
+            </dl>
+            <p class="up-summary-note">Door code arrives at 2:45 PM on check-in day. Check-in 3:00 PM · Check-out 11:00 AM.</p>
+            <p class="up-summary-alt">
+              Prefer our partner booking portal?
+              <a data-up-fallback-link-alt href="${escapeHtml(buildLodgifyFallbackUrl(state))}" target="_blank" rel="noopener noreferrer">Open partner checkout</a>
+            </p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  `;
+
+  const form = root.querySelector('[data-up-form]');
+  const staySelect = root.querySelector('#up-stay-select');
+  const arrivalInput = root.querySelector('#up-arrival');
+  const departureInput = root.querySelector('#up-departure');
+  const guestsSelect = root.querySelector('#up-guests');
+  const nameInput = root.querySelector('#up-guest-name');
+  const emailInput = root.querySelector('#up-guest-email');
+  const phoneInput = root.querySelector('#up-guest-phone');
+  const termsInput = root.querySelector('#up-terms');
+  const msgEl = root.querySelector('[data-up-msg]');
+  const returnStatusEl = root.querySelector('[data-up-return-status]');
+  const stripeArea = root.querySelector('[data-up-stripe-area]');
+  const stripeSubmitRow = root.querySelector('[data-up-stripe-submit-row]');
+  const previewBox = root.querySelector('[data-up-preview-box]');
+  const previewBtn = root.querySelector('[data-up-preview-submit]');
+  const payBtn = root.querySelector('[data-up-pay-btn]');
+  const btnTotal = root.querySelector('[data-up-btn-total]');
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  arrivalInput.min = todayIso;
+  departureInput.min = addDaysIso(todayIso, 1);
+
+  const setFieldError = (inputEl, errId, text) => {
+    const errEl = root.querySelector(`#${errId}`);
+    if (!errEl) return;
+    if (text) {
+      inputEl?.setAttribute('aria-invalid', 'true');
+      inputEl?.setAttribute('aria-describedby', errId);
+      errEl.textContent = text;
+      errEl.hidden = false;
+    } else {
+      inputEl?.removeAttribute('aria-invalid');
+      inputEl?.removeAttribute('aria-describedby');
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+  };
+
+  const syncFallbackLinks = () => {
+    const href = buildLodgifyFallbackUrl({
+      propertyId: state.propertyId,
+      arrival: state.arrival,
+      departure: state.departure,
+      guests: state.guests
+    });
+    root.querySelectorAll('[data-up-fallback-link], [data-up-fallback-link-alt]').forEach(a => {
+      a.href = href;
+    });
+  };
+
+  const renderQuote = () => {
+    const quote = computeQuote();
+    const prop = PROPERTIES[state.propertyId];
+    if (prop) {
+      const img = root.querySelector('[data-up-prop-img]');
+      img.src = prop.image;
+      img.alt = prop.name;
+      root.querySelector('[data-up-prop-name]').textContent = prop.name;
+      root.querySelector('[data-up-prop-meta]').textContent = prop.subtitle;
+    }
+
+    syncFallbackLinks();
+
+    if (!quote.ok) {
+      root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
+      root.querySelector('[data-up-subtotal]').textContent = '—';
+      root.querySelector('[data-up-tax]').textContent = '—';
+      root.querySelector('[data-up-total]').textContent = '—';
+      if (btnTotal) btnTotal.textContent = '';
+      msgEl.className = 'up-form-msg is-error';
+      msgEl.textContent = quote.error;
+      return quote;
+    }
+
+    if (msgEl.classList.contains('is-error')) {
+      msgEl.textContent = '';
+      msgEl.className = 'up-form-msg';
+    }
+
+    root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} × ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
+    root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
+    root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
+    root.querySelector('[data-up-total]').textContent = quote.formatted.total;
+    if (btnTotal) btnTotal.textContent = quote.formatted.total;
+    return quote;
+  };
+
+  const validateGuestInputs = () => {
+    state.guestName = nameInput.value.trim();
+    state.guestEmail = emailInput.value.trim();
+    state.guestPhone = phoneInput.value.trim();
+    state.termsAccepted = termsInput.checked;
+
+    let firstInvalid = null;
+    if (state.guestName.length < 2) {
+      setFieldError(nameInput, 'up-err-name', 'Enter the primary guest name.');
+      firstInvalid ||= nameInput;
+    } else {
+      setFieldError(nameInput, 'up-err-name', '');
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(state.guestEmail)) {
+      setFieldError(emailInput, 'up-err-email', 'Enter a valid email address for check-in details.');
+      firstInvalid ||= emailInput;
+    } else {
+      setFieldError(emailInput, 'up-err-email', '');
+    }
+
+    if (!state.termsAccepted) {
+      setFieldError(termsInput, 'up-err-terms', 'Please confirm you are 18+ and accept the house rules.');
+      firstInvalid ||= termsInput;
+    } else {
+      setFieldError(termsInput, 'up-err-terms', '');
+    }
+
+    if (firstInvalid) {
+      firstInvalid.focus();
+      return false;
+    }
+    return true;
+  };
+
+  const initializeStripeElements = async () => {
+    if (!validation.readyForStripe) return;
+    const quote = renderQuote();
+    if (!quote.ok) return;
+
+    stripeArea.hidden = false;
+    stripeSubmitRow.hidden = false;
+    previewBox.hidden = true;
+    msgEl.className = 'up-form-msg';
+    msgEl.textContent = 'Preparing secure payment options…';
+
+    try {
+      const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
+      const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
+      state.stripeInstance = stripe;
+
+      // Check redirect return status first if returning from Cash App Pay / PayPal / 3DS
+      const returnedClientSecret = urlParams.get('payment_intent_client_secret');
+      if (returnedClientSecret) {
+        const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecret);
+        if (paymentIntent) {
+          returnStatusEl.hidden = false;
+          if (paymentIntent.status === 'succeeded') {
+            returnStatusEl.className = 'up-status-banner is-success';
+            returnStatusEl.textContent = `Payment received (${paymentIntent.id}). Check your email for your arrival details.`;
+          } else if (paymentIntent.status === 'processing') {
+            returnStatusEl.className = 'up-status-banner is-info';
+            returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly.';
+          } else {
+            returnStatusEl.className = 'up-status-banner is-error';
+            returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
+          }
+        }
+      }
+
+      const response = await fetch(resolvedConfig.paymentIntentEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          propertyId: state.propertyId,
+          arrival: state.arrival,
+          departure: state.departure,
+          guests: state.guests,
+          guestName: state.guestName || 'Guest Checkout',
+          guestEmail: state.guestEmail || '',
+          guestPhone: state.guestPhone || '',
+          termsAccepted: state.termsAccepted
+        })
+      });
+
+      const data = await response.json();
+      if (!response.ok || !data.clientSecret) {
+        throw new Error(data.error || 'Unable to initialize online payment.');
+      }
+
+      state.activeBookingRef = data.bookingRef || null;
+      const appearance = buildStripeAppearance(brandTokens || {});
+      const elements = stripe.elements({
+        clientSecret: data.clientSecret,
+        appearance
+      });
+      state.elements = elements;
+
+      const expressMount = root.querySelector('#up-express-checkout');
+      const expressWrap = root.querySelector('[data-up-express-wrap]');
+      if (validation.capabilities.expressCheckoutElement && expressMount) {
+        const expressEl = elements.create(
+          'expressCheckout',
+          buildExpressCheckoutOptions({ buttonType: 'book', wallets: resolvedConfig.wallets })
+        );
+        expressEl.on('ready', ({ availablePaymentMethods }) => {
+          if (availablePaymentMethods) expressWrap.hidden = false;
+        });
+        expressEl.on('confirm', async () => {
+          if (!validateGuestInputs()) return;
+          const { error } = await stripe.confirmPayment({
+            elements,
+            confirmParams: {
+              return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+              payment_method_data: {
+                billing_details: {
+                  name: state.guestName,
+                  email: state.guestEmail,
+                  phone: state.guestPhone || undefined
+                }
+              }
+            }
+          });
+          if (error) {
+            msgEl.className = 'up-form-msg is-error';
+            msgEl.textContent = error.message || 'Payment could not be completed.';
+          }
+        });
+        expressEl.mount(expressMount);
+      }
+
+      const paymentMount = root.querySelector('#up-payment-element');
+      const paymentEl = elements.create(
+        'payment',
+        buildPaymentElementOptions({
+          brandName: resolvedConfig.brandName || 'Oilgate Vacation Rentals',
+          wallets: resolvedConfig.wallets,
+          defaultValues: {
+            name: state.guestName,
+            email: state.guestEmail,
+            phone: state.guestPhone
+          }
+        })
+      );
+      paymentEl.mount(paymentMount);
+      state.stripeReady = true;
+      msgEl.textContent = '';
+
+      if (validation.capabilities.paypalSdkReady) {
+        await mountPaypalVenmoButtons(quote);
+      }
+    } catch (err) {
+      state.stripeReady = false;
+      stripeArea.hidden = true;
+      stripeSubmitRow.hidden = true;
+      previewBox.hidden = false;
+      msgEl.className = 'up-form-msg is-error';
+      msgEl.textContent = err?.message || 'Online checkout is temporarily unavailable. Use partner checkout below.';
+    }
+  };
+
+  const mountPaypalVenmoButtons = async (quote) => {
+    const slot = root.querySelector('#up-paypal-venmo-slot');
+    if (!slot || !resolvedConfig?.paypalVenmo?.clientId) return;
+    try {
+      const sdkUrl = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(resolvedConfig.paypalVenmo.clientId)}&currency=USD&enable-funding=venmo`;
+      const paypal = await loadExternalScript(sdkUrl, 'paypal');
+      if (!paypal?.Buttons) return;
+      slot.hidden = false;
+      slot.innerHTML = '<div class="up-divider"><span>Or check out with PayPal or Venmo</span></div><div id="up-paypal-buttons"></div>';
+      paypal.Buttons({
+        style: { layout: 'horizontal', shape: 'rect', height: 46 },
+        createOrder: (_data, actions) => {
+          if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
+          return actions.order.create({
+            purchase_units: [{
+              description: `${quote.property.name} (${quote.arrival} to ${quote.departure})`,
+              amount: { currency_code: 'USD', value: (quote.totalCents / 100).toFixed(2) }
+            }]
+          });
+        }
+      }).render('#up-paypal-buttons');
+    } catch {
+      // Keep Stripe Payment Element active without blocking checkout
+    }
+  };
+
+  // Event wiring for live stay & date updates
+  staySelect.addEventListener('change', () => {
+    state.propertyId = staySelect.value;
+    renderQuote();
+  });
+
+  arrivalInput.addEventListener('change', () => {
+    if (arrivalInput.value) {
+      state.arrival = arrivalInput.value;
+      const nextIso = addDaysIso(state.arrival, 1);
+      departureInput.min = nextIso;
+      if (!departureInput.value || departureInput.value <= state.arrival) {
+        state.departure = nextIso;
+        departureInput.value = nextIso;
+      }
+    }
+    renderQuote();
+  });
+
+  departureInput.addEventListener('change', () => {
+    if (departureInput.value) state.departure = departureInput.value;
+    renderQuote();
+  });
+
+  guestsSelect.addEventListener('change', () => {
+    state.guests = Number(guestsSelect.value) || 2;
+    renderQuote();
+  });
+
+  previewBtn.addEventListener('click', () => {
+    const quote = renderQuote();
+    if (!quote.ok || !validateGuestInputs()) return;
+    const previewRef = `TEST-${state.propertyId}-${state.arrival.replace(/-/g, '')}`;
+    returnStatusEl.hidden = false;
+    returnStatusEl.className = 'up-status-banner is-info';
+    returnStatusEl.textContent = `Test preview verified (${previewRef}): ${quote.property.name}, ${quote.nights} nights (${quote.formatted.total}, $0 cleaning fee) for ${state.guestName}. No charge was made.`;
+    msgEl.className = 'up-form-msg is-success';
+    msgEl.textContent = 'Test checkout flow validated cleanly. Use partner checkout when ready to place a live reservation.';
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const quote = renderQuote();
+    if (!quote.ok || !validateGuestInputs()) return;
+    if (!state.stripeReady || !state.stripeInstance || !state.elements) {
+      previewBtn.click();
+      return;
+    }
+
+    state.submitting = true;
+    payBtn.disabled = true;
+    msgEl.className = 'up-form-msg';
+    msgEl.textContent = 'Confirming payment…';
+
+    try {
+      const { error } = await state.stripeInstance.confirmPayment({
+        elements: state.elements,
+        confirmParams: {
+          return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+          payment_method_data: {
+            billing_details: {
+              name: state.guestName,
+              email: state.guestEmail,
+              phone: state.guestPhone || undefined
+            }
+          }
+        }
+      });
+      if (error) {
+        msgEl.className = 'up-form-msg is-error';
+        msgEl.textContent = error.message || 'Check your payment details and try again.';
+      }
+    } catch (err) {
+      msgEl.className = 'up-form-msg is-error';
+      msgEl.textContent = err?.message || 'Unable to process payment right now.';
+    } finally {
+      state.submitting = false;
+      payBtn.disabled = false;
+    }
+  });
+
+  renderQuote();
+  if (validation.readyForStripe) {
+    await initializeStripeElements();
+  }
+
+  return { state, validation, computeQuote };
+}
+
+// Auto-mount if page includes [data-universal-checkout]
+const autoRoot = document.querySelector('[data-universal-checkout]');
+if (autoRoot) {
+  mountUniversalCheckout({ root: autoRoot });
+}

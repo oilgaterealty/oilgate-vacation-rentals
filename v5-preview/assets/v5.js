@@ -542,8 +542,21 @@
   });
 
   // =========================================================================
-  // 5. Combined Reserve Booking Form
+  // 5. Combined Reserve Booking Form (non-breaking direct checkout pilot hook)
   // =========================================================================
+  const isDirectSubdir = /\/direct(\/|$)/.test(location.pathname);
+  const paymentsConfigPath = isDirectSubdir ? '../payments/payments-config.json' : 'payments/payments-config.json';
+  const pilotCheckoutPath = isDirectSubdir ? 'checkout.html' : 'direct/checkout.html';
+  let paymentsConfigPromise = null;
+  const loadPaymentsConfig = () => {
+    if (!paymentsConfigPromise) {
+      paymentsConfigPromise = fetch(paymentsConfigPath, { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .catch(() => null);
+    }
+    return paymentsConfigPromise;
+  };
+
   document.querySelectorAll('form[data-book]').forEach(form => {
     const inEl = form.querySelector('[name="arrival"]');
     const outEl = form.querySelector('[name="departure"]');
@@ -562,7 +575,7 @@
       }
     });
 
-    form.addEventListener('submit', (e) => {
+    form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const stay = form.querySelector('[name="stay"]')?.value || '603326';
       const guests = form.querySelector('[name="guests"]')?.value || '2';
@@ -577,6 +590,19 @@
         return;
       }
       if (msg) msg.textContent = '';
+
+      const forcePilot = new URLSearchParams(location.search).get('checkout') === 'pilot';
+      const paymentsCfg = await loadPaymentsConfig();
+      if (forcePilot || paymentsCfg?.enabled === true) {
+        const pilotUrl = new URL(pilotCheckoutPath, location.href);
+        pilotUrl.searchParams.set('stay', stay);
+        pilotUrl.searchParams.set('arrival', arrival);
+        pilotUrl.searchParams.set('departure', departure);
+        pilotUrl.searchParams.set('guests', guests);
+        location.href = pilotUrl.toString();
+        return;
+      }
+
       const url = new URL(`https://checkout.lodgify.com/en/ogr/${encodeURIComponent(stay)}/reservation`);
       url.searchParams.set('currency', 'USD');
       url.searchParams.set('arrival', arrival);

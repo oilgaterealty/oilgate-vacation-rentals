@@ -1,0 +1,474 @@
+/* Oilgate Universal Online Payments — Mobile-first Accessible Checkout Styles */
+
+.up-main {
+  background: var(--stone-light, #f7f4ee);
+  padding: 28px 16px 64px;
+}
+
+.up-shell {
+  max-width: 1160px;
+  margin: 0 auto;
+}
+
+.up-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 24px;
+  align-items: start;
+}
+
+.up-panel,
+.up-summary-card {
+  background: #ffffff;
+  border: 1px solid var(--line, #ddd6ca);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 12px 32px rgba(1, 35, 66, 0.08);
+}
+
+.up-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.up-title,
+.up-summary-heading {
+  margin: 0;
+  font-family: var(--serif, Georgia, serif);
+  font-weight: 600;
+  font-size: clamp(26px, 4vw, 34px);
+  line-height: 1.15;
+  color: var(--navy, #012342);
+}
+
+.up-summary-heading {
+  font-size: clamp(22px, 3vw, 28px);
+  margin-bottom: 16px;
+}
+
+.up-lead {
+  margin: 0 0 18px;
+  color: var(--muted, #535c67);
+  font-size: 15px;
+  line-height: 1.55;
+  max-width: 65ch;
+}
+
+.up-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid var(--line, #ddd6ca);
+}
+
+.up-mode-pill.is-test {
+  background: #fff7e6;
+  border-color: #f0b429;
+  color: #7c4a00;
+}
+
+.up-mode-pill.is-live {
+  background: #eef8f3;
+  border-color: #2f855a;
+  color: #0f6b47;
+}
+
+.up-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 22px;
+}
+
+.up-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--stone-light, #f7f4ee);
+  border: 1px solid var(--line, #ddd6ca);
+  color: var(--navy, #012342);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.up-badge svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.up-status-banner {
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #ddd6ca);
+  margin-bottom: 20px;
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.up-status-banner.is-info {
+  background: #eef5fb;
+  border-color: #7aa7d2;
+  color: var(--navy, #012342);
+}
+
+.up-status-banner.is-success {
+  background: #eef8f3;
+  border-color: #38a169;
+  color: #0f5132;
+}
+
+.up-status-banner.is-error {
+  background: #fef3f2;
+  border-color: #e53e3e;
+  color: #8a1f17;
+}
+
+.up-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line, #ddd6ca);
+}
+
+.up-section:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.up-section-title {
+  margin: 0 0 14px;
+  font-family: var(--sans, system-ui, sans-serif);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--navy, #012342);
+}
+
+.up-fields-two {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.up-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.up-fields-two .up-field {
+  margin-bottom: 0;
+}
+
+.up-field label {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--navy, #012342);
+}
+
+.up-field input,
+.up-field select {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 12px;
+  border: 1px solid #c9c0b1;
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--ink, #17202b);
+  font-family: var(--sans, system-ui, sans-serif);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.up-field input::placeholder {
+  color: #5e6670;
+}
+
+.up-field input[aria-invalid="true"] {
+  border-color: #b42318;
+  background: #fffbfa;
+}
+
+.up-field-error {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #b42318;
+}
+
+.up-payment-element {
+  min-height: 56px;
+}
+
+.up-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+  color: var(--muted, #535c67);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.up-divider::before,
+.up-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--line, #ddd6ca);
+}
+
+.up-preview-box {
+  background: var(--stone-light, #f7f4ee);
+  border: 1px solid var(--line, #ddd6ca);
+  border-radius: 10px;
+  padding: 18px;
+}
+
+.up-preview-title {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--navy, #012342);
+}
+
+.up-preview-copy {
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--muted, #535c67);
+}
+
+.up-preview-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.up-submit-btn {
+  width: 100%;
+  min-height: 48px;
+}
+
+.up-fallback-link {
+  width: 100%;
+  min-height: 46px;
+  text-align: center;
+}
+
+.up-terms-row {
+  margin-top: 20px;
+}
+
+.up-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink, #17202b);
+  cursor: pointer;
+}
+
+.up-checkbox input {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  accent-color: var(--navy, #012342);
+}
+
+.up-form-msg {
+  margin: 14px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  min-height: 0;
+}
+
+.up-form-msg.is-error {
+  color: #b42318;
+}
+
+.up-form-msg.is-success {
+  color: #0f6b47;
+}
+
+.up-submit-row {
+  margin-top: 16px;
+}
+
+/* Summary card */
+.up-stay-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--line, #ddd6ca);
+}
+
+.up-stay-hero img {
+  width: 84px;
+  height: 64px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex: 0 0 auto;
+}
+
+.up-stay-hero strong {
+  display: block;
+  font-size: 16px;
+  color: var(--navy, #012342);
+  margin-bottom: 3px;
+}
+
+.up-stay-hero span {
+  display: block;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted, #535c67);
+}
+
+.up-breakdown {
+  margin: 18px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line, #ddd6ca);
+  font-variant-numeric: tabular-nums;
+}
+
+.up-breakdown > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 6px 0;
+  font-size: 14.5px;
+}
+
+.up-breakdown dt {
+  color: var(--muted, #535c67);
+}
+
+.up-breakdown dd {
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink, #17202b);
+}
+
+.up-breakdown dd.up-free {
+  color: #0f6b47;
+  font-weight: 700;
+}
+
+.up-breakdown .up-total-row {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1.5px solid var(--navy, #012342);
+  font-size: 16px;
+}
+
+.up-breakdown .up-total-row dt,
+.up-breakdown .up-total-row dd {
+  color: var(--navy, #012342);
+  font-weight: 700;
+}
+
+.up-summary-note {
+  margin: 14px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted, #535c67);
+}
+
+.up-summary-alt {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--muted, #535c67);
+}
+
+.up-summary-alt a {
+  font-weight: 600;
+  color: var(--navy, #012342);
+  text-underline-offset: 3px;
+}
+
+/* Header & hero compact adjustments for direct/checkout.html */
+.hero--checkout {
+  min-height: 220px;
+  padding: 112px 20px 36px;
+}
+
+.hero--checkout .c {
+  max-width: 1160px;
+}
+
+.hero--checkout h1 {
+  margin-bottom: 6px;
+}
+
+@media (min-width: 640px) {
+  .up-main {
+    padding: 36px 20px 72px;
+  }
+
+  .up-panel,
+  .up-summary-card {
+    padding: 28px;
+  }
+
+  .up-fields-two {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .up-preview-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .up-preview-actions .btn-reserve,
+  .up-preview-actions .btn-ghost {
+    flex: 1 1 220px;
+  }
+}
+
+@media (min-width: 960px) {
+  .up-grid {
+    grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.9fr);
+    gap: 28px;
+  }
+
+  .up-summary {
+    position: sticky;
+    top: 24px;
+  }
+}
+
+@media (max-width: 768px) {
+  .hero--checkout {
+    min-height: auto;
+    padding: 116px 14px 28px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .up-panel,
+  .up-summary-card,
+  .up-submit-btn {
+    transition: none;
+  }
+}
