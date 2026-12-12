@@ -172,16 +172,6 @@ if (root) {
                 <a class="pepper-book" href="#availability">Reserve dates</a>
                 <a class="pepper-contact" href="mailto:oilgaterealty@gmail.com">Email host</a>
               </div>
-              <details class="pepper-reply-lookup">
-                <summary>Check host replies</summary>
-                <form class="pepper-reply-lookup-form">
-                  <label for="pepper-lookup-email">Email you used</label>
-                  <div class="pepper-reply-lookup-row">
-                    <input id="pepper-lookup-email" type="email" maxlength="160" autocomplete="email" placeholder="you@example.com">
-                    <button type="submit">Check</button>
-                  </div>
-                </form>
-              </details>
               <details class="pepper-safety">
                 <summary>Safety</summary>
                 <p>Don’t share card details or sensitive personal information in chat. Complete reservations and payments only through Reserve checkout.</p>
