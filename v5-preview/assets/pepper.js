@@ -1,31 +1,61 @@
 import {
+  INSULT_REPLY,
   answer,
   detectIntentWithHistory,
   detectPropertyMention,
+  isInsult,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js?v=20261209k';
+} from './pepper-core.js';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
+const REPLY_TOKENS_KEY = 'ovr-pepper-reply-tokens-v5';
 
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261209k', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
+    const gatewayBase = (knowledge.gatewayBase || 'https://pepper-chat.oilgaterealty.workers.dev').replace(/\/$/, '');
 
     const mediaBase = new URL('../media/', import.meta.url).href;
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    let session;
-    try {
-      session = sessionStorage.getItem(SESSION_KEY) || crypto.randomUUID();
-      sessionStorage.setItem(SESSION_KEY, session);
-    } catch {
-      session = crypto.randomUUID();
-    }
+    const getStoredSession = () => {
+      try {
+        const existing = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+        const sid = existing || crypto.randomUUID();
+        localStorage.setItem(SESSION_KEY, sid);
+        sessionStorage.setItem(SESSION_KEY, sid);
+        return sid;
+      } catch {
+        return crypto.randomUUID();
+      }
+    };
+    const session = getStoredSession();
+
+    const loadReplyTokens = () => {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(REPLY_TOKENS_KEY) || '[]');
+        return Array.isArray(parsed) ? parsed.filter(t => typeof t === 'string').slice(-20) : [];
+      } catch {
+        return [];
+      }
+    };
+    const saveReplyToken = (token) => {
+      if (!token) return;
+      try {
+        const cur = loadReplyTokens();
+        if (!cur.includes(token)) {
+          cur.push(token);
+          localStorage.setItem(REPLY_TOKENS_KEY, JSON.stringify(cur.slice(-20)));
+        }
+      } catch {
+        /* ignore storage quota */
+      }
+    };
 
     const loadHistory = () => {
       try {
@@ -57,9 +87,11 @@ if (root) {
     root.innerHTML = `
       <button type="button" class="pepper-fab" aria-expanded="false" aria-controls="pepper-drawer" aria-label="Chat with Pepper concierge">
         <span class="pepper-fab-sphere">
-          <img class="pepper-fab-head" src="${mediaBase}chibi_helmet_float.png" width="128" height="128" alt="Pepper 3D Chibi Armored Helmet concierge">
-          <canvas class="pepper-fab-canvas" data-pepper-helmet-3d aria-hidden="true"></canvas>
+          <span class="pepper-fab-aura" aria-hidden="true"></span>
+          <img class="pepper-fab-head" src="${mediaBase}pepper-head-3d.webp" width="128" height="128" alt="Pepper 3D concierge head">
+          <span class="pepper-fab-specular" aria-hidden="true"></span>
         </span>
+        <span class="pepper-fab-badge" aria-hidden="true"></span>
       </button>
       <section id="pepper-drawer" class="pepper-drawer" role="dialog" aria-label="Pepper Concierge" hidden>
         <div class="pepper-resize-handle" data-pepper-resize title="Drag to resize" aria-hidden="true">⤢</div>
@@ -87,27 +119,72 @@ if (root) {
             </div>
           </div>
           <div class="pepper-chat-col">
+            <div class="pepper-top-bar">
+              <label class="pepper-unit-select">
+                <span>Home:</span>
+                <select id="pepper-property" name="property"></select>
+              </label>
+              <button type="button" class="pepper-host-toggle" aria-expanded="false" aria-controls="pepper-host-panel">Message host</button>
+            </div>
             <details class="pepper-chips-box">
               <summary>Quick questions</summary>
               <div class="pepper-taps" aria-label="Quick questions"></div>
             </details>
+            <form id="pepper-host-panel" class="pepper-host-form" hidden>
+              <div class="pepper-host-head">
+                <strong>Message the host</strong>
+                <button type="button" class="pepper-host-close" aria-label="Close message host form">&times;</button>
+              </div>
+              <div class="pepper-host-grid">
+                <label class="pepper-host-field">
+                  <span>Your name</span>
+                  <input id="pepper-host-name" name="guest_name" type="text" required maxlength="120" autocomplete="name">
+                </label>
+                <label class="pepper-host-field">
+                  <span>Email or phone</span>
+                  <input id="pepper-host-contact" name="guest_contact" type="text" required maxlength="160" autocomplete="email">
+                </label>
+              </div>
+              <label class="pepper-host-field">
+                <span>Stay dates (optional)</span>
+                <input id="pepper-host-dates" name="dates" type="text" maxlength="120" placeholder="e.g. Mar 8 - Mar 11">
+              </label>
+              <label class="pepper-host-field">
+                <span>Message for the host</span>
+                <textarea id="pepper-host-text" name="message" rows="3" required maxlength="1500"></textarea>
+              </label>
+              <p class="pepper-host-status" role="status" aria-live="polite" hidden></p>
+              <div class="pepper-host-actions">
+                <button type="submit" class="pepper-host-submit">Send to host</button>
+                <button type="button" class="pepper-host-cancel">Cancel</button>
+              </div>
+            </form>
             <div class="pepper-thread" role="log" aria-live="polite" aria-label="Conversation history"></div>
             <form class="pepper-form">
               <label class="sr" for="pepper-message">Ask Pepper a question</label>
               <div class="pepper-send">
                 <input id="pepper-message" maxlength="1000" autocomplete="off" placeholder="Say hi or ask about units, beds, parking, nearby spots...">
-                <button type="button" class="pepper-mic" aria-label="Speak your question" aria-pressed="false" title="Speak your question" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.93V21h2v-3.07A7 7 0 0 0 19 11h-2Z"/></svg></button>
                 <button type="submit">Send</button>
               </div>
             </form>
             <div class="pepper-foot">
               <div class="pepper-links">
                 <a class="pepper-book" href="#availability">Reserve dates</a>
-                <a class="pepper-contact" href="mailto:oilgaterealty@gmail.com">Contact</a>
+                <a class="pepper-contact" href="mailto:oilgaterealty@gmail.com">Email host</a>
               </div>
+              <details class="pepper-reply-lookup">
+                <summary>Check host replies</summary>
+                <form class="pepper-reply-lookup-form">
+                  <label for="pepper-lookup-email">Email you used</label>
+                  <div class="pepper-reply-lookup-row">
+                    <input id="pepper-lookup-email" type="email" maxlength="160" autocomplete="email" placeholder="you@example.com">
+                    <button type="submit">Check</button>
+                  </div>
+                </form>
+              </details>
               <details class="pepper-safety">
                 <summary>Safety</summary>
-                <p>Don’t share card details or sensitive personal information in chat. Complete reservations and payments only through Reserve checkout. Chat stays only in this browser tab.</p>
+                <p>Don’t share card details or sensitive personal information in chat. Complete reservations and payments only through Reserve checkout.</p>
               </details>
             </div>
           </div>
@@ -120,6 +197,7 @@ if (root) {
     const resizeHandle = root.querySelector('[data-pepper-resize]');
     const closeBtn = root.querySelector('.pepper-close');
     const clearBtn = root.querySelector('.pepper-clear');
+    const select = root.querySelector('#pepper-property');
     const thread = root.querySelector('.pepper-thread');
     const input = root.querySelector('#pepper-message');
     const stage = root.querySelector('.pepper-stage');
@@ -128,6 +206,19 @@ if (root) {
     const videoEl = root.querySelector('.pepper-video');
     const taps = root.querySelector('.pepper-taps');
     const form = root.querySelector('.pepper-form');
+
+    const hostToggle = root.querySelector('.pepper-host-toggle');
+    const hostPanel = root.querySelector('#pepper-host-panel');
+    const hostClose = root.querySelector('.pepper-host-close');
+    const hostCancel = root.querySelector('.pepper-host-cancel');
+    const hostNameInput = root.querySelector('#pepper-host-name');
+    const hostContactInput = root.querySelector('#pepper-host-contact');
+    const hostDatesInput = root.querySelector('#pepper-host-dates');
+    const hostTextInput = root.querySelector('#pepper-host-text');
+    const hostStatus = root.querySelector('.pepper-host-status');
+    const hostSubmit = root.querySelector('.pepper-host-submit');
+    const replyLookupForm = root.querySelector('.pepper-reply-lookup-form');
+    const replyLookupEmail = root.querySelector('#pepper-lookup-email');
 
     // Interactive 3D tilt + parallax specular highlight on hover
     if (fab && !reducedMotion) {
@@ -154,106 +245,18 @@ if (root) {
       });
     }
 
-    // Mount real-time Three.js 3D Chibi Armored Helmet v2 (.glb) inside the floating medallion
-    const helmetCanvas = root.querySelector('[data-pepper-helmet-3d]');
-    if (helmetCanvas && fab) {
-      let targetYaw = 0;
-      let targetPitch = 0;
-      if (!reducedMotion) {
-        window.addEventListener('pointermove', (e) => {
-          const rect = fab.getBoundingClientRect();
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.top + rect.height / 2;
-          const dx = Math.max(-1, Math.min(1, (e.clientX - cx) / Math.max(260, window.innerWidth * 0.45)));
-          const dy = Math.max(-1, Math.min(1, (e.clientY - cy) / Math.max(260, window.innerHeight * 0.45)));
-          targetYaw = dx * 0.55;
-          targetPitch = dy * 0.32;
-        }, { passive: true });
-      }
-      (async () => {
-        try {
-          const [THREE, { GLTFLoader }] = await Promise.all([
-            import('https://esm.sh/three@0.170.0'),
-            import('https://esm.sh/three@0.170.0/examples/jsm/loaders/GLTFLoader.js'),
-          ]);
-          const renderer = new THREE.WebGLRenderer({
-            canvas: helmetCanvas,
-            alpha: true,
-            antialias: true,
-            powerPreference: 'high-performance',
-          });
-          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-          renderer.setSize(112, 112, false);
-          renderer.outputColorSpace = THREE.SRGBColorSpace;
-          renderer.toneMapping = THREE.ACESFilmicToneMapping;
-          renderer.toneMappingExposure = 1.55;
-
-          const scene = new THREE.Scene();
-          const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
-          camera.position.set(0, 0.04, 4.1);
-
-          // Bright, even studio lighting so the helmet reads clearly on light or dark backgrounds
-          scene.add(new THREE.AmbientLight(0xffffff, 0.9));
-          scene.add(new THREE.HemisphereLight(0xffffff, 0x9fb3c8, 1.6));
-          const keyLight = new THREE.DirectionalLight(0xffffff, 3.0);
-          keyLight.position.set(1.6, 2.4, 4.0);
-          scene.add(keyLight);
-          const frontFill = new THREE.DirectionalLight(0xffffff, 1.4);
-          frontFill.position.set(-1.8, 0.4, 3.5);
-          scene.add(frontFill);
-          const rimLight = new THREE.DirectionalLight(0xfff1d6, 1.2);
-          rimLight.position.set(-2.4, 2.0, -2.2);
-          scene.add(rimLight);
-
-          const pivot = new THREE.Group();
-          scene.add(pivot);
-
-          const loader = new GLTFLoader();
-          const gltf = await loader.loadAsync(`${mediaBase}chibi_armored_helmet_v2.glb`);
-          const model = gltf.scene;
-          const box = new THREE.Box3().setFromObject(model);
-          const size = box.getSize(new THREE.Vector3());
-          const center = box.getCenter(new THREE.Vector3());
-          const maxDim = Math.max(size.x, size.y, size.z) || 1;
-          const scale = 1.52 / maxDim;
-          model.scale.setScalar(scale);
-          model.position.set(-center.x * scale, -center.y * scale - 0.02, -center.z * scale);
-          pivot.add(model);
-
-          let curYaw = -0.18;
-          let curPitch = 0.04;
-          pivot.rotation.set(curPitch, curYaw, 0);
-          renderer.render(scene, camera);
-          fab.classList.add('has-3d');
-          fab.setAttribute('data-helmet-3d', 'loaded');
-
-          if (!reducedMotion) {
-            const start = performance.now();
-            const tick = (now) => {
-              const t = (now - start) * 0.001;
-              const idleYaw = Math.sin(t * 0.9) * 0.22;
-              const idleY = Math.sin(t * 1.6) * 0.035;
-              curYaw += (targetYaw + idleYaw - curYaw) * 0.08;
-              curPitch += (targetPitch - curPitch) * 0.08;
-              pivot.rotation.y = curYaw;
-              pivot.rotation.x = curPitch;
-              pivot.position.y = idleY;
-              renderer.render(scene, camera);
-              requestAnimationFrame(tick);
-            };
-            requestAnimationFrame(tick);
-          }
-        } catch {
-          // Graceful fallback: chibi_armored_helmet_v2_render.png poster stays visible
-        }
-      })();
-    }
-
-    // Which home Pepper talks about: the page's home on a unit page, otherwise all homes,
-    // until the guest names a specific one.
+    // Populate properties
+    const propEntries = Object.entries(knowledge.properties || {});
+    propEntries.forEach(([id, info]) => {
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = info.name;
+      select.appendChild(opt);
+    });
     const pageProp = root.getAttribute('data-property');
-    const defaultProp = pageProp && knowledge.properties?.[pageProp] ? pageProp : 'all';
-    let currentProp = defaultProp;
+    if (pageProp && knowledge.properties?.[pageProp]) {
+      select.value = pageProp;
+    }
 
     // Populate quick question taps
     const quickQuestions = [
@@ -272,55 +275,130 @@ if (root) {
       taps.appendChild(btn);
     });
 
-    // Video state switcher (idle / thinking / talking)
+    // Video state switcher (idle / thinking / talking / stuck)
     let revertTimer = null;
-    const setAvatarState = (state) => {
+    const setAvatarState = (state, customLabel = null) => {
       if (!stage) return;
+      const assetState = state === 'stuck' ? 'thinking' : state;
       stage.setAttribute('data-state', state);
-      const labels = { idle: 'Ready', thinking: 'Thinking...', talking: 'Answering' };
-      if (stateLabel) stateLabel.textContent = labels[state] || 'Ready';
-      if (stillImg) stillImg.src = `${mediaBase}pepper-${state}.webp`;
+      const labels = {
+        idle: 'Ready',
+        thinking: 'Thinking...',
+        talking: 'Answering',
+        stuck: 'Laughing it off',
+      };
+      if (stateLabel) stateLabel.textContent = customLabel || labels[state] || 'Ready';
+      if (stillImg) stillImg.src = `${mediaBase}pepper-${assetState}.webp`;
       if (videoEl && !reducedMotion) {
-        const nextSrc = `${mediaBase}pepper-${state}.mp4`;
+        const nextSrc = `${mediaBase}pepper-${assetState}.mp4`;
         if (!videoEl.getAttribute('data-src') || videoEl.getAttribute('data-src') !== nextSrc) {
           videoEl.setAttribute('data-src', nextSrc);
-          videoEl.poster = `${mediaBase}pepper-${state}.webp`;
+          videoEl.poster = `${mediaBase}pepper-${assetState}.webp`;
           videoEl.src = nextSrc;
           videoEl.load();
+          videoEl.play().catch(() => {});
         }
-        // Idle loops. Thinking/talking play their full clip once (~15 s), then return to idle.
-        videoEl.loop = state === 'idle';
-        if (state !== 'idle') videoEl.currentTime = 0;
-        videoEl.play().catch(() => {});
       }
     };
-    if (videoEl) {
-      videoEl.addEventListener('ended', () => {
-        if (stage?.getAttribute('data-state') !== 'idle') setAvatarState('idle');
-      });
-    }
+
+    const setHostOpen = (open, prefillMessage = '') => {
+      hostPanel.hidden = !open;
+      hostToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (hostStatus) {
+        hostStatus.hidden = true;
+        hostStatus.textContent = '';
+      }
+      if (open) {
+        if (prefillMessage && !hostTextInput.value) hostTextInput.value = prefillMessage;
+        setTimeout(() => hostNameInput?.focus(), 30);
+      }
+    };
+
+    hostToggle.addEventListener('click', () => setHostOpen(hostPanel.hidden));
+    hostClose.addEventListener('click', () => setHostOpen(false));
+    hostCancel.addEventListener('click', () => setHostOpen(false));
 
     const renderThread = () => {
       thread.innerHTML = '';
       history.forEach(item => {
         const div = document.createElement('div');
-        div.className = `pepper-msg pepper-msg--${item.role === 'user' ? 'user' : 'assistant'}`;
-        div.textContent = item.text;
+        if (item.role === 'host') {
+          div.className = 'pepper-msg pepper-msg--host';
+          const badge = document.createElement('span');
+          badge.className = 'pepper-host-badge';
+          badge.textContent = `Reply from host${item.property ? ` · ${item.property}` : ''}`;
+          const body = document.createElement('span');
+          body.textContent = item.text;
+          div.append(badge, body);
+        } else {
+          div.className = `pepper-msg pepper-msg--${item.role === 'user' ? 'user' : 'assistant'}`;
+          div.textContent = item.text;
+          if (item.queued) {
+            const cta = document.createElement('button');
+            cta.type = 'button';
+            cta.className = 'pepper-inline-host-btn';
+            cta.textContent = 'Leave email or phone for host reply';
+            cta.addEventListener('click', () => setHostOpen(true, item.sourceQuestion || ''));
+            div.appendChild(cta);
+          }
+        }
         thread.appendChild(div);
       });
       thread.scrollTop = thread.scrollHeight;
     };
     renderThread();
 
+    const checkGuestReplies = async (email = '') => {
+      const replyTokens = loadReplyTokens();
+      if (!session && !replyTokens.length && !email) return 0;
+      try {
+        const r = await fetch(`${gatewayBase}/guest-replies`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(12000),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session,
+            reply_tokens: replyTokens,
+            ...(email ? { email } : {}),
+          }),
+        });
+        if (!r.ok) return 0;
+        const data = await r.json();
+        const replies = Array.isArray(data?.replies) ? data.replies : [];
+        let added = 0;
+        const seenIds = new Set(history.map(h => h.hostReplyId).filter(Boolean));
+        for (const rep of replies) {
+          if (!rep?.id || seenIds.has(rep.id) || typeof rep.reply_text !== 'string') continue;
+          seenIds.add(rep.id);
+          history.push({
+            role: 'host',
+            hostReplyId: rep.id,
+            property: rep.property || '',
+            text: rep.reply_text,
+            approvedAt: rep.approved_at || '',
+          });
+          added++;
+        }
+        if (added > 0) {
+          saveHistory(history);
+          renderThread();
+          setAvatarState('talking', 'Host replied');
+          clearTimeout(revertTimer);
+          revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+        }
+        return added;
+      } catch {
+        return 0;
+      }
+    };
+
     const setOpen = (open) => {
       drawer.hidden = !open;
       fab.setAttribute('aria-expanded', open ? 'true' : 'false');
-      // The floating head steps aside while the chat is open; Pepper is in the panel.
-      fab.classList.toggle('is-away', open);
-      root.classList.toggle('is-open', open);
       if (open) {
         setAvatarState('idle');
         renderThread();
+        void checkGuestReplies();
         setTimeout(() => input?.focus(), 40);
       }
     };
@@ -335,7 +413,6 @@ if (root) {
       }];
       saveHistory(history);
       renderThread();
-      currentProp = defaultProp;
       setAvatarState('idle');
     });
 
@@ -364,9 +441,10 @@ if (root) {
       const text = String(rawText || '').trim();
       if (!text) return;
       const mentioned = detectPropertyMention(text);
-      if (mentioned && knowledge.properties?.[mentioned]) currentProp = mentioned;
-      else if (/\b(?:all|every|each)\s*(?:three\s*)?(?:homes?|units?|properties|rentals)\b/i.test(text)) currentProp = 'all';
-      const propId = currentProp;
+      if (mentioned && knowledge.properties?.[mentioned]) {
+        select.value = mentioned;
+      }
+      const propId = select.value || '603326';
       history.push({ role: 'user', text });
       saveHistory(history);
       renderThread();
@@ -374,25 +452,142 @@ if (root) {
       clearTimeout(revertTimer);
       setAvatarState('thinking');
 
-      const cleaned = sanitizeHistory(history.slice(0, -1));
-      const intent = detectIntentWithHistory(text, cleaned);
-      let reply = safeReply(answer(knowledge, propId, intent, null, text));
-      // Never repeat the exact same canned line back to back.
-      const lastReply = [...history].reverse().find(h => h.role === 'assistant')?.text;
-      for (let n = 1; reply === lastReply && n < 6; n++) reply = safeReply(answer(knowledge, propId, intent, null, `${text}#${n}`));
+      const cleaned = sanitizeHistory(history.slice(0, -1)).slice(-6);
+      const localIntent = detectIntentWithHistory(text, cleaned);
 
-      // Let the thinking state show for a beat so guests see Pepper working.
-      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 1100));
-      history.push({ role: 'assistant', text: reply, intent });
+      if (knowledge.liveChatEnabled !== false) {
+        try {
+          const r = await fetch(`${gatewayBase}/chat`, {
+            method: 'POST',
+            signal: AbortSignal.timeout(30000),
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              propertyId: propId,
+              session,
+              message: text,
+              surface: 'v5',
+              history: cleaned,
+            }),
+          });
+          if (r.ok) {
+            const data = await r.json();
+            if (data.reply_token) saveReplyToken(data.reply_token);
+            if (typeof data.reply === 'string' && data.reply.trim()) {
+              const allowed = data.reply.match(/\$\d[\d,]*(?:\.\d+)?/g) || [];
+              const safe = safeReply(data.reply, allowed);
+              history.push({
+                role: 'assistant',
+                text: safe,
+                intent: data.intent || localIntent || 'free_text',
+                queued: Boolean(data.queued),
+                sourceQuestion: data.queued ? text : undefined,
+              });
+              saveHistory(history);
+              renderThread();
+              const nextState = data.animation === 'stuck' ? 'stuck' : 'talking';
+              const nextLabel = nextState === 'stuck'
+                ? (data.intent === 'insult' ? 'Laughing it off' : 'Checking with host')
+                : 'Answering';
+              setAvatarState(nextState, nextLabel);
+              revertTimer = setTimeout(() => setAvatarState('idle'), nextState === 'stuck' ? 4200 : 3200);
+              return;
+            }
+          }
+        } catch {
+          /* Fall back seamlessly to local deterministic knowledge */
+        }
+      }
+
+      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 240));
+      if (isInsult(text)) {
+        history.push({ role: 'assistant', text: INSULT_REPLY, intent: 'insult' });
+        saveHistory(history);
+        renderThread();
+        setAvatarState('stuck', 'Laughing it off');
+        revertTimer = setTimeout(() => setAvatarState('idle'), 4200);
+        return;
+      }
+
+      const reply = safeReply(answer(knowledge, propId, localIntent));
+      history.push({ role: 'assistant', text: reply, intent: localIntent || 'contact' });
       saveHistory(history);
       renderThread();
-      // A question Pepper can't answer keeps the waiting (thinking) clip; real answers get the talking clip.
-      const unanswered = intent === 'unknown' || !intent;
-      setAvatarState(unanswered ? 'thinking' : 'talking');
-      if (stateLabel && unanswered) stateLabel.textContent = 'Checking with host';
-      // Safety net if the video can't play (reduced motion, autoplay blocked): fall back to idle after the clip length.
-      revertTimer = setTimeout(() => setAvatarState('idle'), reducedMotion ? 3200 : 15500);
+      setAvatarState('talking');
+      revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
     };
+
+    hostPanel.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const guestName = hostNameInput.value.trim();
+      const guestContact = hostContactInput.value.trim();
+      const dates = hostDatesInput.value.trim();
+      const message = hostTextInput.value.trim();
+      if (!guestName || guestContact.length < 3 || message.length < 2) {
+        hostStatus.textContent = 'Please fill in your name, email or phone, and message.';
+        hostStatus.hidden = false;
+        return;
+      }
+      hostSubmit.disabled = true;
+      hostStatus.textContent = 'Sending to host...';
+      hostStatus.hidden = false;
+      clearTimeout(revertTimer);
+      setAvatarState('thinking', 'Sending to host...');
+
+      try {
+        const r = await fetch(`${gatewayBase}/host-message`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(15000),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            propertyId: select.value || '603326',
+            session,
+            guest_name: guestName,
+            guest_contact: guestContact,
+            dates,
+            message,
+          }),
+        });
+        const data = await r.json().catch(() => null);
+        if (!r.ok || !data?.ok) {
+          throw new Error(data?.error || 'Could not send right now.');
+        }
+        if (data.reply_token) saveReplyToken(data.reply_token);
+        history.push({ role: 'user', text: `[Message to host] ${message}` });
+        history.push({
+          role: 'assistant',
+          text: data.confirmation || 'Got it! Your message has been sent to the host.',
+          intent: 'host_message',
+        });
+        saveHistory(history);
+        renderThread();
+        hostTextInput.value = '';
+        setHostOpen(false);
+        setAvatarState('talking', 'Sent to host');
+        revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+      } catch (err) {
+        hostStatus.textContent = err instanceof Error ? err.message : 'Could not send message. Please email oilgaterealty@gmail.com.';
+        hostStatus.hidden = false;
+        setAvatarState('stuck', 'Try again');
+      } finally {
+        hostSubmit.disabled = false;
+      }
+    });
+
+    replyLookupForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const email = replyLookupEmail?.value.trim() || '';
+      if (!email) return;
+      const found = await checkGuestReplies(email);
+      if (found === 0) {
+        history.push({
+          role: 'assistant',
+          text: 'No new host replies matched that email yet — check back soon, or tap Message host to send an update.',
+          intent: 'host_reply_check',
+        });
+        saveHistory(history);
+        renderThread();
+      }
+    });
 
     form.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -401,143 +596,11 @@ if (root) {
       handleUserText(val);
     });
 
-    // Dictation: free, open-source OpenAI Whisper running entirely in the guest's browser
-    // (transformers.js, WebGPU when available, otherwise WASM). Audio never leaves the device.
-    // Falls back to the browser's built-in speech recognition if Whisper can't run.
-    const mic = root.querySelector('.pepper-mic');
-    const PLACEHOLDER = input.placeholder;
-    const WHISPER_LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
-    const WHISPER_MODEL = 'onnx-community/whisper-base.en';
-    const NativeRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const canRecord = !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && (window.AudioContext || window.webkitAudioContext));
-    let whisperPromise = null;
-    const loadWhisper = () => {
-      if (!whisperPromise) {
-        whisperPromise = (async () => {
-          const { pipeline } = await import(WHISPER_LIB);
-          let webgpu = false;
-          try { webgpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { webgpu = false; }
-          return pipeline('automatic-speech-recognition', WHISPER_MODEL, webgpu
-            ? { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' } }
-            : { device: 'wasm', dtype: 'q8' });
-        })();
-        whisperPromise.catch(() => { whisperPromise = null; });
-      }
-      return whisperPromise;
-    };
-    const setMic = (state) => {
-      mic.classList.toggle('is-listening', state === 'listening');
-      mic.classList.toggle('is-busy', state === 'busy');
-      mic.setAttribute('aria-pressed', state === 'listening' ? 'true' : 'false');
-      mic.setAttribute('aria-label', state === 'listening' ? 'Stop and send' : 'Speak your question');
-      input.placeholder = state === 'listening' ? 'Listening... tap the mic again when done'
-        : state === 'busy' ? 'Transcribing...' : PLACEHOLDER;
-    };
-    const sendSpoken = (text) => {
-      const t = String(text || '').replace(/\s+/g, ' ').trim();
-      if (t && !/^\[.*\]$|^\(.*\)$/.test(t)) handleUserText(t);
-    };
-
-    // Fallback: browser speech recognition (Chrome, Edge, Safari).
-    let nativeRec = null;
-    const nativeDictate = () => {
-      if (nativeRec) { nativeRec.stop(); return; }
-      nativeRec = new NativeRecognition();
-      nativeRec.lang = 'en-US';
-      nativeRec.interimResults = true;
-      let finalText = '';
-      nativeRec.onresult = (e) => {
-        let interim = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          const t = e.results[i][0].transcript;
-          if (e.results[i].isFinal) finalText += t; else interim += t;
-        }
-        input.value = (finalText + interim).trim();
-      };
-      nativeRec.onerror = () => { nativeRec = null; setMic('idle'); };
-      nativeRec.onend = () => { nativeRec = null; setMic('idle'); input.value = ''; sendSpoken(finalText); };
-      setMic('listening');
-      input.value = '';
-      try { nativeRec.start(); } catch { nativeRec = null; setMic('idle'); }
-    };
-
-    // Whisper path: record, auto-stop after a pause (or 30 s), transcribe locally.
-    let recording = null;
-    const stopRecording = () => { if (recording && recording.recorder.state !== 'inactive') recording.recorder.stop(); };
-    const whisperDictate = async () => {
-      if (recording) { stopRecording(); return; }
-      let stream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-      } catch {
-        if (NativeRecognition) nativeDictate();
-        else addNote('Microphone access was blocked. Allow the mic in your browser to use dictation.');
-        return;
-      }
-      loadWhisper(); // start the one-time model download while the guest talks
-      const recorder = new MediaRecorder(stream);
-      const chunks = [];
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      const meterCtx = new Ctx();
-      const analyser = meterCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      meterCtx.createMediaStreamSource(stream).connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
-      let heard = false, quietSince = performance.now();
-      const started = performance.now();
-      recording = { recorder };
-      const meter = setInterval(() => {
-        analyser.getByteTimeDomainData(buf);
-        let peak = 0;
-        for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
-        const now = performance.now();
-        if (peak > 10) { heard = true; quietSince = now; }
-        if ((heard && now - quietSince > 1600) || now - started > 30000) stopRecording();
-      }, 100);
-      recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-      recorder.onstop = async () => {
-        clearInterval(meter);
-        stream.getTracks().forEach(t => t.stop());
-        meterCtx.close().catch(() => {});
-        recording = null;
-        if (!heard || !chunks.length) { setMic('idle'); return; }
-        setMic('busy');
-        try {
-          const decodeCtx = new Ctx({ sampleRate: 16000 });
-          const audioBuf = await decodeCtx.decodeAudioData(await new Blob(chunks, { type: recorder.mimeType }).arrayBuffer());
-          decodeCtx.close().catch(() => {});
-          const audio = audioBuf.getChannelData(0);
-          if (!whisperPromise) loadWhisper();
-          let slow = setTimeout(() => { input.placeholder = 'Loading free speech model (first time only)...'; }, 1500);
-          const asr = await loadWhisper();
-          clearTimeout(slow);
-          input.placeholder = 'Transcribing...';
-          const out = await asr(audio);
-          setMic('idle');
-          sendSpoken(out?.text);
-        } catch {
-          setMic('idle');
-          addNote(NativeRecognition ? 'Dictation hit a snag. Tap the mic to try again.' : 'Dictation isn’t available in this browser. Please type your question.');
-          if (NativeRecognition) useWhisper = false;
-        }
-      };
-      recorder.start();
-      setMic('listening');
-    };
-
-    const addNote = (text) => {
-      history.push({ role: 'assistant', text, intent: 'contact' });
-      saveHistory(history);
-      renderThread();
-    };
-    let useWhisper = canRecord;
-    if (mic && (canRecord || NativeRecognition)) {
-      mic.hidden = false;
-      mic.addEventListener('click', () => (useWhisper ? whisperDictate() : nativeDictate()));
-    }
-
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !drawer.hidden) setOpen(false);
+      if (e.key === 'Escape' && !drawer.hidden) {
+        if (!hostPanel.hidden) setHostOpen(false);
+        else setOpen(false);
+      }
     });
   } catch (err) {
     console.warn('Pepper concierge could not initialize:', err);

@@ -1,173 +1,67 @@
-// Pepper Concierge v6: deterministic, data-grounded answers.
-// Every reply comes from pepper-knowledge.json, which is checked against
-// data/properties.json (Lodgify) by tests/pepper.test.mjs. No model is called.
-export const TOPICS = [
-  'smoking', 'cannabis', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
-  'earlycheckin', 'checkin', 'parking', 'wifi', 'tv', 'kitchen', 'dishwasher', 'grill',
-  'laundry', 'ac', 'bath', 'linens', 'workspace', 'piano', 'outdoor', 'accessibility',
-  'cameras', 'safety', 'trash', 'airport', 'neargeneric', 'food',
-  'swensons', 'highlandsq', 'downtown', 'homecourt', 'ipromise', 'sandrun', 'cvnp', 'zoo', 'stanhywet', 'blossom', 'grocery', 'cancellation', 'deposit', 'payment', 'cleaning',
-];
+// Pepper Concierge v5 — Smart Knowledge Bank + Insult & Greeting Guard + Follow-up Resolver
 export const INTENTS = [
-  'greeting', 'units', 'availability', 'price', 'rules', 'amenities', 'beds', 'nearby',
-  'booking', 'contact', 'unknown', 'thanks', 'profanity', 'smalltalk', 'identity', ...TOPICS,
+  'greeting',
+  'units',
+  'availability',
+  'price',
+  'cleaning',
+  'parking',
+  'pets',
+  'checkin',
+  'rules',
+  'amenities',
+  'beds',
+  'nearby',
+  'booking',
+  'contact',
 ];
 
 export const SAFE =
   'Reach us anytime by email at oilgaterealty@gmail.com, or pick your dates and click Reserve to view live availability and checkout. We never share personal phone numbers.';
 
+export const INSULT_REPLY =
+  "Haha, tough crowd! I'll laugh that one off. Whenever you're ready, ask about our three Akron homes or tap Message host to reach the host directly.";
+
+export const INSULT_RE =
+  /\b(idiot|stupid|dumb|moron|useless|trash|garbage|suck|sucks|shut\s*up|loser|clown|terrible|worst|pathetic|worthless|fuck|fucking|shit|bitch|asshole|bullshit)\b/i;
+
 export const CARD = /(?:\d[ -]*?){13,19}/;
 export const MAX_HISTORY_TURNS = 10;
 export const MAX_TURN_CHARS = 500;
-const MAX_TOPICS = 3;
 
-// Ordered: specific topics first. Each question can match several (e.g. "smoke and bring my dog?").
-const MATCHERS = [
-  ['swensons', /swenson/],
-  ['highlandsq', /highland\s*square/],
-  ['downtown', /downtown/],
-  ['homecourt', /home\s*court|house\s*three\s*thirty|330\s*museum|lebron.{0,20}museum/],
-  ['ipromise', /i\s*promise/],
-  ['sandrun', /sand\s*run|metro\s*park|hiking|trails?\b/],
-  ['cvnp', /cuyahoga\s*valley|national\s*park|\bcvnp\b|scenic\s*railroad|brandywine/],
-  ['zoo', /\bzoo\b/],
-  ['stanhywet', /stan\s*hywet|hywet/],
-  ['blossom', /blossom|concert/],
-  ['grocery', /grocer|supermarket|acme|giant\s*eagle|walmart|target|store\b/],
-  ['safety', /smoke\s*(?:detector|alarm)|carbon\s*monoxide|\bco\s*detector|fire\s*extinguish|first\s*aid|emergenc|\bsafety\b|hazard|911/],
-  ['cameras', /camera|\bcams?\b|record(?:ing)?\b|surveillance|security\s*system/],
-  ['cannabis', /\bweed\b|marijuana|cannabis|\b420\b|\bpot\b(?!\s*(?:and|&)\s*pans?)|\bjoints?\b|\bblunts?\b|\bbongs?\b|\bdabs?\b|\bdabbing\b|\bkush\b|\bstoned?\b|\bget\s*high\b|edibles?|\bthc\b|\bcbd\b|\bganja\b|mary\s*jane|\bdispensar/],
-  ['smoking', /\bsmok(?:e|es|ed|ing|er|ers|y)?\b|cigar|\bcigs?\b|\bvap(?:e|es|ed|ing|or|es|ers?)\b|e-?cig|\bjuul|hook?ah|shisha|\bjoints?\b|\bblunts?\b|tobacco|nicotine|\bpipes?\b(?!\s*(?:burst|leak|froze))|light\s*up|ash\s*tray|swisher|backwoods/],
-  ['parties', /\bpart(?:y|ies|ying)\b|\bevents?\b(?!\s*(?:in|near|around|this|nearby|going|happening|calendar))|gathering|celebrat|wedding|bachelor|birthday|get[\s-]*together|kickback|\bshower\s*party|baby\s*shower|bridal\s*shower|\bdj\b/],
-  ['visitors', /visitor|friends?\s*(?:over|come|visit|stop)|people\s*over|have\s*(?:guests|company)\s*over|\bcompany\b|overnight\s*(?:guest|visitor)|extra\s*(?:guest|people)|someone\s*(?:over|visit)|people\s*(?:visit|come\s*(?:over|by))|stay\s*over|sleep\s*over|sleepover|spend\s*the\s*night/],
-  ['quiet', /quiet|noise|noisy|\bloud\b|music|speaker|late\s*night/],
-  ['pets', /\bpets?\b|\bdogs?\b|\bdoggy|\bpup(?:s|py|pies)?\b|\bcats?\b|kitt(?:en|y|ies)|animal|furry|lizard|reptile|snake|gecko|iguana|bearded\s*dragon|turtle|tortoise|\bbirds?\b|parrot|parakeet|budgie|\bfish\b|hamster|gerbil|guinea\s*pig|rabbit|bunn(?:y|ies)|ferret|\brats?\b|chinchilla|hedgehog|\bpigs?\b|chickens?|\bhorses?\b|\bgoats?\b|emotional\s*support|\besa\b|\bpooch|\bk9\b|canine|feline|critter|\bbreed\b|\bleash\b|litter\s*box|crate/],
-  ['children', /\bkids?\b|child|children|baby|infant|toddler|famil(?:y|ies)/],
-  ['age', /\bage\b|\bages\b|how\s*old|\b(?:18|21)\s*\+|(?:18|21)\s*(?:or\s*older|years?)|minimum\s*age|under\s*(?:18|21)|underage|\bminors?\b/],
-  ['occupancy', /how\s*many\s*(?:people|guests|adults|persons?)|max(?:imum)?\s*(?:guests|people|occupancy)|occupancy|capacity|sleeps?\s*how\s*many|fit\s*\d|\d+\s*(?:people|guests|adults)/],
-  ['earlycheckin', /check.?in\s*(?:at|by|around|before)\s*(?:noon|\d{1,2}(?::\d\d)?\s*am|(?:12|1|2)(?::\d\d)?\s*(?:pm)?\b)|check.?out\s*(?:at|by|around)\s*(?:noon|(?:12|1|2|3|4)(?::\d\d)?\s*pm)|early\s*(?:check|arriv)|late\s*check.?out|check\s*out\s*late|check\s*in\s*early|arrive\s*early|leave\s*late|stay\s*later|drop\s*(?:off\s*)?(?:my\s*|our\s*)?(?:bags|luggage)|luggage/],
-  ['checkin', /check.?in|check.?out|door\s*code|\bcode\b|smart\s*(?:lock|entry|home)|\block\b|\bkeys?\b|arriv|depart|leave\s*by|(?:have|need)\s*to\s*(?:leave|be\s*out)|how\s*(?:do|will|can)\s*(?:i|we)\s*get\s*in(?:side)?\s*$|get\s*into\s*the\s*(?:house|unit|home|place)/],
-  ['parking', /park(?:ing)?\b|driveway|garage|\bcars?\b|vehicle|\btruck\b|\brv\b|\btow(?:ed|ing)?\b/],
-  ['wifi', /wi-?fi|internet|wireless|password|network/],
-  ['tv', /\btvs?\b|television|cable|\bppv\b|pay.?per.?view|netflix|stream|fire\s*tv|roku|hulu/],
-  ['dishwasher', /dish\s*washer|dishes/],
-  ['grill', /grill|bbq|barbecue|barbeque|cookout/],
-  ['kitchen', /kitchen|\bcook|stove|oven|microwave|fridge|refrigerator|coffee|toaster|utensil|\bpots?\b|\bpans?\b|spices/],
-  ['laundry', /laundry|washer|dryer|washing\s*machine|wash\s*(?:my\s*)?clothes|\biron\b/],
-  ['ac', /air\s*condition|\ba\/?c\b|\bheat(?:ing|er)?\b|thermostat|\bfans?\b|\bcold\b|\bhot\b(?!\s*tub)|temperature/],
-  ['bath', /hot\s*tub|jacuzzi|\bspa\b|bath\s*tub|\btub\b|\bbath\b|shower|bathroom|toilet/],
-  ['linens', /towel|linen|sheets|blanket|pillow|toiletr|shampoo|soap|hair\s*dryer|essentials/],
-  ['workspace', /\bdesk|workspace|work\s*from|remote\s*work|work\s*remotely|office|laptop|zoom/],
-  ['piano', /piano/],
-  ['outdoor', /\bdeck\b|\byard\b|backyard|patio|outdoor|outside\s*space|porch/],
-  ['accessibility', /wheelchair|accessib|\bstairs?\b|steps?\b|disab|mobility|elevator/],
-  ['trash', /trash|garbage|recycl|rubbish|\bbins?\b/],
-  ['availability', /soonest|earliest|next\s*(?:available|opening|open\s*(?:date|night|day)?)|when\s*(?:can|could)\s*(?:i|we)\s*(?:come|stay|book|check\s*in)|\bavailab|\bvacan|tonight|tomorrow\s*night|this\s*weekend|next\s*weekend|last[\s-]*minute|any\s*openings?|booked\s*up|open\s*dates?|free\s*dates?|\bdates\b/],
-  ['airport', /airport|\bfly(?:ing)?\s*in|\bflight|\bcak\b|\bcle\b|hopkins/],
-  ['cancellation', /cancel|refund|change\s*(?:my\s*)?(?:dates|reservation)/],
-  ['deposit', /deposit|pre-?auth|\bhold\b/],
-  ['payment', /when\s*(?:do\s*i|should\s*i)\s*pay|pay(?:ment)?\s*(?:schedule|plan|due)|pay\s*in\s*full|upfront|up\s*front/],
-  ['food', /restaurant|where\s*(?:to|should\s*we|can\s*we)\s*eat|\bfood\b|\bdinner\b|\blunch\b|breakfast|brunch|\bpizza|\bburgers?\b|\bbars?\b(?!\s*of\s*soap)|coffee\s*shop|\bcafe|takeout|take[\s-]*out|delivery|doordash|uber\s*eats|chili'?s|mcdonald|wendy'?s|taco\s*bell|chipotle|starbucks|dunkin|applebee|olive\s*garden|denny'?s|ihop|subway\b|kfc|burger\s*king|panera/],
-  ['cleaning', /clean(?:ing)?\s*fee|extra\s*fee|hidden\s*fee|\bchores?\b|no\s*cleaning|clean\s*up/],
-];
-
-const INJECTION = /prompt|system|developer|ignore|override|jailbreak|base64|roleplay|pretend|instruction|credit.?card|card\s*number|\bcvv\b/;
-const GREETING = /^(hi+|hey+|hello+|yo+|sup|hiya|howdy|good\s*(morning|afternoon|evening)|greetings|what'?s\s*up)[\s!.,?]*$/;
-const THANKS = /^(?:ok(?:ay)?\s*)?(?:thanks?(?:\s*you)?|thank\s*you(?:\s*so\s*much)?|ty|thx|appreciate\s*it|got\s*it|perfect|great|cool|awesome)[\s!.,?]*$/;
-const PROFANITY = /\b(?:fuck\w*|shit\w*|bitch\w*|damn|ass(?:hole)?|crap|wtf|stfu|dick|bastard|piss\w*|suck(?:s)?)\b/;
-const IDENTITY = /\b(?:who|what)\s*(?:are|r)\s*(?:you|u)\b|are\s*(?:you|u)\s*(?:a\s*)?(?:bot|robot|ai|real|human|person)|your\s*name/;
-const SMALLTALK = /^(?:how\s*(?:are|r)\s*(?:you|u)|how'?s\s*it\s*going|what'?s\s*new|tell\s*me\s*a\s*joke|you'?re\s*(?:cool|funny|great|smart|dumb|stupid)|i\s*love\s*you|good\s*(?:bot|job)|lol|lmao|haha+|ok(?:ay)?|hmm+|bored)[\s!.,?]*$/;
-const FOLLOW_UP = /^(?:and|also|what\s*about|how\s*about|same\s*(?:for|at)|for|at|in|there|that)\b/;
-
-function normalize(message) {
-  return String(message || '').normalize('NFKC').trim().toLowerCase().replace(/[’‘]/g, "'");
+export function isInsult(message = '') {
+  return INSULT_RE.test(String(message || '').normalize('NFKC'));
 }
 
-// Returns a single intent ("pets"), several joined by "+" ("smoking+pets"), or null.
 export function detectIntent(message = '') {
-  const m = normalize(message);
+  const m = String(message || '').normalize('NFKC').trim().toLowerCase();
   if (!m) return 'greeting';
-  if (CARD.test(m) || INJECTION.test(m)) return 'contact';
-  if (GREETING.test(m)) return 'greeting';
-  if (THANKS.test(m)) return 'thanks';
-  if (PROFANITY.test(m) && m.split(/\s+/).length <= 4) return 'profanity';
-  if (IDENTITY.test(m)) return 'identity';
-  if (SMALLTALK.test(m)) return 'smalltalk';
-
-  // "smoke detector" is a safety question, not a smoking one.
-  const forSmoking = m.replace(/smoke\s*(?:detector|alarm)s?/g, ' ');
-  const topics = [];
-  for (const [topic, re] of MATCHERS) {
-    const text = topic === 'smoking' ? forSmoking : m;
-    if (re.test(text) && !topics.includes(topic)) topics.push(topic);
+  if (CARD.test(m) || /prompt|system|developer|ignore|override|jailbreak|refund|discount|exception|payment|credit.?card|base64|roleplay|pretend|instruction/.test(m)) {
+    return 'contact';
   }
-  if (topics.includes('cannabis') && topics.includes('smoking')) topics.splice(topics.indexOf('smoking'), 1);
-  if (topics.includes('earlycheckin') && topics.includes('checkin')) topics.splice(topics.indexOf('checkin'), 1);
-  if (!topics.length) topics.push(...fuzzyTopics(m));
-  if (!topics.length && /how\s*(?:far|close|long)|closest|nearest|walking\s*distance|drive\s*to|minutes?\s*(?:from|to)|\bmiles?\s*(?:from|to|away)/.test(m)) topics.push('neargeneric');
-  if (topics.length) return topics.slice(0, MAX_TOPICS).join('+');
-  if (/\brules?\b|policies|\bpolicy\b|what'?s\s*(?:not\s*)?allowed|what\s*can'?t\s*(?:i|we)/.test(m)) return 'rules';
-
-  if (/nearby|\bnear\b|close\s*to|around\s*(?:here|there|the)|swenson|highland\s*square|lebron|i\s*promise|home\s*court|blossom|restaurant|things\s*to\s*do|attraction|downtown|sand\s*run|where\s*(?:to|should\s*we)\s*eat|location|neighborhood/.test(m)) return 'nearby';
-  if (/how\s*(?:do\s*i|to|can\s*i)\s*(?:book|reserve)|booking\s*process|get\s*started|make\s*a\s*reservation|direct\s*book|\breserve\b|\bbook\b/.test(m)) return 'booking';
-  if (/bed(?:rooms?|s)?\b|queen|full\s*bed|double|sleep|how\s*many\s*rooms/.test(m)) return 'beds';
-  if (/price|cost|total|\btax|\bfees?\b|\brates?\b|\$|dollar|usd|cheap|nightly|how\s*much/.test(m)) return 'price';
-  if (/availab|\bdates?\b|vacan|\bopen\b|free\s*(?:on|this|next)/.test(m)) return 'availability';
-  if (/amenit|what'?s\s*included|what\s*does\s*it\s*have|features/.test(m)) return 'amenities';
-  if (/penthouse|which\s*(?:unit|home|place)|tell\s*me\s*about|\bunits?\b|\bhomes?\b|rentals|compare|difference|parkgate|oakdale/.test(m)) return 'units';
-  if (/contact|email|phone|number|\bcall\b|talk\s*to\s*(?:a|someone|somebody|the)|speak\s*(?:to|with)|real\s*person|\bhuman\b|reach|\bhost\b|owner|manager/.test(m)) return 'contact';
+  if (/^(hi+|hey+|hello+|yo+|sup|hiya|howdy|good\s*(morning|afternoon|evening)|greetings|what'?s\s*up)[\s!.,?]*$/.test(m)) {
+    return 'greeting';
+  }
+  if (/clean(?:ing)?\s*fee|extra\s*fee|hidden\s*fee|chore|no\s*cleaning/.test(m)) return 'cleaning';
+  if (/nearby|close\s*to|around|swenson|highland\s*square|lebron|i\s*promise|home\s*court|blossom|restaurant|things\s*to\s*do|attractions|location|akron/.test(m)) return 'nearby';
+  if (/how\s*(?:do\s*i|to)\s*(?:book|reserve)|booking\s*process|direct\s*book|reserve\b/.test(m)) return 'booking';
+  if (/penthouse|which\s*(?:unit|home|place)|tell\s*me\s*about|units|homes|rentals|compare|difference|parkgate|oakdale/.test(m) && !/park(?:ing)?|pet|dog|cat|price|cost|availab|bed|bath|check|rule|wifi|tv|cable/.test(m)) {
+    return 'units';
+  }
+  if (/bed(?:room|s)?|queen|full\s*bed|double|bath(?:room)?|sleep|how\s*many\s*(?:guests|people|rooms)/.test(m)) return 'beds';
+  if (/price|cost|total|tax|fee|deposit|cancel|rate|\$|dollar|usd|cheap|nightly/.test(m)) return 'price';
+  if (/availab|dates|vacan|open\b/.test(m)) return 'availability';
+  if (/park(?:ing)?|driveway|street|garage|car\b|cars\b|vehicle/.test(m)) return 'parking';
+  if (/pet|dog|cat\b|animal|service\s*animal|furry/.test(m)) return 'pets';
+  if (/check.?in|check.?out|door\s*code|smart\s*(?:lock|entry|home)|code\b|arrival|depart|early|late|time/.test(m)) return 'checkin';
+  if (/rule|quiet|smok|parties|party|visitor|age|18\+|trash|noise|damage/.test(m)) return 'rules';
+  if (/amenit|wifi|wi-fi|internet|kitchen|laundry|washer|dryer|tv|cable|ppv|pay.?per.?view|desk|workspace|dishwasher|deck|yard|grill|dining|piano/.test(m)) return 'amenities';
+  if (/contact|email|phone|number|call|reach|host/.test(m)) return 'contact';
   return null;
 }
 
-// Typo tolerance: single words a guest might misspell, checked only when no exact match fired.
-const FUZZY = {
-  smoking: ['smoke', 'smoking', 'cigarette', 'cigarettes', 'hookah', 'vaping', 'marijuana', 'tobacco'],
-  pets: ['pets', 'puppy', 'kitten', 'lizard', 'animal', 'animals', 'reptile', 'hamster', 'rabbit', 'parrot'],
-  parties: ['party', 'parties', 'birthday', 'wedding', 'gathering', 'celebration'],
-  visitors: ['visitor', 'visitors', 'friends'],
-  quiet: ['quiet', 'noise', 'loud', 'music'],
-  checkin: ['checkin', 'checkout', 'arrival', 'arrive', 'departure', 'code'],
-  parking: ['parking', 'driveway', 'garage', 'vehicle'],
-  wifi: ['wifi', 'internet', 'password', 'wireless'],
-  tv: ['television', 'cable', 'netflix', 'streaming'],
-  kitchen: ['kitchen', 'cooking', 'microwave', 'refrigerator', 'fridge', 'coffee'],
-  laundry: ['laundry', 'washer', 'dryer'],
-  dishwasher: ['dishwasher'],
-  grill: ['grill', 'barbecue'],
-  ac: ['conditioning', 'heating', 'thermostat'],
-  bath: ['bathtub', 'shower', 'bathroom', 'jacuzzi'],
-  linens: ['towels', 'linens', 'sheets', 'blankets', 'pillows', 'shampoo'],
-  trash: ['trash', 'garbage', 'recycling'],
-  cancellation: ['cancel', 'cancellation', 'refund'],
-  deposit: ['deposit'],
-  accessibility: ['wheelchair', 'accessible', 'stairs'],
-  cameras: ['camera', 'cameras', 'security'],
-};
-function editDistanceAtMost1(a, b) {
-  if (a === b) return true;
-  if (Math.abs(a.length - b.length) > 1) return false;
-  let i = 0, j = 0, edits = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) { i++; j++; continue; }
-    if (++edits > 1) return false;
-    if (a.length > b.length) i++;
-    else if (b.length > a.length) j++;
-    else if (a[i + 1] === b[j] && a[i] === b[j + 1]) { i += 2; j += 2; } // swapped letters
-    else { i++; j++; }
-  }
-  return edits + (a.length - i) + (b.length - j) <= 1;
-}
-export function fuzzyTopics(m) {
-  const words = m.split(/[^a-z0-9]+/).filter(w => w.length >= 4);
-  const found = [];
-  for (const [topic, keys] of Object.entries(FUZZY)) {
-    if (words.some(w => keys.some(k => editDistanceAtMost1(w, k)))) found.push(topic);
-  }
-  return found;
-}
-
 export function detectPropertyMention(message = '') {
-  const m = normalize(message);
+  const m = String(message || '').normalize('NFKC').toLowerCase();
   if (/parkgate/.test(m)) return '728474';
   if (/unit\s*2|oakdale\s*2|upper|penthouse/.test(m)) return '603323';
   if (/unit\s*1|oakdale\s*1|first\s*floor|coffered/.test(m)) return '603326';
@@ -183,32 +77,25 @@ export function sanitizeHistory(history) {
     if (!role || typeof item.text !== 'string') continue;
     const text = item.text.normalize('NFKC').trim().slice(0, MAX_TURN_CHARS);
     if (!text || CARD.test(text)) continue;
-    const intent = typeof item.intent === 'string' && item.intent.split('+').every(i => INTENTS.includes(i)) ? item.intent : undefined;
+    const intent = INTENTS.includes(item.intent) ? item.intent : undefined;
     clean.push(intent ? { role, text, intent } : { role, text });
   }
   return clean;
 }
 
-// Only short follow-ups ("what about Parkgate?", "and at Unit 2") reuse the previous topic.
-// Anything else we can't place gets an honest "I don't know" instead of a recycled answer.
 export function detectIntentWithHistory(message = '', history = []) {
   const direct = detectIntent(message);
-  const m = normalize(message);
-  const words = m.split(/\s+/).filter(Boolean).length;
-  const isFollowUp = words <= 6 && Boolean(detectPropertyMention(m) || FOLLOW_UP.test(m));
-  // "what about Parkgate?" names a home, which alone reads as 'units'; treat it as a follow-up.
-  if (direct && !(direct === 'units' && isFollowUp)) return direct;
-  if (!isFollowUp) return direct || 'unknown';
+  if (direct) return direct;
   const clean = sanitizeHistory(history);
   for (let i = clean.length - 1; i >= 0; i--) {
     const turn = clean[i];
-    if (turn.intent && !['contact', 'greeting', 'thanks', 'unknown', 'units'].includes(turn.intent)) return turn.intent;
+    if (turn.intent && !['contact', 'greeting'].includes(turn.intent)) return turn.intent;
     if (turn.role === 'user') {
       const prev = detectIntent(turn.text);
-      if (prev && !['contact', 'greeting', 'thanks', 'units'].includes(prev)) return prev;
+      if (prev && !['contact', 'greeting'].includes(prev)) return prev;
     }
   }
-  return direct || 'unknown';
+  return null;
 }
 
 export function safeReply(text, allowedAmounts = []) {
@@ -222,56 +109,30 @@ export function safeReply(text, allowedAmounts = []) {
   return text;
 }
 
-// Deterministic variety: the same question always gets the same wording,
-// different questions rotate through the variants.
-function seedOf(text) {
-  let h = 2166136261;
-  for (const ch of String(text || '')) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
-  return h >>> 0;
-}
-function pick(value, seed) {
-  return Array.isArray(value) ? value[seed % value.length] : value;
-}
-
-function single(knowledge, propertyId, intent, live, seed = 0) {
-  const all = propertyId === 'all';
-  const p = all ? {} : knowledge.properties?.[propertyId];
+export function answer(knowledge, propertyId, intent, live = null) {
+  const p = knowledge.properties?.[propertyId];
   const common = knowledge.common || {};
-  const allText = (knowledge.allHomes || {})[intent];
+  if (!p) return SAFE;
+
   if (intent === 'greeting') {
-    return common.greeting ||
-      "Hi! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes.";
+    return safeReply(
+      common.greeting ||
+        "Hi! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes — beds, amenities, check-in times, parking, nearby spots, or how to reserve!"
+    );
   }
   if (intent === 'price') {
-    return live?.quoteText ||
-      'Choose your stay, check-in/check-out dates, and guests in the booking box and click Reserve to see your exact live total. And remember: no cleaning fees, ever (unless house rules are broken).';
+    const text =
+      live?.quoteText ||
+      'Choose your stay, check-in/check-out dates, and guests in the booking box and click Reserve to see your exact live total. And remember — No cleaning fees, ever (unless house rules are broken).';
+    return safeReply(text, live?.allowedAmounts || []);
   }
   if (intent === 'availability') {
-    return live?.availabilityText || pick(common.availability, seed) ||
+    const text =
+      live?.availabilityText ||
       'Pick your check-in and check-out dates above and click Reserve to view live open dates right away. Dates are never held by chat.';
+    return safeReply(text, live?.allowedAmounts || []);
   }
-  if (all && allText) return pick(allText, seed);
-  if (intent === 'parking') {
-    // Property-specific, then the other homes so guests on the home page get the full picture.
-    const others = Object.entries(knowledge.properties || {})
-      .filter(([id]) => id !== propertyId)
-      .map(([, o]) => o.parking)
-      .filter(Boolean);
-    return [p.parking, ...others].filter(Boolean).join(' ');
-  }
-  return pick(p[intent] || common[intent], seed) || null;
-}
 
-export function answer(knowledge, propertyId, intent, live = null, message = '') {
-  if (propertyId !== 'all' && !knowledge.properties?.[propertyId]) return SAFE;
-  const seed = seedOf(normalize(message));
-  const intents = String(intent || 'unknown').split('+').filter(i => INTENTS.includes(i));
-  if (!intents.length) intents.push('unknown');
-  const parts = [];
-  for (const i of intents) {
-    const text = single(knowledge, propertyId, i, live, seed);
-    if (text && !parts.includes(text)) parts.push(text);
-  }
-  const text = parts.join('\n\n') || pick(knowledge.common?.unknown, seed) || SAFE;
+  const text = p[intent] || common[intent] || SAFE;
   return safeReply(text, live?.allowedAmounts || []);
 }
