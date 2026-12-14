@@ -302,9 +302,9 @@ function single(knowledge, propertyId, intent, live, seed = 0, message = '') {
       ? ` Direct stays average $${live.directAvg}/night with no cleaning fees, ever.`
       : ' Direct stays have no cleaning fees, ever.';
     if (dateLabel) {
-      return `For ${dateLabel}, we have three private 3-bedroom homes in Akron ? Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
+      return `For ${dateLabel}, we have three private 3-bedroom homes in Akron: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
     }
-    return `We have three private 3-bedroom homes in Akron ? Oakdale Unit 1, Oakdale Unit 2, and Parkgate.${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to view live open dates right away.`;
+    return `We have three private 3-bedroom homes in Akron: Oakdale Unit 1, Oakdale Unit 2, and Parkgate.${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to view live open dates right away.`;
   }
   if (all && allText) return pick(allText, seed);
   if (intent === 'parking') {

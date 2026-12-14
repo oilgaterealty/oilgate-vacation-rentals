@@ -111,7 +111,7 @@ test('7. Mobile-only hero shift & 2x translucent photo-backed modals locked in v
   assert.match(v5css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.hero\s*>\s*img\.hero-bg[\s\S]*?top:\s*-24%/, 'v5.css must keep mobile-only hero upward shift');
   assert.ok(v5css.includes('rgba(1, 28, 54, 0.24)'), '.glass-book must keep 0.24 alpha');
   assert.ok(v5css.includes('rgba(1, 29, 58, 0.26)'), '.slogan-chip must keep 0.26 alpha');
-  assert.ok(v5css.includes('rgba(1, 35, 66, 0.34)'), '.broll-band::after must keep 0.34 alpha');
+  assert.match(v5css, /\.broll-band::after\s*\{[^}]*rgba\(1,\s*35,\s*66,\s*0\.34\)/, '.broll-band::after must keep 0.34 alpha');
   assert.ok(v5css.includes('rgba(252, 250, 246, 0.44)'), '.squared-frame must keep 0.44 alpha');
   assert.ok(v5css.includes('rgba(1, 35, 66, 0.36)'), '.promise-square must keep 0.36 alpha');
 });
