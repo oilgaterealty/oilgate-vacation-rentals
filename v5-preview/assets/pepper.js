@@ -87,11 +87,9 @@ if (root) {
     root.innerHTML = `
       <button type="button" class="pepper-fab" aria-expanded="false" aria-controls="pepper-drawer" aria-label="Chat with Pepper concierge">
         <span class="pepper-fab-sphere">
-          <span class="pepper-fab-aura" aria-hidden="true"></span>
-          <img class="pepper-fab-head" src="${mediaBase}chibi_helmet_float.png" width="128" height="128" alt="Pepper 3D concierge head">
-          <span class="pepper-fab-specular" aria-hidden="true"></span>
+          <img class="pepper-fab-head" src="${mediaBase}chibi_helmet_float.png" width="128" height="128" alt="Pepper 3D Chibi Armored Helmet concierge">
+          <canvas class="pepper-fab-canvas" data-pepper-helmet-3d aria-hidden="true"></canvas>
         </span>
-        <span class="pepper-fab-badge" aria-hidden="true"></span>
       </button>
       <section id="pepper-drawer" class="pepper-drawer" role="dialog" aria-label="Pepper Concierge" hidden>
         <div class="pepper-resize-handle" data-pepper-resize title="Drag to resize" aria-hidden="true">⤢</div>
@@ -210,29 +208,99 @@ if (root) {
     const replyLookupForm = root.querySelector('.pepper-reply-lookup-form');
     const replyLookupEmail = root.querySelector('#pepper-lookup-email');
 
-    // Interactive 3D tilt + parallax specular highlight on hover
-    if (fab && !reducedMotion) {
-      fab.addEventListener('pointermove', (e) => {
-        const rect = fab.getBoundingClientRect();
-        const nx = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width) * 2 - 1));
-        const ny = Math.max(-1, Math.min(1, ((e.clientY - rect.top) / rect.height) * 2 - 1));
-        fab.classList.add('is-tilting');
-        fab.style.setProperty('--rx', `${(-ny * 16).toFixed(2)}deg`);
-        fab.style.setProperty('--ry', `${(nx * 16).toFixed(2)}deg`);
-        fab.style.setProperty('--tx', `${(nx * 4.5).toFixed(2)}px`);
-        fab.style.setProperty('--ty', `${(ny * 4.5).toFixed(2)}px`);
-        fab.style.setProperty('--px', `${((nx + 1) * 50).toFixed(1)}%`);
-        fab.style.setProperty('--py', `${((ny + 1) * 50).toFixed(1)}%`);
-      });
-      fab.addEventListener('pointerleave', () => {
-        fab.classList.remove('is-tilting');
-        fab.style.setProperty('--rx', '0deg');
-        fab.style.setProperty('--ry', '0deg');
-        fab.style.setProperty('--tx', '0px');
-        fab.style.setProperty('--ty', '0px');
-        fab.style.setProperty('--px', '50%');
-        fab.style.setProperty('--py', '35%');
-      });
+    // Mount real-time Three.js 3D Chibi Armored Helmet v2 (.glb) inside the floating medallion
+    const helmetCanvas = root.querySelector('[data-pepper-helmet-3d]');
+    if (helmetCanvas && fab) {
+      let targetYaw = 0;
+      let targetPitch = 0;
+      if (!reducedMotion) {
+        window.addEventListener('pointermove', (e) => {
+          const rect = fab.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const dx = Math.max(-1, Math.min(1, (e.clientX - cx) / Math.max(260, window.innerWidth * 0.45)));
+          const dy = Math.max(-1, Math.min(1, (e.clientY - cy) / Math.max(260, window.innerHeight * 0.45)));
+          targetYaw = dx * 0.55;
+          targetPitch = dy * 0.32;
+        }, { passive: true });
+      }
+      (async () => {
+        try {
+          const [THREE, { GLTFLoader }] = await Promise.all([
+            import('https://esm.sh/three@0.170.0'),
+            import('https://esm.sh/three@0.170.0/examples/jsm/loaders/GLTFLoader.js'),
+          ]);
+          const renderer = new THREE.WebGLRenderer({
+            canvas: helmetCanvas,
+            alpha: true,
+            antialias: true,
+            powerPreference: 'high-performance',
+          });
+          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+          renderer.setSize(112, 112, false);
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.55;
+
+          const scene = new THREE.Scene();
+          const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
+          camera.position.set(0, 0.04, 4.1);
+
+          // Bright, even studio lighting so the helmet reads clearly on light or dark backgrounds
+          scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+          scene.add(new THREE.HemisphereLight(0xffffff, 0x9fb3c8, 1.6));
+          const keyLight = new THREE.DirectionalLight(0xffffff, 3.0);
+          keyLight.position.set(1.6, 2.4, 4.0);
+          scene.add(keyLight);
+          const frontFill = new THREE.DirectionalLight(0xffffff, 1.4);
+          frontFill.position.set(-1.8, 0.4, 3.5);
+          scene.add(frontFill);
+          const rimLight = new THREE.DirectionalLight(0xfff1d6, 1.2);
+          rimLight.position.set(-2.4, 2.0, -2.2);
+          scene.add(rimLight);
+
+          const pivot = new THREE.Group();
+          scene.add(pivot);
+
+          const loader = new GLTFLoader();
+          const gltf = await loader.loadAsync(`${mediaBase}chibi_armored_helmet_v2.glb`);
+          const model = gltf.scene;
+          const box = new THREE.Box3().setFromObject(model);
+          const size = box.getSize(new THREE.Vector3());
+          const center = box.getCenter(new THREE.Vector3());
+          const maxDim = Math.max(size.x, size.y, size.z) || 1;
+          const scale = 1.52 / maxDim;
+          model.scale.setScalar(scale);
+          model.position.set(-center.x * scale, -center.y * scale - 0.02, -center.z * scale);
+          pivot.add(model);
+
+          let curYaw = -0.18;
+          let curPitch = 0.04;
+          pivot.rotation.set(curPitch, curYaw, 0);
+          renderer.render(scene, camera);
+          fab.classList.add('has-3d');
+          fab.setAttribute('data-helmet-3d', 'loaded');
+
+          if (!reducedMotion) {
+            const start = performance.now();
+            const tick = (now) => {
+              const t = (now - start) * 0.001;
+              const idleYaw = Math.sin(t * 0.9) * 0.22;
+              const idleY = Math.sin(t * 1.6) * 0.035;
+              curYaw += (targetYaw + idleYaw - curYaw) * 0.08;
+              curPitch += (targetPitch - curPitch) * 0.08;
+              pivot.rotation.y = curYaw;
+              pivot.rotation.x = curPitch;
+              pivot.position.y = idleY;
+              renderer.render(scene, camera);
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }
+        } catch {
+          // Graceful fallback: chibi_armored_helmet_v2_render.png poster stays visible
+        }
+      })();
     }
 
     // Populate properties
