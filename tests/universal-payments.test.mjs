@@ -483,9 +483,9 @@ test('validatePaymentsConfig blocks secret keys and pk_live_ in test mode', () =
   const defaultCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
   const defaultResult = validatePaymentsConfig(defaultCfg);
   assert.equal(defaultResult.valid, true);
-  assert.equal(defaultResult.readyForStripe, false);
-  assert.equal(defaultResult.mode, 'test');
-  assert.equal(defaultCfg.enabled, false);
+  assert.equal(defaultResult.readyForStripe, true);
+  assert.equal(defaultResult.mode, 'live');
+  assert.equal(defaultCfg.enabled, true);
   assert.equal(defaultCfg.lodgifyFallback, true);
   assert.equal(defaultCfg.securityDeposit?.captureMethod, 'automatic');
   assert.equal(defaultCfg.securityDeposit?.autoRefundDelayHours, 48);
