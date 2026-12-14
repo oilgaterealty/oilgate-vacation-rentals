@@ -1,91 +1,19 @@
 {
-  "version": "2026-12-09f",
-  "source": "Grounded in data/properties.json (Lodgify house rules, amenities, policies and public FAQ pulled 2026-11-22) plus LaVante's owner terms. tests/pepper.test.mjs checks these answers against that file.",
+  "version": "2026-12-12",
+  "liveChatEnabled": true,
+  "gatewayBase": "https://pepper-chat.oilgaterealty.workers.dev",
+  "chatEndpoint": "https://pepper-chat.oilgaterealty.workers.dev/chat",
+  "source": "Generated from data/properties.json and LaVante's Nov 22 v5 updates.",
   "common": {
-    "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
-    "units": "We offer three private 3-bedroom, 1-bathroom homes in Akron, Ohio, all with smart home entry, Cable TV + free pay-per-view, fast Wi-Fi, free parking, and no cleaning fees, ever:\n• Oakdale Unit 1: First-floor charm with wood coffered ceilings, workspace in each bedroom, full private kitchen.\n• Oakdale Unit 2: Upper-level home featuring the huge PENTHOUSE SUITE spanning the entire upper floor, separate dining room, and workspaces in each bedroom.\n• Oilgate at Parkgate: Completely renovated home with 2 queen + 1 full beds, 75-inch TV, private deck, and big yard.",
-    "cleaning": "No cleaning fees, ever, unless house rules are broken.",
-    "checkin": "Check-in starts at 3:00 PM and checkout is by 11:00 AM (Akron local time). Your personal smart lock door code is sent at 2:45 PM on check-in day. Entry is keyless at every home.",
-    "earlycheckin": "Standard times are check-in from 3:00 PM and checkout by 11:00 AM. The house rules ask guests to keep to those times unless arrangements were made in advance, so email oilgaterealty@gmail.com before your stay to ask about an early check-in or late checkout. It depends on the schedule and isn't set until the host replies.",
-    "pets": "No, pets are not allowed. All three of our Akron homes are pet-free, and that covers every kind of animal, from dogs and cats to reptiles, birds, fish, and small animals. If you have a question about a service animal, email oilgaterealty@gmail.com before booking.",
-    "smoking": "No. Smoking is not allowed at any of our homes, and that includes cigarettes, cigars, vapes, and hookah. The house rules say no smoking in the home, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee. If you have a question the rules don't spell out, like smoking outdoors, email oilgaterealty@gmail.com first.",
-    "parties": "No parties or events. The house rules limit you to 3 visitors at a time in the home, and no overnight visitors unless approved and paid for in advance. Quiet hours are 10:00 PM to 10:00 AM.",
-    "visitors": "You can have up to 3 visitors at a time in the home. Visitors can't stay overnight unless that was approved and paid for in advance. Overnight guests (up to 6) must all be listed on the booking, and parties aren't allowed.",
-    "quiet": "Quiet hours are 10:00 PM to 10:00 AM (Akron local time). Outside quiet hours, please still avoid excessive noise out of respect for the neighbors.",
-    "age": "The person booking must be 18 or older. Children are welcome at all three homes.",
-    "children": "Yes, children are welcome at all three homes. The person booking must be 18 or older, and everyone staying overnight counts toward the 6-guest maximum.",
-    "occupancy": "Each home sleeps up to 6 overnight guests, and everyone staying overnight must be listed on the booking. You can also have up to 3 visitors at a time, but not overnight unless approved and paid for in advance.",
-    "wifi": "Yes, fast Wi-Fi (wireless broadband) is included free at every home. For the network name and password during your stay, email oilgaterealty@gmail.com.",
-    "tv": "Every home has TV with free cable, including free pay-per-view. The Oakdale units have Fire TVs in each bedroom, and Parkgate has a 75-inch TV.",
-    "kitchen": "Every home has its own full private kitchen with a stove, oven, microwave, refrigerator, coffee machine, toaster, and cooking utensils.",
-    "laundry": "Every stay includes a free washer and dryer, plus an iron and board.",
-    "ac": "Yes. Every home has air conditioning and central heating.",
-    "bath": "Each home has 1 bathroom with a shower and bathtub, plus towels, bed linen, a hair dryer, and essentials. A hot tub isn't one of the listed amenities.",
-    "linens": "Bed linen, a towel set, a hair dryer, and basic essentials are provided at every home.",
-    "workspace": "Yes. The Oakdale units have a workspace with a plush chair in each bedroom, and every home has fast Wi-Fi.",
-    "safety": "For any emergency, call 911. For a safety hazard, notify management right away by emailing oilgaterealty@gmail.com. Every home has smoke and carbon monoxide detectors.",
-    "trash": "Trash and recycling go out Sunday night for pickup Monday morning. Put everything in the right bins, set the bins at the curb Sunday night, bring them back Monday, and don't park in front of the trash cans then.",
-    "cancellation": "All paid prepayments are non-refundable. Your exact terms are shown at Reserve checkout before you pay.",
-    "deposit": "A security deposit pre-authorization (USD 100) is held on your card 1 day before arrival and voided 5 days after departure. It's a hold, not a charge, and your card issuer decides when released funds show up.",
-    "payment": "100% of the total is due at the time of reservation. Pay only through Reserve checkout, never in chat.",
-    "rules": "House rules at every home:\n• No parties. Up to 3 visitors at a time; no overnight visitors unless approved and paid for.\n• No smoking in the home.\n• No pets.\n• Quiet hours 10:00 PM to 10:00 AM, and no excessive noise at any time.\n• Up to 6 overnight guests, all listed on the booking. Person booking must be 18+.\n• Check-in from 3:00 PM, checkout by 11:00 AM.\n• Trash and recycling to the curb Sunday night for Monday pickup.\n• No alterations, like rearranging furniture, without permission.\n• Guests are responsible for damage they cause.",
-    "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, downtown Akron, LeBron James' I PROMISE School, and the LeBron James Home Court museum. Parkgate is also close to Sand Run Metro Park. Around Akron you'll find Cuyahoga Valley National Park, the Akron Zoo, Stan Hywet Hall & Gardens, and Blossom Music Center. Use the Reserve section's map, or your maps app, for exact drive times from the home you book.",
+    "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes \u2014 Oakdale Unit 1, Oakdale Unit 2 (with the Penthouse Suite!), and Parkgate \u2014 including amenities, beds, check-in times, parking, pets, nearby spots, or how to reserve!",
+    "units": "We offer three private 3-bedroom, 1-bathroom homes in Akron, Ohio \u2014 all with smart home entry, Cable TV + free pay-per-view, fast Wi-Fi, free parking, and no cleaning fees, ever:\n\u2022 Oakdale Unit 1: First-floor charm with wood coffered ceilings, workspace in each bedroom, full private kitchen.\n\u2022 Oakdale Unit 2: Upper-level home featuring the huge PENTHOUSE SUITE spanning the entire upper floor, separate dining room, and workspaces in each bedroom.\n\u2022 Oilgate at Parkgate: Completely renovated home with 2 queen + 1 full beds, 75-inch TV, private deck, and big yard.",
+    "cleaning": "No cleaning fees, ever \u2014 unless house rules are broken.",
+    "checkin": "Your personal smart home door code is sent at 2:45 PM. Check-in starts at 3:00 PM and checkout is 11:00 AM (Akron local time).",
+    "pets": "Pets are not allowed at any of our Akron homes \u2014 all three properties are pet-free.",
+    "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, LeBron James' I PROMISE School, the LeBron James Home Court museum, and Blossom Music Center.",
     "booking": "To book: pick your stay in the Choose your stay selector, enter Check in, Check out, and Guests under Find your dates, and click Reserve to see your exact live total and finish checkout.",
-    "contact": "Email us anytime at oilgaterealty@gmail.com, or click Reserve above to review dates and checkout. We never share personal phone numbers.",
-    "thanks": [
-      "You're welcome! Anything else about your stay? I can help with house rules, check-in, parking, amenities, or nearby spots.",
-      "Anytime! Let me know if anything else comes up.",
-      "Happy to help! Enjoy planning your Akron stay."
-    ],
-    "unknown": [
-      "I don't have that info yet. The host can answer it: email oilgaterealty@gmail.com.",
-      "That one's not in my notes. Shoot a quick email to oilgaterealty@gmail.com and the host will get you an answer.",
-      "Good question, but I don't want to guess. The host will know: oilgaterealty@gmail.com.",
-      "I'm not sure about that one. Email oilgaterealty@gmail.com and you'll get a real answer from the host.",
-      "Hmm, I don't have a verified answer for that. Reach the host at oilgaterealty@gmail.com.",
-      "That's outside what I know about our homes. The host can help at oilgaterealty@gmail.com. Meanwhile, I'm great on house rules, parking, check-in, amenities, and nearby spots."
-    ],
-    "airport": "The closest airport is Akron-Canton Airport (CAK), roughly a 20 to 30 minute drive from our homes. Cleveland Hopkins (CLE) is roughly 40 to 50 minutes away. Drive times are approximate and depend on traffic and which home you book.",
-    "swensons": "The closest Swenson's is the original drive-in at 40 S. Hawkins Ave in West Akron, usually about 5 to 10 minutes by car from all three homes. There's another Akron location at 40 Brookmont Rd (Fairlawn/Montrose area), plus one at 658 E. Cuyahoga Falls Ave. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "highlandsq": "Highland Square, Akron's walkable strip of restaurants, bars and shops along W. Market St, is about 5 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "downtown": "Downtown Akron is roughly 5 to 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "homecourt": "The LeBron James Home Court museum (House Three Thirty) is in downtown Akron, roughly 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "ipromise": "LeBron James' I PROMISE School is in Akron, a short drive from all three homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "sandrun": "Sand Run Metro Park, with wooded trails and picnic areas, is a short drive from our homes and especially close to Parkgate. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "cvnp": "Cuyahoga Valley National Park, with hiking, waterfalls and the scenic railroad, is roughly 15 to 25 minutes north of our homes by car. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "zoo": "The Akron Zoo is roughly 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "stanhywet": "Stan Hywet Hall & Gardens, the historic estate on N. Portage Path, is roughly 5 to 10 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "blossom": "Blossom Music Center in Cuyahoga Falls, the big summer concert venue, is roughly 20 to 25 minutes by car from our homes. Drive times are approximate from our West Akron homes; check your maps app for the home you book.",
-    "grocery": "Every home has a full private kitchen, and there are grocery stores a few minutes' drive away in West Akron. Your maps app will show the closest one to the home you book.",
-    "cannabis": "No. Marijuana can't be smoked or vaped at any of our homes. All three are non-smoking, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee.",
-    "profanity": [
-      "I hear you! Let me help. What would you like to know about your stay?",
-      "Fair enough. Tell me what you need, and I'll do my best: house rules, parking, check-in, amenities, or nearby spots.",
-      "Let's sort it out. What can I help you with for your Akron stay?",
-      "No worries. Ask me anything about the homes, and if I can't answer, the host can at oilgaterealty@gmail.com."
-    ],
-    "smalltalk": [
-      "I'm doing great, thanks for asking! What can I help you with for your stay?",
-      "All good here in Akron! Anything you'd like to know about our homes?",
-      "Happy to chat! I'm best at questions about the homes, house rules, check-in, parking, and nearby spots.",
-      "Ha! I'm here whenever you need me. What would you like to know about your stay?"
-    ],
-    "identity": [
-      "I'm Pepper, the Oilgate Vacation Rentals concierge. I'm a virtual assistant that answers from our public listing details. For anything I can't answer, the host is at oilgaterealty@gmail.com.",
-      "I'm Pepper, a virtual concierge for our three Akron homes. Ask me about house rules, amenities, check-in, parking, or nearby spots."
-    ],
-    "neargeneric": [
-      "I don't have an exact distance for that one. Our homes are in West Akron, a few minutes from Highland Square and W. Market St, so most everyday spots are a short drive away. Your maps app will give the exact time from the home you book.",
-      "I can't give a verified distance for that spot. Our homes are in West Akron near Highland Square, and most of Akron is within about 15 minutes by car. Check your maps app for exact times."
-    ],
-    "food": [
-      "Food is easy here! Our homes are a few minutes from Highland Square and W. Market St, which are packed with restaurants, bars, coffee shops and fast food, and Akron's famous Swenson's (40 S. Hawkins Ave) is about 5 to 10 minutes away. Delivery apps cover all three homes. For a specific restaurant, your maps app will show the closest one.",
-      "You're close to plenty of food. Highland Square and W. Market St have restaurants, bars and coffee spots a few minutes away, chain restaurants are a short drive, and every home has a full kitchen if you'd rather cook. For a specific place, check your maps app for the nearest location."
-    ],
-    "availability": [
-      "Open dates change daily, so the quickest way to see the soonest stay is the Find your dates box: pick check-in and check-out, choose your home, and click Reserve to see live availability. Dates are never held by chat.",
-      "To find the next open dates, choose your stay and dates in the booking box above and click Reserve. You'll see live availability right away. Dates are never held by chat."
-    ]
+    "rules": "Quiet hours are 10:00 PM to 10:00 AM (Akron local time). Up to 6 overnight guests and up to 3 visitors. No parties, smoking, or pets. Minimum booking age 18. Guests are responsible for damage they cause. Oilgate Realty is not liable for injury or loss of personal property, except as required by law.",
+    "contact": "Email us anytime at oilgaterealty@gmail.com, or click Reserve above to review dates and checkout. We never share personal phone numbers."
   },
   "properties": {
     "603326": {
@@ -95,16 +23,9 @@
       "bedrooms": 3,
       "bedsCount": 3,
       "bathrooms": 1,
-      "beds": "Oakdale Unit 1 has 3 bedrooms, 3 beds (2 double, 1 queen), and 1 bathroom, sleeping up to 6 guests.",
-      "amenities": "Oakdale Unit 1 includes free cable TV with free pay-per-view, Fire TV + a workspace in each bedroom, fast Wi-Fi, full private kitchen, charcoal grill, piano, air conditioning, ceiling fans, washer and dryer in the shared basement laundry room, original wood coffered ceilings, 1 bathroom, free street parking, and smart home entry.",
-      "parking": "Oakdale Unit 1 guests park free on the street. The driveway is reserved for Unit 2 guests, so please don't block it.",
-      "laundry": "Oakdale Unit 1 has a free washer and dryer in the basement laundry room, which is shared with Unit 2. Please clean up after yourself and remove laundry right after each cycle. An iron and board are provided.",
-      "grill": "Yes, Oakdale Unit 1 has a charcoal grill.",
-      "dishwasher": "Oakdale Unit 1 doesn't list a dishwasher. Parkgate is the home with a dishwasher.",
-      "piano": "Yes, Oakdale Unit 1 has a piano.",
-      "outdoor": "Oakdale Unit 1 has a charcoal grill. A deck and big yard are features of our Parkgate home.",
-      "accessibility": "Oakdale Unit 1 is listed as not wheelchair accessible. Parkgate is the home listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs.",
-      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
+      "beds": "Oakdale Unit 1 has 3 bedrooms, 3 beds (2 double, 1 queen), and 1 bathroom \u2014 sleeping up to 6 guests.",
+      "amenities": "Oakdale Unit 1 includes free cable TV with free pay-per-view, Fire TV + a workspace in each bedroom, fast Wi-Fi, full private kitchen, original wood coffered ceilings, 1 bathroom, free parking, and smart home entry.",
+      "parking": "Oakdale Unit 1 includes free street parking right out front. (The driveway is reserved for Unit 2 guests.)"
     },
     "603323": {
       "name": "Oakdale / Unit 2",
@@ -113,16 +34,9 @@
       "bedrooms": 3,
       "bedsCount": 3,
       "bathrooms": 1,
-      "beds": "Oakdale Unit 2 has 3 bedrooms, 3 beds (2 double, 1 queen), and 1 bathroom, including the massive PENTHOUSE SUITE spanning the entire upper floor. Sleeps up to 6 guests.",
-      "amenities": "Oakdale Unit 2 features the huge Penthouse Suite (whole upper floor), separate dining room, full private kitchen, grill, piano, air conditioning, a workspace in each bedroom, Fire TV with free cable including pay-per-view, fast Wi-Fi, washer and dryer in the shared basement laundry room, 1 bathroom, driveway parking, and smart home entry.",
-      "parking": "Oakdale Unit 2 guests have free driveway parking. Unit 1 guests park on the street, so coordinate with them if needed to avoid blocking anyone in.",
-      "laundry": "Oakdale Unit 2 has a free washer and dryer in the basement laundry room, the only space shared with Unit 1. Please clean up after yourself and remove laundry right after each cycle. An iron and board are provided.",
-      "grill": "Yes, Oakdale Unit 2 has a grill.",
-      "dishwasher": "Oakdale Unit 2 doesn't list a dishwasher. Parkgate is the home with a dishwasher.",
-      "piano": "Yes, Oakdale Unit 2 has a piano.",
-      "outdoor": "Oakdale Unit 2 has a grill. A deck and big yard are features of our Parkgate home.",
-      "accessibility": "Oakdale Unit 2 is an upper-level unit and is listed as not wheelchair accessible. Parkgate is the home listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs.",
-      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
+      "beds": "Oakdale Unit 2 has 3 bedrooms, 3 beds (2 double, 1 queen), and 1 bathroom \u2014 including the massive PENTHOUSE SUITE spanning the entire upper floor! Sleeps up to 6 guests.",
+      "amenities": "Oakdale Unit 2 features the huge Penthouse Suite (whole upper floor), separate dining room, full private kitchen, a workspace in each bedroom, Fire TV with free cable including pay-per-view, fast Wi-Fi, 1 bathroom, driveway parking, and smart home entry.",
+      "parking": "Oakdale Unit 2 guests have dedicated free driveway parking."
     },
     "728474": {
       "name": "Oilgate at Parkgate",
@@ -131,28 +45,9 @@
       "bedrooms": 3,
       "bedsCount": 3,
       "bathrooms": 1,
-      "beds": "Oilgate at Parkgate is a completely renovated 3-bedroom home with 2 queen beds, 1 full bed, and 1 bathroom, sleeping up to 6 guests.",
-      "amenities": "Parkgate is completely renovated with smart home entry, a 75-inch TV with free cable including pay-per-view, fast Wi-Fi, full renovated kitchen with stainless appliances, dishwasher and spices, workspace, air conditioning, ceiling fans in every room, private deck, big backyard, in-home washer and dryer, outdoor security cameras, and 1 bathroom.",
-      "parking": "Parkgate includes free driveway or street parking. The garage is not in use, and please don't park on the grass.",
-      "laundry": "Parkgate has its own free in-home washer and dryer, plus an iron and board.",
-      "grill": "Parkgate doesn't list a grill. The Oakdale units have grills. Parkgate does have a private deck and big yard.",
-      "dishwasher": "Yes, Parkgate has a dishwasher.",
-      "piano": "Parkgate doesn't have a piano. Both Oakdale units do.",
-      "outdoor": "Parkgate has a private deck and a big backyard.",
-      "accessibility": "Parkgate is listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs before booking.",
-      "cameras": "Parkgate has outdoor security cameras and a security system for peace of mind. No camera is listed inside the home."
+      "beds": "Oilgate at Parkgate is a completely renovated 3-bedroom home with 2 queen beds, 1 full bed, and 1 bathroom \u2014 sleeping up to 6 guests.",
+      "amenities": "Parkgate is completely renovated with smart home entry, a 75-inch TV with free cable including pay-per-view, fast Wi-Fi, full renovated kitchen with stainless appliances & dishwasher, workspace, private deck, big backyard, in-home laundry, and 1 bathroom.",
+      "parking": "Parkgate includes free driveway or street parking (garage not in use; please don't park on the grass)."
     }
-  },
-  "allHomes": {
-    "beds": "All three homes are private 3-bedroom, 1-bathroom homes that sleep up to 6:\n• Oakdale Unit 1: 2 double beds + 1 queen.\n• Oakdale Unit 2: 2 double beds + 1 queen, including the Penthouse Suite.\n• Parkgate: 2 queen beds + 1 full.",
-    "amenities": "Every home includes free cable TV with free pay-per-view, fast Wi-Fi, a full private kitchen, a washer and dryer, air conditioning, free parking, and smart home entry. Highlights: Oakdale Unit 1 has original coffered ceilings, a piano and a charcoal grill; Oakdale Unit 2 has the Penthouse Suite, a dining room, a piano and a grill; Parkgate is fully renovated with a 75-inch TV, dishwasher, private deck and big yard.",
-    "parking": "Parking is free at every home. Oakdale Unit 1 guests park on the street, Oakdale Unit 2 guests use the driveway, and Parkgate has driveway or street parking (the garage isn't in use, and please don't park on the grass).",
-    "laundry": "Every home has a free washer and dryer. The Oakdale units share a basement laundry room; Parkgate has its own in-home laundry.",
-    "grill": "Both Oakdale units have a grill (Unit 1's is charcoal). Parkgate doesn't list a grill, but it has a private deck and big yard.",
-    "dishwasher": "Parkgate has a dishwasher. The Oakdale units don't list one.",
-    "piano": "Both Oakdale units have a piano. Parkgate doesn't.",
-    "outdoor": "Parkgate has a private deck and a big backyard. The Oakdale units each have a grill.",
-    "accessibility": "Parkgate is listed as wheelchair accessible. The Oakdale units aren't, and Unit 2 is upstairs. Email oilgaterealty@gmail.com with any specific access needs.",
-    "cameras": "Parkgate has outdoor security cameras and a security system. The Oakdale listing doesn't mention cameras. No camera is listed inside any home."
   }
 }

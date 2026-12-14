@@ -69,7 +69,8 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   margin: 0 auto;
   padding: 14px 20px;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  /* plate | AKRON, OHIO (pulled toward the plate) | nav | Oilgate ID slot (top-right) */
+  grid-template-columns: auto auto 1fr auto;
   align-items: center;
   gap: 16px;
 }
@@ -89,8 +90,8 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 }
 /* Exact v3 AKRON, OHIO (Bebas Neue, all caps, centered) with tight comma spacing fix */
 .top-location {
-  justify-self: center;
-  margin: 0;
+  justify-self: start;
+  margin: 0 0 0 clamp(4px, 2vw, 36px);
   font-family: var(--display);
   font-size: clamp(24px, 2.7vw, 34px);
   letter-spacing: 0.22em;
@@ -1504,21 +1505,27 @@ footer.site-footer p {
 
 @media (max-width: 768px) {
   .top-inner {
-    grid-template-columns: auto 1fr;
-    gap: 8px 12px;
+    grid-template-columns: auto 1fr auto;
+    gap: 8px 10px;
     padding: 10px 14px;
   }
   .plate { padding: 6px 10px; }
   .plate img { height: 40px; }
   .top-location {
-    justify-self: end;
+    justify-self: center;
+    margin: 0;
     font-size: 22px;
     letter-spacing: 0.16em;
     word-spacing: -0.02em;
   }
   .top nav {
     grid-column: 1 / -1;
+    grid-row: 2;
     justify-self: center;
+  }
+  .top .og-id-slot {
+    grid-column: 3;
+    grid-row: 1;
   }
   .top ul {
     gap: 8px;
@@ -1592,6 +1599,17 @@ footer.site-footer p {
   .footer-logos img.logo-realty { height: 34px; }
   .footer-logos img.logo-ai { height: 35px; }
   .lightbox-stage img { max-width: calc(100vw - 88px); }
+}
+
+/* Small phones (390px class): plate, AKRON, OHIO and the Oilgate ID button share row one. */
+@media (max-width: 420px) {
+  .top-inner { gap: 8px; padding: 10px 12px; }
+  .plate { padding: 5px 8px; }
+  .plate img { height: 34px; }
+  .top-location {
+    font-size: 18px;
+    letter-spacing: 0.12em;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
