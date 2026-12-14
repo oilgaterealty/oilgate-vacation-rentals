@@ -453,6 +453,8 @@ if (root) {
     const setOpen = (open) => {
       drawer.hidden = !open;
       fab.setAttribute('aria-expanded', open ? 'true' : 'false');
+      root.classList.toggle('is-open', open);
+      fab.classList.toggle('is-away', open);
       if (open) {
         setAvatarState('idle');
         renderThread();
