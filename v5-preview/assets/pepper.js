@@ -11,6 +11,7 @@ import {
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
 const REPLY_TOKENS_KEY = 'ovr-pepper-reply-tokens-v5';
+const ACTIVE_VIDEO_MS = 15000;
 
 const root = document.querySelector('[data-concierge]');
 if (root) {
@@ -19,6 +20,21 @@ if (root) {
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
     const gatewayBase = (knowledge.gatewayBase || 'https://pepper-chat.oilgaterealty.workers.dev').replace(/\/$/, '');
+    let livePricing = null;
+    (async () => {
+      try {
+        const pr = await fetch(new URL('../../data/prices.json', import.meta.url));
+        if (pr.ok) {
+          const pd = await pr.json();
+          const avg = pd?.averages?.direct?.averageNightly;
+          if (typeof avg === 'number' && Number.isFinite(avg)) {
+            const formatted = avg.toFixed(2);
+            livePricing = { directAvg: formatted, allowedAmounts: [`$${formatted}`] };
+          }
+        }
+      } catch {}
+    })();
+
 
     const mediaBase = new URL('../media/', import.meta.url).href;
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -162,6 +178,7 @@ if (root) {
               <label class="sr" for="pepper-message">Ask Pepper a question</label>
               <div class="pepper-send">
                 <input id="pepper-message" maxlength="1000" autocomplete="off" placeholder="Say hi or ask about units, beds, parking, nearby spots...">
+                <button type="button" class="pepper-mic" aria-label="Speak your question" aria-pressed="false" title="Dictate your question"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.93V21h2v-3.07A7 7 0 0 0 19 11h-2Z"/></svg></button>
                 <button type="submit">Send</button>
               </div>
             </form>
@@ -339,6 +356,8 @@ if (root) {
       if (!stage) return;
       const assetState = state === 'stuck' ? 'thinking' : state;
       stage.setAttribute('data-state', state);
+      stage.dataset.activeVideoMs = String(ACTIVE_VIDEO_MS);
+      if (videoEl) videoEl.loop = true;
       const labels = {
         idle: 'Ready',
         thinking: 'Thinking...',
@@ -442,7 +461,7 @@ if (root) {
           renderThread();
           setAvatarState('talking', 'Host replied');
           clearTimeout(revertTimer);
-          revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+          revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
         }
         return added;
       } catch {
@@ -533,24 +552,33 @@ if (root) {
             const data = await r.json();
             if (data.reply_token) saveReplyToken(data.reply_token);
             if (typeof data.reply === 'string' && data.reply.trim()) {
-              const allowed = data.reply.match(/\$\d[\d,]*(?:\.\d+)?/g) || [];
-              const safe = safeReply(data.reply, allowed);
-              history.push({
-                role: 'assistant',
-                text: safe,
-                intent: data.intent || localIntent || 'free_text',
-                queued: Boolean(data.queued),
-                sourceQuestion: data.queued ? text : undefined,
-              });
-              saveHistory(history);
-              renderThread();
-              const nextState = data.animation === 'stuck' ? 'stuck' : 'talking';
-              const nextLabel = nextState === 'stuck'
-                ? (data.intent === 'insult' ? 'Laughing it off' : 'Checking with host')
-                : 'Answering';
-              setAvatarState(nextState, nextLabel);
-              revertTimer = setTimeout(() => setAvatarState('idle'), nextState === 'stuck' ? 4200 : 3200);
-              return;
+              const workerPunted =
+                data.intent === 'stuck_question' ||
+                data.animation === 'stuck' ||
+                data.live === false ||
+                /double-check that with the host|ask the host/i.test(data.reply);
+              const hasLocalAnswer = Boolean(localIntent && localIntent !== 'unknown');
+              if (!(workerPunted && hasLocalAnswer)) {
+                const allowed = data.reply.match(/\$\d[\d,]*(?:\.\d+)?/g) || [];
+                const safe = safeReply(data.reply, allowed);
+                history.push({
+                  role: 'assistant',
+                  text: safe,
+                  intent: data.intent || localIntent || 'free_text',
+                  queued: Boolean(data.queued),
+                  sourceQuestion: data.queued ? text : undefined,
+                });
+                saveHistory(history);
+                renderThread();
+                const nextState = data.animation === 'stuck' ? 'stuck' : 'talking';
+                const nextLabel = nextState === 'stuck'
+                  ? (data.intent === 'insult' ? 'Laughing it off' : 'Checking with host')
+                  : 'Answering';
+                setAvatarState(nextState, nextLabel);
+                clearTimeout(revertTimer);
+                revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
+                return;
+              }
             }
           }
         } catch {
@@ -564,16 +592,16 @@ if (root) {
         saveHistory(history);
         renderThread();
         setAvatarState('stuck', 'Laughing it off');
-        revertTimer = setTimeout(() => setAvatarState('idle'), 4200);
+        revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
         return;
       }
 
-      const reply = safeReply(answer(knowledge, propId, localIntent));
+      const reply = answer(knowledge, propId, localIntent, livePricing, text);
       history.push({ role: 'assistant', text: reply, intent: localIntent || 'contact' });
       saveHistory(history);
       renderThread();
       setAvatarState('talking');
-      revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+      revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
     };
 
     hostPanel.addEventListener('submit', async (e) => {
@@ -623,7 +651,7 @@ if (root) {
         hostTextInput.value = '';
         setHostOpen(false);
         setAvatarState('talking', 'Sent to host');
-        revertTimer = setTimeout(() => setAvatarState('idle'), 3200);
+        revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
       } catch (err) {
         hostStatus.textContent = err instanceof Error ? err.message : 'Could not send message. Please email oilgaterealty@gmail.com.';
         hostStatus.hidden = false;
@@ -655,6 +683,140 @@ if (root) {
       input.value = '';
       handleUserText(val);
     });
+
+
+    // Dictation: instant native SpeechRecognition / webkitSpeechRecognition first,
+    // with open-source in-browser Whisper fallback when native speech isn't available.
+    const mic = root.querySelector('.pepper-mic');
+    const PLACEHOLDER = input.placeholder;
+    const WHISPER_LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+    const WHISPER_MODEL = 'onnx-community/whisper-base.en';
+    const NativeRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const canRecord = !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && (window.AudioContext || window.webkitAudioContext));
+    let whisperPromise = null;
+    const loadWhisper = () => {
+      if (!whisperPromise) {
+        whisperPromise = (async () => {
+          const { pipeline } = await import(WHISPER_LIB);
+          let webgpu = false;
+          try { webgpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { webgpu = false; }
+          return pipeline('automatic-speech-recognition', WHISPER_MODEL, webgpu
+            ? { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' } }
+            : { device: 'wasm', dtype: 'q8' });
+        })();
+        whisperPromise.catch(() => { whisperPromise = null; });
+      }
+      return whisperPromise;
+    };
+    const setMic = (state) => {
+      if (!mic) return;
+      mic.classList.toggle('is-listening', state === 'listening');
+      mic.classList.toggle('is-busy', state === 'busy');
+      mic.setAttribute('aria-pressed', state === 'listening' ? 'true' : 'false');
+      mic.setAttribute('aria-label', state === 'listening' ? 'Stop and send' : 'Speak your question');
+      input.placeholder = state === 'listening' ? 'Listening... tap the mic again when done'
+        : state === 'busy' ? 'Transcribing...' : PLACEHOLDER;
+    };
+    const addDictationNote = (text) => {
+      history.push({ role: 'assistant', text, intent: 'contact' });
+      saveHistory(history);
+      renderThread();
+    };
+    const sendSpoken = (text) => {
+      const t = String(text || '').replace(/\s+/g, ' ').trim();
+      if (t && !/^\[.*\]$|^\(.*\)$/.test(t)) handleUserText(t);
+    };
+    let nativeRec = null;
+    const nativeDictate = () => {
+      if (!NativeRecognition) return false;
+      if (nativeRec) { nativeRec.stop(); return true; }
+      nativeRec = new NativeRecognition();
+      nativeRec.lang = 'en-US';
+      nativeRec.interimResults = true;
+      let finalText = '';
+      nativeRec.onresult = (e) => {
+        let interim = '';
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const t = e.results[i][0].transcript;
+          if (e.results[i].isFinal) finalText += t; else interim += t;
+        }
+        input.value = (finalText + interim).trim();
+      };
+      nativeRec.onerror = () => { nativeRec = null; setMic('idle'); };
+      nativeRec.onend = () => {
+        const spoken = (finalText || input.value).trim();
+        nativeRec = null;
+        setMic('idle');
+        input.value = '';
+        sendSpoken(spoken);
+      };
+      setMic('listening');
+      input.value = '';
+      try { nativeRec.start(); return true; } catch { nativeRec = null; setMic('idle'); return false; }
+    };
+    let recording = null;
+    const stopRecording = () => { if (recording && recording.recorder.state !== 'inactive') recording.recorder.stop(); };
+    const whisperDictate = async () => {
+      if (recording) { stopRecording(); return; }
+      if (!canRecord) { addDictationNote('Voice dictation is not supported in this browser. Please type your question.'); return; }
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+      catch { addDictationNote('Microphone access was blocked. Allow the mic in your browser to use dictation.'); return; }
+      loadWhisper();
+      const recorder = new MediaRecorder(stream);
+      const chunks = [];
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const meterCtx = new Ctx();
+      const analyser = meterCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      meterCtx.createMediaStreamSource(stream).connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      let heard = false, quietSince = performance.now();
+      const started = performance.now();
+      recording = { recorder };
+      const meter = setInterval(() => {
+        analyser.getByteTimeDomainData(buf);
+        let peak = 0;
+        for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+        const now = performance.now();
+        if (peak > 10) { heard = true; quietSince = now; }
+        if ((heard && now - quietSince > 1600) || now - started > 30000) stopRecording();
+      }, 100);
+      recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      recorder.onstop = async () => {
+        clearInterval(meter);
+        stream.getTracks().forEach(t => t.stop());
+        meterCtx.close().catch(() => {});
+        recording = null;
+        if (!heard || !chunks.length) { setMic('idle'); return; }
+        setMic('busy');
+        try {
+          const decodeCtx = new Ctx({ sampleRate: 16000 });
+          const audioBuf = await decodeCtx.decodeAudioData(await new Blob(chunks, { type: recorder.mimeType }).arrayBuffer());
+          decodeCtx.close().catch(() => {});
+          const audio = audioBuf.getChannelData(0);
+          const asr = await loadWhisper();
+          input.placeholder = 'Transcribing...';
+          const out = await asr(audio);
+          setMic('idle');
+          sendSpoken(out?.text);
+        } catch {
+          setMic('idle');
+          addDictationNote('Dictation hit a snag. Tap the mic to try again or type your question.');
+        }
+      };
+      recorder.start();
+      setMic('listening');
+    };
+    if (mic) {
+      mic.addEventListener('click', () => {
+        if (NativeRecognition) {
+          if (!nativeDictate() && canRecord) whisperDictate();
+        } else {
+          whisperDictate();
+        }
+      });
+    }
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !drawer.hidden) {

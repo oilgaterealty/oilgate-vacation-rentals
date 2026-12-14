@@ -1,9 +1,9 @@
-name: Payments tests
+name: Payments & Regression Tests
 on:
   push:
-    paths: ['payments/**', 'direct/**', 'supabase/**', 'tests/**', '.github/workflows/payments-tests.yml']
+    branches: [main]
   pull_request:
-    paths: ['payments/**', 'direct/**', 'supabase/**', 'tests/**']
+    branches: [main]
 jobs:
   test:
     runs-on: ubuntu-latest

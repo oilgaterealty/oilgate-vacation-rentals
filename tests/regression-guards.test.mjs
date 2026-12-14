@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const LIVE_HTML_FILES = [
+  'index.html',
+  'unit-1-at-oilgate-at-oakdale.html',
+  'unit-2-at-oilgate-at-oakdale.html',
+  'oilgate-at-parkgate.html',
+  '404.html',
+  'direct/index.html',
+  'direct/checkout.html',
+];
+
+function walkHtmlFiles(dir) {
+  const full = path.join(ROOT, dir);
+  if (!fs.existsSync(full)) return [];
+  const hits = [];
+  for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+    const rel = path.join(dir, entry.name);
+    if (entry.isDirectory()) hits.push(...walkHtmlFiles(rel));
+    else if (entry.name.toLowerCase().endsWith('.html')) hits.push(rel);
+  }
+  return hits;
+}
+
+test('1. Zero old preview/test HTML pages allowed in legacy preview directories', () => {
+  const forbiddenDirs = ['v3-preview', 'v4-preview', 'v5-preview', 'previews', 'samples'];
+  const leftovers = forbiddenDirs.flatMap(walkHtmlFiles);
+  assert.deepEqual(leftovers, [], `Found forbidden preview HTML files: ${leftovers.join(', ')}`);
+});
+
+test('2. Favicon ?v=6 locked across all 7 live HTML pages', () => {
+  const requiredAssets = [
+    'favicon.ico?v=6',
+    'favicon-32.png?v=6',
+    'favicon-48.png?v=6',
+    'icon-192.png?v=6',
+    'apple-touch-icon.png?v=6',
+  ];
+  for (const rel of LIVE_HTML_FILES) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    for (const asset of requiredAssets) {
+      assert.ok(html.includes(asset), `${rel} is missing ${asset}`);
+    }
+    assert.doesNotMatch(
+      html,
+      /(?:favicon\.ico|favicon-32\.png|favicon-48\.png|icon-192\.png|apple-touch-icon\.png)(?:\?v=[1-5]|["'])/,
+      `${rel} has an unversioned or outdated favicon reference`
+    );
+  }
+});
+
+test('3. Unclipped 3D Pepper helmet locked in pepper.js and pepper.css', () => {
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+  assert.ok(pjs.includes('chibi_armored_helmet_v2.glb'), 'pepper.js must load chibi_armored_helmet_v2.glb');
+  assert.ok(pjs.includes("fab.setAttribute('data-helmet-3d', 'loaded')"), 'pepper.js must mark data-helmet-3d="loaded"');
+  const fabBlock = pcss.match(/\.pepper-fab\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(fabBlock.includes('overflow: visible'), '.pepper-fab must keep overflow: visible');
+  assert.ok(fabBlock.includes('background: transparent'), '.pepper-fab must keep background: transparent');
+  assert.ok(fabBlock.includes('border: 0'), '.pepper-fab must keep border: 0');
+});
+
+test('4. Pepper Dictation mic button locked in pepper.js and pepper.css', () => {
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+  assert.ok(pjs.includes('class="pepper-mic"'), 'pepper.js must render .pepper-mic button');
+  assert.ok(pjs.includes('SpeechRecognition') && pjs.includes('webkitSpeechRecognition'), 'pepper.js must support SpeechRecognition / webkitSpeechRecognition');
+  assert.ok(pcss.includes('.pepper-mic'), 'pepper.css must style .pepper-mic');
+  assert.ok(pcss.includes('.pepper-mic.is-listening'), 'pepper.css must style .pepper-mic.is-listening');
+});
+
+test('5. Pepper 15-second emotion/talking video duration locked in pepper.js', () => {
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  assert.ok(pjs.includes('ACTIVE_VIDEO_MS = 15000'), 'pepper.js must define ACTIVE_VIDEO_MS = 15000');
+  assert.doesNotMatch(
+    pjs,
+    /revertTimer\s*=\s*setTimeout\([^;]*(?:3200|4200)/,
+    'pepper.js must not revert active video after 3200ms or 4200ms'
+  );
+});
+
+test('6. Pepper date/availability queries return real guidance (never "ask the host")', async () => {
+  const core = await import('../v5-preview/assets/pepper-core.js');
+  const knowledge = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-knowledge.json'), 'utf8')
+  );
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  assert.ok(pjs.includes("data.intent === 'stuck_question'"), 'pepper.js must intercept worker stuck_question when local intent matches');
+
+  const queries = [
+    'Can you find me a stay for next Friday',
+    'Do you have a stay available next Friday?',
+  ];
+  for (const q of queries) {
+    const intent = core.detectIntentWithHistory(q, []);
+    assert.equal(intent, 'availability', `Expected availability intent for: ${q}`);
+    const reply = core.answer(knowledge, '603326', intent, { directAvg: '115.41', allowedAmounts: ['$115.41'] }, q);
+    assert.doesNotMatch(reply, /double-check that with the host|ask the host/i, `Reply punted to host for: ${q}`);
+    assert.match(reply, /Oakdale Unit 1/i, `Reply should mention homes for: ${q}`);
+    assert.match(reply, /Reserve/i, `Reply should direct guest to Reserve for: ${q}`);
+  }
+});
+
+test('7. Mobile-only hero shift & 2x translucent photo-backed modals locked in v5.css', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+  assert.match(v5css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.hero\s*>\s*img\.hero-bg[\s\S]*?top:\s*-24%/, 'v5.css must keep mobile-only hero upward shift');
+  assert.ok(v5css.includes('rgba(1, 28, 54, 0.24)'), '.glass-book must keep 0.24 alpha');
+  assert.ok(v5css.includes('rgba(1, 29, 58, 0.26)'), '.slogan-chip must keep 0.26 alpha');
+  assert.ok(v5css.includes('rgba(1, 35, 66, 0.34)'), '.broll-band::after must keep 0.34 alpha');
+  assert.ok(v5css.includes('rgba(252, 250, 246, 0.44)'), '.squared-frame must keep 0.44 alpha');
+  assert.ok(v5css.includes('rgba(1, 35, 66, 0.36)'), '.promise-square must keep 0.36 alpha');
+});
+
+test('8. No custom Sign-In pill regression & no duplicate root pepper copies', () => {
+  for (const rel of LIVE_HTML_FILES) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(!html.includes('oilgate-id.js') && !html.includes('oilgate-id.css'), `${rel} must not inject custom oilgate-id pill`);
+  }
+  for (const dup of ['pepper.js', 'pepper.css', 'pepper-core.js', 'pepper-knowledge.json']) {
+    assert.equal(fs.existsSync(path.join(ROOT, dup)), false, `Duplicate root file must not exist: ${dup}`);
+  }
+});
