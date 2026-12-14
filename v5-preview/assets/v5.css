@@ -228,11 +228,11 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 
 /* Combined booking bar (more opaque glass + v3 12px radius + gold hover glow) */
 .glass-book {
-  background: rgba(1, 28, 54, 0.72);
+  background: rgba(1, 28, 54, 0.48);
   border: 1px solid rgba(255, 255, 255, 0.34);
   border-radius: 12px;
-  -webkit-backdrop-filter: blur(16px) saturate(125%);
-  backdrop-filter: blur(16px) saturate(125%);
+  -webkit-backdrop-filter: blur(10px) saturate(120%);
+  backdrop-filter: blur(10px) saturate(120%);
   box-shadow: 0 18px 44px rgba(0, 10, 24, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.16);
   padding: 18px 20px;
   text-align: left;
@@ -489,7 +489,9 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   gap: 8px;
   margin: 18px auto 0;
   padding: 8px 18px;
-  background: rgba(1, 29, 58, 0.84);
+  background: rgba(1, 29, 58, 0.52);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(254, 168, 2, 0.72);
   border-radius: 4px;
   color: #ffffff;
@@ -719,20 +721,20 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   content: "";
   position: absolute;
   inset: 0;
-  background: rgba(1, 35, 66, 0.72);
+  background: rgba(1, 35, 66, 0.56);
 }
-/* v3 squared frame (border-radius: 0), more opaque frosted ivory + subtle gold glow on hover */
+/* v3 squared frame (border-radius: 0), translucent frosted ivory + subtle gold glow on hover */
 .squared-frame {
   position: relative;
   z-index: 2;
   max-width: 1200px;
   margin: 0 auto;
-  background: var(--glass-frame-bg);
+  background: rgba(252, 250, 246, 0.80);
   border: 1px solid rgba(255, 255, 255, 0.65);
   border-top: 4px solid var(--gold);
   border-radius: 0;
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   box-shadow: 0 22px 48px rgba(0, 14, 28, 0.34);
   padding: clamp(24px, 3.6vw, 44px);
   transition: box-shadow 0.22s ease, border-color 0.22s ease;
@@ -934,7 +936,9 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 }
 .promise-square {
   position: relative;
-  background: var(--navy);
+  background: rgba(1, 35, 66, 0.72);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   color: #ffffff;
   border-left: 5px solid var(--gold);
   border-radius: 0;
@@ -1538,10 +1542,18 @@ footer.site-footer p {
     padding: 118px 14px 48px;
   }
   .hero > img.hero-bg {
-    object-position: 26% 12%;
+    object-position: 28% 100%;
+    height: 128%;
+    top: -24%;
+    bottom: auto;
+    clip-path: inset(18.75% 0 3.125% 0);
   }
   .hero--unit > img.hero-bg {
     object-position: 50% 25%;
+    height: 100%;
+    top: 0;
+    bottom: 0;
+    clip-path: none;
   }
   .hero::after {
     background: linear-gradient(180deg, rgba(1, 35, 66, 0.58) 0%, rgba(1, 35, 66, 0.34) 36%, rgba(1, 35, 66, 0.9) 92%, rgba(1, 35, 66, 0.96) 100%);
