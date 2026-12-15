@@ -133,17 +133,6 @@ if (root) {
             </div>
           </div>
           <div class="pepper-chat-col">
-            <div class="pepper-top-bar">
-              <label class="pepper-unit-select">
-                <span>Home:</span>
-                <select id="pepper-property" name="property"></select>
-              </label>
-              <button type="button" class="pepper-host-toggle" aria-expanded="false" aria-controls="pepper-host-panel">Message host</button>
-            </div>
-            <details class="pepper-chips-box">
-              <summary>Quick questions</summary>
-              <div class="pepper-taps" aria-label="Quick questions"></div>
-            </details>
             <form id="pepper-host-panel" class="pepper-host-form" hidden>
               <div class="pepper-host-head">
                 <strong>Message the host</strong>
@@ -202,17 +191,14 @@ if (root) {
     const resizeHandle = root.querySelector('[data-pepper-resize]');
     const closeBtn = root.querySelector('.pepper-close');
     const clearBtn = root.querySelector('.pepper-clear');
-    const select = root.querySelector('#pepper-property');
     const thread = root.querySelector('.pepper-thread');
     const input = root.querySelector('#pepper-message');
     const stage = root.querySelector('.pepper-stage');
     const stateLabel = root.querySelector('.pepper-state-label');
     const stillImg = root.querySelector('.pepper-still');
     const videoEl = root.querySelector('.pepper-video');
-    const taps = root.querySelector('.pepper-taps');
     const form = root.querySelector('.pepper-form');
 
-    const hostToggle = root.querySelector('.pepper-host-toggle');
     const hostPanel = root.querySelector('#pepper-host-panel');
     const hostClose = root.querySelector('.pepper-host-close');
     const hostCancel = root.querySelector('.pepper-host-cancel');
@@ -320,35 +306,17 @@ if (root) {
       })();
     }
 
-    // Populate properties
-    const propEntries = Object.entries(knowledge.properties || {});
-    propEntries.forEach(([id, info]) => {
-      const opt = document.createElement('option');
-      opt.value = id;
-      opt.textContent = info.name;
-      select.appendChild(opt);
-    });
-    const pageProp = root.getAttribute('data-property');
-    if (pageProp && knowledge.properties?.[pageProp]) {
-      select.value = pageProp;
-    }
-
-    // Populate quick question taps
-    const quickQuestions = [
-      ['Units', 'Tell me about your three Akron homes'],
-      ['Check-in', 'When do I get my door code and check in?'],
-      ['Cleaning fees', 'Are there any cleaning fees?'],
-      ['Parking', 'Where do we park?'],
-      ['Nearby spots', 'What is nearby in Akron?'],
-      ['Pets', 'Are pets allowed?'],
-    ];
-    quickQuestions.forEach(([label, prompt]) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.textContent = label;
-      btn.addEventListener('click', () => handleUserText(prompt));
-      taps.appendChild(btn);
-    });
+    // Auto-detect active property internally from data-property or URL slug (no visible selector clutter)
+    const detectInitialPropertyId = () => {
+      const pageProp = root.getAttribute('data-property');
+      if (pageProp && knowledge.properties?.[pageProp]) return pageProp;
+      const slug = String(window.location.pathname || '').toLowerCase();
+      if (slug.includes('unit-2')) return '603323';
+      if (slug.includes('parkgate')) return '728474';
+      if (slug.includes('unit-1')) return '603326';
+      return '603326';
+    };
+    let currentPropertyId = detectInitialPropertyId();
 
     // Video state switcher (idle / thinking / talking / stuck)
     let revertTimer = null;
@@ -380,7 +348,6 @@ if (root) {
 
     const setHostOpen = (open, prefillMessage = '') => {
       hostPanel.hidden = !open;
-      hostToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
       if (hostStatus) {
         hostStatus.hidden = true;
         hostStatus.textContent = '';
@@ -391,7 +358,6 @@ if (root) {
       }
     };
 
-    hostToggle.addEventListener('click', () => setHostOpen(hostPanel.hidden));
     hostClose.addEventListener('click', () => setHostOpen(false));
     hostCancel.addEventListener('click', () => setHostOpen(false));
 
@@ -521,9 +487,9 @@ if (root) {
       if (!text) return;
       const mentioned = detectPropertyMention(text);
       if (mentioned && knowledge.properties?.[mentioned]) {
-        select.value = mentioned;
+        currentPropertyId = mentioned;
       }
-      const propId = select.value || '603326';
+      const propId = currentPropertyId || '603326';
       history.push({ role: 'user', text });
       saveHistory(history);
       renderThread();
@@ -627,7 +593,7 @@ if (root) {
           signal: AbortSignal.timeout(15000),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            propertyId: select.value || '603326',
+            propertyId: currentPropertyId || '603326',
             session,
             guest_name: guestName,
             guest_contact: guestContact,

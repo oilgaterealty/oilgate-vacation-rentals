@@ -125,3 +125,14 @@ test('8. No custom Sign-In pill regression & no duplicate root pepper copies', (
     assert.equal(fs.existsSync(path.join(ROOT, dup)), false, `Duplicate root file must not exist: ${dup}`);
   }
 });
+
+test('9. Pepper chat drawer omits removed clutter (no Home: selector, Message host button, or Quick questions bar)', () => {
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  assert.ok(!pjs.includes('pepper-top-bar'), 'pepper.js must not render .pepper-top-bar');
+  assert.ok(!pjs.includes('pepper-unit-select'), 'pepper.js must not render Home: selector (.pepper-unit-select)');
+  assert.ok(!pjs.includes('id="pepper-property"'), 'pepper.js must not render #pepper-property dropdown');
+  assert.ok(!pjs.includes('pepper-host-toggle'), 'pepper.js must not render Message host button (.pepper-host-toggle)');
+  assert.ok(!pjs.includes('>Message host<'), 'pepper.js must not render Message host button text');
+  assert.ok(!pjs.includes('pepper-chips-box'), 'pepper.js must not render Quick questions bar (.pepper-chips-box)');
+  assert.ok(!pjs.includes('>Quick questions<'), 'pepper.js must not render Quick questions bar text');
+});
