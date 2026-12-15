@@ -38,6 +38,7 @@ const METHOD_DISPLAY_NAMES = Object.freeze({
   card: 'Card',
   'apple-pay': 'Apple Pay',
   'google-pay': 'Google Pay',
+  'amazon-pay': 'Amazon Pay',
   cashapp: 'Cash App',
   paypal: 'PayPal',
   venmo: 'Venmo'
@@ -94,6 +95,19 @@ function defaultDates() {
   };
 }
 
+function isApplePayBrowserSupported() {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.ApplePaySession === 'function' &&
+      typeof window.ApplePaySession.canMakePayments === 'function' &&
+      Boolean(window.ApplePaySession.canMakePayments())
+    );
+  } catch {
+    return false;
+  }
+}
+
 function renderMethodButtons(wallets) {
   const items = [];
   if (wallets.cards) {
@@ -109,7 +123,7 @@ function renderMethodButtons(wallets) {
         '</span>'
     });
   }
-  if (wallets.applePay) {
+  if (wallets.applePay && isApplePayBrowserSupported()) {
     items.push({
       id: 'apple-pay',
       ariaLabel: 'Pay with Apple Pay',
@@ -133,6 +147,19 @@ function renderMethodButtons(wallets) {
         '<path fill="#EA4335" d="M12 6.1c1.5 0 2.9.5 3.9 1.5l2.9-2.9C17.1 3.1 14.8 2 12 2 8 2 4.5 4.2 2.8 7.6l3.5 2.7C7.1 7.9 9.4 6.1 12 6.1z"/>' +
         '</g>' +
         '<text x="24.5" y="17.2" font-family="Inter,Roboto,Arial,sans-serif" font-weight="500" font-size="14" letter-spacing="-0.2" fill="#5F6368">Pay</text>' +
+        '</svg>'
+    });
+  }
+  if (wallets.amazonPay) {
+    items.push({
+      id: 'amazon-pay',
+      ariaLabel: 'Pay with Amazon Pay',
+      svg:
+        '<svg class="up-brand-amazonpay" viewBox="0 0 88 24" width="84" height="24" aria-hidden="true">' +
+        '<text x="3" y="15.5" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="700" font-size="12.5" letter-spacing="-0.3" fill="#232F3E">amazon</text>' +
+        '<text x="53.5" y="15.5" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="500" font-size="12.5" letter-spacing="-0.2" fill="#232F3E">pay</text>' +
+        '<path d="M5 18.8c12.5 4.2 27.5 4.2 40.5-.4" fill="none" stroke="#FF9900" stroke-width="2" stroke-linecap="round"/>' +
+        '<path d="M43.2 17.2l4.2.5-1.9 3.7" fill="none" stroke="#FF9900" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
         '</svg>'
     });
   }
@@ -255,6 +282,8 @@ export async function mountUniversalCheckout({
     selectedMethod: 'card',
     expressAvailable: false,
     expressMethods: null,
+    expressReady: { 'google-pay': false, 'amazon-pay': false, 'apple-pay': false },
+    expressLoaded: { 'google-pay': false, 'amazon-pay': false, 'apple-pay': false },
     paypalMounted: false,
     stripeInstance: null,
     elements: null,
@@ -447,7 +476,9 @@ export async function mountUniversalCheckout({
 
               <div data-up-stripe-area hidden>
                 <div class="up-express-wrap" data-up-express-wrap hidden>
-                  <div id="up-express-checkout"></div>
+                  <div class="up-express-slot" data-up-express-slot="google-pay" hidden><div id="up-express-google-pay"></div></div>
+                  <div class="up-express-slot" data-up-express-slot="amazon-pay" hidden><div id="up-express-amazon-pay"></div></div>
+                  <div class="up-express-slot" data-up-express-slot="apple-pay" hidden><div id="up-express-apple-pay"></div></div>
                 </div>
                 <div id="up-payment-element" class="up-payment-element"></div>
                 <div id="up-paypal-venmo-slot" class="up-paypal-slot" hidden></div>
@@ -572,8 +603,7 @@ export async function mountUniversalCheckout({
     });
 
     const isCard = normalized === 'card';
-    const isGooglePay = normalized === 'google-pay';
-    const isApplePay = normalized === 'apple-pay';
+    const isExpressWallet = normalized === 'google-pay' || normalized === 'amazon-pay' || normalized === 'apple-pay';
     const isCashApp = normalized === 'cashapp';
     const isPaypalVenmo = normalized === 'paypal' || normalized === 'venmo';
     const label = METHOD_DISPLAY_NAMES[normalized] || normalized;
@@ -581,6 +611,7 @@ export async function mountUniversalCheckout({
     if (expressWrapEl) expressWrapEl.classList.remove('is-highlighted');
     if (paypalSlotEl) paypalSlotEl.classList.remove('is-highlighted');
     if (paymentMountEl) paymentMountEl.classList.remove('is-highlighted', 'is-collapsed');
+    root.querySelectorAll('[data-up-express-slot]').forEach(slot => { slot.hidden = true; });
 
     const canShowSaveCard = Boolean(typeof lastOgSignedIn !== 'undefined' && lastOgSignedIn);
 
@@ -591,57 +622,49 @@ export async function mountUniversalCheckout({
       if (expressWrapEl) expressWrapEl.hidden = true;
       if (paypalSlotEl) paypalSlotEl.hidden = true;
       setMethodHint('', false);
-      if (userInitiated) {
-        try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
-      }
+      if (userInitiated) { try { state.paymentElement?.focus?.(); } catch {} }
       return;
     }
 
-    if (isGooglePay) {
-      if (paymentMountEl) paymentMountEl.hidden = true;
-      if (stripeSubmitRow) stripeSubmitRow.hidden = true;
-      if (saveCardWrap) saveCardWrap.hidden = true;
+    if (isExpressWallet) {
       if (paypalSlotEl) paypalSlotEl.hidden = true;
-      const gpayReady = Boolean(state.expressMethods?.googlePay || (state.expressAvailable && !state.expressMethods));
-      if (expressWrapEl) expressWrapEl.hidden = !gpayReady;
-      if (gpayReady) {
-        if (expressWrapEl) expressWrapEl.classList.add('is-highlighted');
-        setMethodHint('Google Pay selected \u2014 tap the Google Pay button below to complete checkout.', false);
-      } else {
-        setMethodHint('Google Pay is not available in this browser \u2014 choose Card, PayPal, or Venmo above.', false);
-      }
-      return;
-    }
+      if (saveCardWrap) saveCardWrap.hidden = true;
+      const targetSlot = root.querySelector(`[data-up-express-slot="${normalized}"]`);
+      const isReady = Boolean(state.expressReady?.[normalized]);
+      const isLoaded = Boolean(state.expressLoaded?.[normalized]);
 
-    if (isApplePay) {
-      if (paymentMountEl) paymentMountEl.hidden = true;
-      if (stripeSubmitRow) stripeSubmitRow.hidden = true;
-      if (saveCardWrap) saveCardWrap.hidden = true;
-      if (paypalSlotEl) paypalSlotEl.hidden = true;
-      const appleReady = Boolean(state.expressMethods?.applePay);
-      if (expressWrapEl) expressWrapEl.hidden = !appleReady;
-      if (appleReady) {
-        if (expressWrapEl) expressWrapEl.classList.add('is-highlighted');
-        setMethodHint('Apple Pay selected \u2014 tap the Apple Pay button below to complete checkout.', false);
+      if (isReady && targetSlot && expressWrapEl) {
+        if (paymentMountEl) paymentMountEl.hidden = true;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+        expressWrapEl.hidden = false;
+        targetSlot.hidden = false;
+        expressWrapEl.classList.add('is-highlighted');
+        setMethodHint(`${label} selected \u2014 tap the ${label} button below to complete checkout.`, false);
       } else {
-        setMethodHint('Apple Pay is available on Safari / Apple devices \u2014 choose Card, Google Pay, PayPal, or Venmo above.', false);
+        if (paymentMountEl) paymentMountEl.hidden = false;
+        if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
+        if (expressWrapEl) expressWrapEl.hidden = true;
+        if (!isLoaded && state.stripeReady) {
+          setMethodHint(`Checking ${label} availability \u2014 or complete checkout with Card below.`, false);
+        } else {
+          setMethodHint(`${label} is not available in this browser \u2014 complete checkout with Card below, or pick another wallet above.`, false);
+        }
       }
       return;
     }
 
     if (isPaypalVenmo) {
-      if (paymentMountEl) paymentMountEl.hidden = true;
-      if (stripeSubmitRow) stripeSubmitRow.hidden = true;
-      if (saveCardWrap) saveCardWrap.hidden = true;
       if (expressWrapEl) expressWrapEl.hidden = true;
-      if (paypalSlotEl) {
-        paypalSlotEl.hidden = false;
-        paypalSlotEl.classList.add('is-highlighted');
-      }
+      if (saveCardWrap) saveCardWrap.hidden = true;
+      if (paypalSlotEl) { paypalSlotEl.hidden = false; paypalSlotEl.classList.add('is-highlighted'); }
       if (state.paypalMounted) {
+        if (paymentMountEl) paymentMountEl.hidden = true;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
         setMethodHint(`${label} selected \u2014 tap the ${label} button below to complete checkout.`, false);
       } else {
-        setMethodHint(`${label} checkout is loading \u2014 tap the ${label} button below when ready.`, false);
+        if (paymentMountEl) paymentMountEl.hidden = false;
+        if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
+        setMethodHint(`${label} checkout is loading \u2014 tap the ${label} button when ready, or pay with Card below.`, false);
       }
       return;
     }
@@ -866,17 +889,41 @@ export async function mountUniversalCheckout({
       });
       state.elements = elements;
 
-      const expressMount = root.querySelector('#up-express-checkout');
-      if (validation.capabilities.expressCheckoutElement && expressMount && expressWrapEl) {
-        const expressEl = elements.create(
-          'expressCheckout',
-          buildExpressCheckoutOptions({ buttonType: isDepositOnly ? 'pay' : 'book', wallets: resolvedConfig.wallets })
-        );
-        expressEl.on('ready', ({ availablePaymentMethods }) => {
-          state.expressMethods = availablePaymentMethods || null;
-          if (availablePaymentMethods && Object.values(availablePaymentMethods).some(Boolean)) {
-            state.expressAvailable = true;
+      const mountTargetedExpress = (targetWallet, mountSelector, readyKey) => {
+        const mountEl = root.querySelector(mountSelector);
+        if (!mountEl || !expressWrapEl) return;
+        const opts = buildExpressCheckoutOptions({
+          buttonType: isDepositOnly ? 'pay' : 'book',
+          wallets: resolvedConfig.wallets,
+          targetWallet
+        });
+        let expressEl = null;
+        try {
+          expressEl = elements.create('expressCheckout', opts);
+        } catch {
+          if (targetWallet === 'amazon-pay') {
+            try {
+              expressEl = elements.create('expressCheckout', {
+                ...opts,
+                paymentMethods: { amazonPay: 'auto', googlePay: 'never', applePay: 'never', link: 'never' }
+              });
+            } catch {
+              state.expressLoaded[targetWallet] = true;
+              state.expressReady[targetWallet] = false;
+              return;
+            }
+          } else {
+            state.expressLoaded[targetWallet] = true;
+            state.expressReady[targetWallet] = false;
+            return;
           }
+        }
+        expressEl.on('ready', ({ availablePaymentMethods }) => {
+          state.expressLoaded[targetWallet] = true;
+          const avail = Boolean(availablePaymentMethods && availablePaymentMethods[readyKey]);
+          state.expressReady[targetWallet] = avail;
+          state.expressMethods = { ...(state.expressMethods || {}), [readyKey]: avail };
+          if (avail) state.expressAvailable = true;
           selectPaymentMethod(state.selectedMethod || 'card');
         });
         expressEl.on('confirm', async () => {
@@ -899,7 +946,13 @@ export async function mountUniversalCheckout({
             msgEl.textContent = error.message || 'Payment could not be completed.';
           }
         });
-        expressEl.mount(expressMount);
+        expressEl.mount(mountEl);
+      };
+
+      if (validation.capabilities.expressCheckoutElement && expressWrapEl) {
+        if (validation.capabilities.wallets.googlePay) mountTargetedExpress('google-pay', '#up-express-google-pay', 'googlePay');
+        if (validation.capabilities.wallets.amazonPay) mountTargetedExpress('amazon-pay', '#up-express-amazon-pay', 'amazonPay');
+        if (validation.capabilities.wallets.applePay && isApplePayBrowserSupported()) mountTargetedExpress('apple-pay', '#up-express-apple-pay', 'applePay');
       }
 
       const paymentEl = elements.create(

@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215fix7'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215fix7'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215fix9'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215fix9'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -335,7 +335,7 @@ test('16. Checkout DOM order puts Stay Review FIRST, Guest Details second, Payme
 test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, PayPal, Venmo - Cash App hidden) + cache-busters', () => {
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   const fn = upJs.match(/function renderMethodButtons\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
-  for (const id of ['card', 'apple-pay', 'google-pay', 'paypal', 'venmo']) {
+  for (const id of ['card', 'apple-pay', 'google-pay', 'amazon-pay', 'paypal', 'venmo']) {
     assert.ok(fn.includes(`id: '${id}'`), `renderMethodButtons must include separate ${id} button`);
   }
   assert.ok(fn.includes('if (wallets.cashAppPay)'), 'Cash App button must remain gated behind wallets.cashAppPay');
@@ -354,8 +354,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
     'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261215fix8'), `${rel} must cache-bust og-account.css?v=20261215fix8`);
-    assert.ok(html.includes('og-account.js?v=20261215fix7'), `${rel} must cache-bust og-account.js?v=20261215fix7`);
+    assert.ok(html.includes('og-account.css?v=20261215fix9'), `${rel} must cache-bust og-account.css?v=20261215fix9`);
+    assert.ok(html.includes('og-account.js?v=20261215fix9'), `${rel} must cache-bust og-account.js?v=20261215fix9`);
   }
 });
 
@@ -398,4 +398,38 @@ test('18. Permanent guards: zero mojibake, zero Encrypted Checkout pill, single 
   const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
   assert.ok(html404.includes('href="/v5-preview/assets/v5.css'), '404.html must use root-relative /v5-preview/assets/v5.css');
   assert.ok(html404.includes('src="/previews/img/ovr-primary.webp"'), '404.html must use root-relative /previews/img/ovr-primary.webp');
+});
+
+test('19. RESERVE button root-relative checkout, Pepper Reserve dates link, hero backgrounds locked, separate Google/Amazon/Apple Pay express filtering', async () => {
+  const { buildExpressCheckoutOptions } = await import('../payments/payments-core.js');
+
+  const v5js = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.js'), 'utf8');
+  assert.ok(v5js.includes("const directCheckoutPath = '/direct/checkout.html'"), 'v5.js must use root-relative /direct/checkout.html');
+  assert.ok(v5js.includes("location.assign(checkoutUrl.toString())"), 'v5.js must navigate synchronously via location.assign');
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  assert.ok(pjs.includes('class="pepper-book" href="/direct/index.html#availability"'), 'pepper.js Reserve dates footer link must point to /direct/index.html#availability');
+  assert.ok(pjs.includes('pepperBookLink'), 'pepper.js must bind click handler to close drawer and scroll/navigate cleanly');
+
+  const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
+  const directHtml = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  assert.ok(checkoutHtml.includes('src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html must keep approved hero background');
+  assert.ok(directHtml.includes('src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/index.html must keep approved hero background');
+  assert.ok(indexHtml.includes('src="samples/img/akron-lock3-canal.webp"'), 'index.html must keep approved hero background');
+  assert.ok(fs.existsSync(path.join(ROOT, 'v3-preview/img/akron-evening-skyline.webp')), 'akron-evening-skyline.webp must exist on disk');
+  assert.ok(fs.existsSync(path.join(ROOT, 'samples/img/akron-lock3-canal.webp')), 'akron-lock3-canal.webp must exist on disk');
+
+  const gpayOpts = buildExpressCheckoutOptions({ targetWallet: 'google-pay' });
+  assert.deepEqual(gpayOpts.paymentMethods, { googlePay: 'always', amazonPay: 'never', applePay: 'never', link: 'never' });
+  const amznOpts = buildExpressCheckoutOptions({ targetWallet: 'amazon-pay' });
+  assert.deepEqual(amznOpts.paymentMethods, { amazonPay: 'always', googlePay: 'never', applePay: 'never', link: 'never' });
+  const appleOpts = buildExpressCheckoutOptions({ targetWallet: 'apple-pay' });
+  assert.deepEqual(appleOpts.paymentMethods, { applePay: 'always', googlePay: 'never', amazonPay: 'never', link: 'never' });
+
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  assert.ok(upJs.includes('function isApplePayBrowserSupported()'), 'universal-payments.js must check ApplePaySession.canMakePayments()');
+  assert.ok(upJs.includes('if (wallets.applePay && isApplePayBrowserSupported())'), 'Apple Pay button must be hidden on unsupported browsers');
+  assert.ok(upJs.includes('data-up-express-slot="google-pay"'), 'Google Pay must have its own dedicated express slot');
+  assert.ok(upJs.includes('data-up-express-slot="amazon-pay"'), 'Amazon Pay must have its own dedicated express slot');
+  assert.ok(upJs.includes('data-up-express-slot="apple-pay"'), 'Apple Pay must have its own dedicated express slot');
 });

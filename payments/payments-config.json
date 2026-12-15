@@ -1,43 +1,44 @@
 {
-    "enabled":  true,
-    "mode":  "live",
-    "brandName":  "Oilgate Vacation Rentals",
-    "currency":  "usd",
-    "stripePublishableKey":  "pk_live_51PGB8gGJpRJ7m2nPxKYDLiwOobudJAsYoVbXuN9Q74MAoirEfg2MCoGJqcNtq9u88dH68yh0p61xU4Vai9Vk1ggf00KHIAVCjx",
-    "paymentIntentEndpoint":  "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent",
-    "returnUrl":  "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
-    "applePayDomainVerified":  true,
-    "securityDeposit":  {
-                            "enabled":  true,
-                            "defaultAmountCents":  10000,
-                            "captureMethod":  "automatic",
-                            "autoRefundDelayHours":  48,
-                            "refundWindowNote":  "Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days)."
-                        },
-    "lodgifyChannelSync":  {
-                               "enabled":  true,
-                               "channels":  [
-                                                "airbnb",
-                                                "vrbo",
-                                                "booking_com"
-                                            ]
-                           },
-    "wallets":  {
-                    "cards":  true,
-                    "applePay":  true,
-                    "googlePay":  true,
-                    "cashAppPay":  false,
-                    "cashapp":  false,
-                    "paypal":  true,
-                    "venmo":  true
-                },
-    "paypalVenmo":  {
-                        "enabled":  true,
-                        "clientId":  "BAA5E95bhCGbfcmzLQyifpo4FlgRrB84WzFcaytk3Py3EQAUJntjAPzRHQ4jX38kcU4hZIZi3z5kngRoPU",
-                        "fundingSources":  [
-                                               "paypal",
-                                               "venmo"
-                                           ]
-                    },
-    "lodgifyFallback":  true
+  "enabled": true,
+  "mode": "live",
+  "brandName": "Oilgate Vacation Rentals",
+  "currency": "usd",
+  "stripePublishableKey": "pk_live_51PGB8gGJpRJ7m2nPxKYDLiwOobudJAsYoVbXuN9Q74MAoirEfg2MCoGJqcNtq9u88dH68yh0p61xU4Vai9Vk1ggf00KHIAVCjx",
+  "paymentIntentEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent",
+  "returnUrl": "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
+  "applePayDomainVerified": true,
+  "securityDeposit": {
+    "enabled": true,
+    "defaultAmountCents": 10000,
+    "captureMethod": "automatic",
+    "autoRefundDelayHours": 48,
+    "refundWindowNote": "Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days)."
+  },
+  "lodgifyChannelSync": {
+    "enabled": true,
+    "channels": [
+      "airbnb",
+      "vrbo",
+      "booking_com"
+    ]
+  },
+  "wallets": {
+    "cards": true,
+    "applePay": true,
+    "googlePay": true,
+    "cashAppPay": false,
+    "cashapp": false,
+    "paypal": true,
+    "venmo": true,
+    "amazonPay": true
+  },
+  "paypalVenmo": {
+    "enabled": true,
+    "clientId": "BAA5E95bhCGbfcmzLQyifpo4FlgRrB84WzFcaytk3Py3EQAUJntjAPzRHQ4jX38kcU4hZIZi3z5kngRoPU",
+    "fundingSources": [
+      "paypal",
+      "venmo"
+    ]
+  },
+  "lodgifyFallback": true
 }

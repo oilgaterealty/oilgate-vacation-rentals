@@ -166,6 +166,7 @@
 }
 
 .up-express-wrap[hidden],
+.up-express-slot[hidden],
 .up-paypal-slot[hidden],
 .up-payment-element[hidden],
 .up-save-card-row[hidden],
@@ -615,3 +616,5 @@
   background: #faf8f4;
   border: 1px solid #e5dfd3;
 }
+
+.up-method-btn[data-method="amazon-pay"] svg.up-brand-amazonpay { width: 84px; height: 24px; }

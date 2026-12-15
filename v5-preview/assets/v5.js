@@ -542,20 +542,22 @@
   });
 
   // =========================================================================
-  // 5. Combined Reserve Booking Form (non-breaking direct checkout pilot hook)
+  // 5. Combined Reserve Booking Form (root-relative direct checkout, zero popup-blocker dead-ends)
   // =========================================================================
-  const isDirectSubdir = /\/direct(\/|$)/.test(location.pathname);
-  const paymentsConfigPath = isDirectSubdir ? '../payments/payments-config.json' : 'payments/payments-config.json';
-  const pilotCheckoutPath = isDirectSubdir ? 'checkout.html' : 'direct/checkout.html';
+  const paymentsConfigPath = '/payments/payments-config.json';
+  const directCheckoutPath = '/direct/checkout.html';
+  let paymentsConfigCache = null;
   let paymentsConfigPromise = null;
   const loadPaymentsConfig = () => {
     if (!paymentsConfigPromise) {
       paymentsConfigPromise = fetch(paymentsConfigPath, { cache: 'no-store' })
         .then(r => (r.ok ? r.json() : null))
+        .then(cfg => { paymentsConfigCache = cfg; return cfg; })
         .catch(() => null);
     }
     return paymentsConfigPromise;
   };
+  loadPaymentsConfig();
 
   document.querySelectorAll('form[data-book]').forEach(form => {
     const inEl = form.querySelector('[name="arrival"]');
@@ -575,17 +577,9 @@
 
       if (rawUnit) {
         const unitMap = {
-          '603326': '603326',
-          'unit-1-at-oilgate-at-oakdale': '603326',
-          'oakdale-1': '603326',
-          'unit-1': '603326',
-          '603323': '603323',
-          'unit-2-at-oilgate-at-oakdale': '603323',
-          'oakdale-2': '603323',
-          'unit-2': '603323',
-          '728474': '728474',
-          'oilgate-at-parkgate': '728474',
-          'parkgate': '728474',
+          '603326': '603326', 'unit-1-at-oilgate-at-oakdale': '603326', 'oakdale-1': '603326', 'unit-1': '603326',
+          '603323': '603323', 'unit-2-at-oilgate-at-oakdale': '603323', 'oakdale-2': '603323', 'unit-2': '603323',
+          '728474': '728474', 'oilgate-at-parkgate': '728474', 'parkgate': '728474',
         };
         const targetId = unitMap[rawUnit];
         if (targetId) {
@@ -599,9 +593,7 @@
       const guestsEl = form.querySelector('[name="guests"]');
       if (guestsEl && /^\d+$/.test(rawGuests)) {
         const clamped = String(Math.max(1, Math.min(6, Number(rawGuests))));
-        if ([...guestsEl.options].some(o => o.value === clamped)) {
-          guestsEl.value = clamped;
-        }
+        if ([...guestsEl.options].some(o => o.value === clamped)) guestsEl.value = clamped;
       }
 
       if (inEl && isoRe.test(rawIn)) {
@@ -611,13 +603,9 @@
           next.setDate(next.getDate() + 1);
           const nextIso = iso(next);
           outEl.min = nextIso;
-          if (isoRe.test(rawOut) && rawOut > rawIn) {
-            outEl.value = rawOut;
-          } else {
-            outEl.value = nextIso;
-          }
+          outEl.value = (isoRe.test(rawOut) && rawOut > rawIn) ? rawOut : nextIso;
         }
-        if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
+        if (msg) msg.textContent = 'Your stay dates are pre-filled ? click Reserve to continue.';
       }
     };
     applyBookingQueryParams();
@@ -632,7 +620,7 @@
       }
     });
 
-    form.addEventListener('submit', async (e) => {
+    form.addEventListener('submit', (e) => {
       e.preventDefault();
       const stay = form.querySelector('[name="stay"]')?.value || '603326';
       const guests = form.querySelector('[name="guests"]')?.value || '2';
@@ -640,23 +628,24 @@
       const departure = outEl?.value || '';
       if (!arrival || !departure) {
         if (msg) msg.textContent = 'Please select both check-in and check-out dates.';
+        inEl?.focus?.();
         return;
       }
       if (departure <= arrival) {
         if (msg) msg.textContent = 'Check-out must be after check-in.';
+        outEl?.focus?.();
         return;
       }
       if (msg) msg.textContent = '';
 
       const forcePilot = new URLSearchParams(location.search).get('checkout') === 'pilot';
-      const paymentsCfg = await loadPaymentsConfig();
-      if (forcePilot || paymentsCfg?.enabled === true) {
-        const pilotUrl = new URL(pilotCheckoutPath, location.href);
-        pilotUrl.searchParams.set('stay', stay);
-        pilotUrl.searchParams.set('arrival', arrival);
-        pilotUrl.searchParams.set('departure', departure);
-        pilotUrl.searchParams.set('guests', guests);
-        location.href = pilotUrl.toString();
+      if (forcePilot || paymentsConfigCache?.enabled !== false) {
+        const checkoutUrl = new URL(directCheckoutPath, location.origin);
+        checkoutUrl.searchParams.set('stay', stay);
+        checkoutUrl.searchParams.set('arrival', arrival);
+        checkoutUrl.searchParams.set('departure', departure);
+        checkoutUrl.searchParams.set('guests', guests);
+        location.assign(checkoutUrl.toString());
         return;
       }
 
@@ -665,7 +654,7 @@
       url.searchParams.set('arrival', arrival);
       url.searchParams.set('departure', departure);
       url.searchParams.set('adults', guests);
-      window.open(url.toString(), '_blank', 'noopener');
+      location.assign(url.toString());
     });
   });
 

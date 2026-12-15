@@ -208,7 +208,7 @@ if (root) {
             </form>
             <div class="pepper-foot">
               <div class="pepper-links">
-                <a class="pepper-book" href="#availability">Reserve dates</a>
+                <a class="pepper-book" href="/direct/index.html#availability">Reserve dates</a>
               </div>
               <div class="pepper-safety-wrap">
                 <button type="button" class="pepper-safety-btn" aria-label="Safety & privacy info" aria-expanded="false" aria-controls="pepper-safety-popover" title="Safety & privacy"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></button>
@@ -424,6 +424,7 @@ if (root) {
             cta.className = 'pepper-reserve-cta';
             cta.href = String(item.cta.href || '').replace(/^(?:\.\/)?(?:direct\/)?index\.html(?=\?|#|$)/, '/direct/index.html');
             cta.textContent = item.cta.label;
+            cta.addEventListener('click', () => setOpen(false));
             div.appendChild(cta);
           }
         }
@@ -492,6 +493,22 @@ if (root) {
 
     fab.addEventListener('click', () => setOpen(drawer.hidden));
     closeBtn.addEventListener('click', () => setOpen(false));
+    const pepperBookLink = root.querySelector('.pepper-book');
+    if (pepperBookLink) {
+      pepperBookLink.addEventListener('click', (ev) => {
+        setOpen(false);
+        const onDirectIndex = /^\/direct(?:\/(?:index\.html)?)?$/i.test(location.pathname);
+        if (onDirectIndex) {
+          const target = document.querySelector('#availability');
+          if (target) {
+            ev.preventDefault();
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            const firstInput = target.querySelector('#direct-in, input[name="arrival"]');
+            if (firstInput) setTimeout(() => firstInput.focus({ preventScroll: true }), 250);
+          }
+        }
+      });
+    }
     clearBtn.addEventListener('click', () => {
       pendingStay = null;
       savePendingStay(null);

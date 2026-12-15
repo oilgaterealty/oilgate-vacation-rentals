@@ -897,6 +897,7 @@ export function validatePaymentsConfig(config = {}) {
     cards: config?.wallets?.cards !== false,
     applePay: config?.wallets?.applePay !== false,
     googlePay: config?.wallets?.googlePay !== false,
+    amazonPay: config?.wallets?.amazonPay !== false,
     cashAppPay: cashAppEnabled,
     cashapp: cashAppEnabled,
     paypal: config?.wallets?.paypal === true || Boolean(config?.paypalVenmo?.enabled && paypalClientId),
@@ -913,7 +914,7 @@ export function validatePaymentsConfig(config = {}) {
     errors,
     capabilities: {
       stripePaymentElement: readyForStripe,
-      expressCheckoutElement: readyForStripe && (wallets.applePay || wallets.googlePay),
+      expressCheckoutElement: readyForStripe && (wallets.applePay || wallets.googlePay || wallets.amazonPay),
       paypalSdkReady: Boolean(config?.paypalVenmo?.enabled && paypalClientId),
       wallets
     }
@@ -1023,9 +1024,10 @@ export function buildPaymentElementOptions({
  */
 export function buildExpressCheckoutOptions({
   buttonType = 'book',
-  wallets = {}
+  wallets = {},
+  targetWallet = null
 } = {}) {
-  return {
+  const base = {
     buttonType: {
       applePay: buttonType,
       googlePay: buttonType,
@@ -1033,10 +1035,22 @@ export function buildExpressCheckoutOptions({
     },
     buttonHeight: 48,
     layout: {
-      maxColumns: 2,
-      maxRows: 2,
-      overflow: 'auto'
-    },
+      maxColumns: targetWallet ? 1 : 2,
+      maxRows: targetWallet ? 1 : 2,
+      overflow: targetWallet ? 'never' : 'auto'
+    }
+  };
+  if (targetWallet === 'google-pay') {
+    return { ...base, paymentMethods: { googlePay: 'always', amazonPay: 'never', applePay: 'never', link: 'never' } };
+  }
+  if (targetWallet === 'amazon-pay') {
+    return { ...base, paymentMethods: { amazonPay: 'always', googlePay: 'never', applePay: 'never', link: 'never' } };
+  }
+  if (targetWallet === 'apple-pay') {
+    return { ...base, paymentMethods: { applePay: 'always', googlePay: 'never', amazonPay: 'never', link: 'never' } };
+  }
+  return {
+    ...base,
     wallets: {
       applePay: wallets.applePay === false ? 'never' : 'auto',
       googlePay: wallets.googlePay === false ? 'never' : 'auto'
