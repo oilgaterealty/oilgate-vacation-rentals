@@ -1044,7 +1044,7 @@ export function buildExpressCheckoutOptions({
     return { ...base, paymentMethods: { googlePay: 'always', amazonPay: 'never', applePay: 'never', link: 'never' } };
   }
   if (targetWallet === 'amazon-pay') {
-    return { ...base, paymentMethods: { amazonPay: 'always', googlePay: 'never', applePay: 'never', link: 'never' } };
+    return { ...base, paymentMethods: { amazonPay: 'auto', googlePay: 'never', applePay: 'never', link: 'never' } };
   }
   if (targetWallet === 'apple-pay') {
     return { ...base, paymentMethods: { applePay: 'always', googlePay: 'never', amazonPay: 'never', link: 'never' } };

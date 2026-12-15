@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215fix9'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215fix9'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215fix10'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215fix10'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -354,8 +354,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
     'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261215fix9'), `${rel} must cache-bust og-account.css?v=20261215fix9`);
-    assert.ok(html.includes('og-account.js?v=20261215fix9'), `${rel} must cache-bust og-account.js?v=20261215fix9`);
+    assert.ok(html.includes('og-account.css?v=20261215fix10'), `${rel} must cache-bust og-account.css?v=20261215fix10`);
+    assert.ok(html.includes('og-account.js?v=20261215fix10'), `${rel} must cache-bust og-account.js?v=20261215fix10`);
   }
 });
 
@@ -422,7 +422,7 @@ test('19. RESERVE button root-relative checkout, Pepper Reserve dates link, hero
   const gpayOpts = buildExpressCheckoutOptions({ targetWallet: 'google-pay' });
   assert.deepEqual(gpayOpts.paymentMethods, { googlePay: 'always', amazonPay: 'never', applePay: 'never', link: 'never' });
   const amznOpts = buildExpressCheckoutOptions({ targetWallet: 'amazon-pay' });
-  assert.deepEqual(amznOpts.paymentMethods, { amazonPay: 'always', googlePay: 'never', applePay: 'never', link: 'never' });
+  assert.deepEqual(amznOpts.paymentMethods, { amazonPay: 'auto', googlePay: 'never', applePay: 'never', link: 'never' });
   const appleOpts = buildExpressCheckoutOptions({ targetWallet: 'apple-pay' });
   assert.deepEqual(appleOpts.paymentMethods, { applePay: 'always', googlePay: 'never', amazonPay: 'never', link: 'never' });
 
@@ -432,4 +432,15 @@ test('19. RESERVE button root-relative checkout, Pepper Reserve dates link, hero
   assert.ok(upJs.includes('data-up-express-slot="google-pay"'), 'Google Pay must have its own dedicated express slot');
   assert.ok(upJs.includes('data-up-express-slot="amazon-pay"'), 'Amazon Pay must have its own dedicated express slot');
   assert.ok(upJs.includes('data-up-express-slot="apple-pay"'), 'Apple Pay must have its own dedicated express slot');
+});
+
+test('20. Dedicated Stripe Elements per express wallet (Amazon Pay live), zero redundant payment subtext boxes, and explicit Venmo button + 1-line fallback', () => {
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  assert.ok(upJs.includes('state.expressElements[targetWallet] = walletElements;'), 'Each targeted Express wallet must mount on its own stripe.elements() instance');
+  assert.ok(upJs.includes("walletElements.create('expressCheckout', opts)"), 'Express wallet must create expressCheckout on its dedicated walletElements');
+  assert.ok(upJs.includes('elements: walletElements,'), 'confirmPayment must pass the wallet-specific walletElements instance');
+  assert.equal(upJs.includes('selected \\u2014 tap the'), false, 'universal-payments.js must not show redundant "selected — tap the ... button below" subtext');
+  assert.ok(upJs.includes('fundingSource: paypal.FUNDING.VENMO'), 'universal-payments.js must explicitly try paypal.FUNDING.VENMO');
+  assert.ok(upJs.includes('venmoButtons.isEligible'), 'universal-payments.js must check venmoButtons.isEligible()');
+  assert.ok(upJs.includes('Venmo checkout completes through PayPal below.'), 'universal-payments.js must keep clean 1-line Venmo fallback note');
 });

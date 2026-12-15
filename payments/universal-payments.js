@@ -275,8 +275,6 @@ export async function mountUniversalCheckout({
     guestPhone: '',
     termsAccepted: false,
     saveCard: false,
-    selectedMethod: null,
-    expressAvailable: false,
     submitting: false,
     stripeReady: false,
     selectedMethod: 'card',
@@ -284,7 +282,9 @@ export async function mountUniversalCheckout({
     expressMethods: null,
     expressReady: { 'google-pay': false, 'amazon-pay': false, 'apple-pay': false },
     expressLoaded: { 'google-pay': false, 'amazon-pay': false, 'apple-pay': false },
+    expressElements: {},
     paypalMounted: false,
+    venmoDirectMounted: false,
     stripeInstance: null,
     elements: null,
     paymentElement: null,
@@ -639,13 +639,13 @@ export async function mountUniversalCheckout({
         expressWrapEl.hidden = false;
         targetSlot.hidden = false;
         expressWrapEl.classList.add('is-highlighted');
-        setMethodHint(`${label} selected \u2014 tap the ${label} button below to complete checkout.`, false);
+        setMethodHint('', false);
       } else {
         if (paymentMountEl) paymentMountEl.hidden = false;
         if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
         if (expressWrapEl) expressWrapEl.hidden = true;
         if (!isLoaded && state.stripeReady) {
-          setMethodHint(`Checking ${label} availability \u2014 or complete checkout with Card below.`, false);
+          setMethodHint('', false);
         } else {
           setMethodHint(`${label} is not available in this browser \u2014 complete checkout with Card below, or pick another wallet above.`, false);
         }
@@ -656,15 +656,30 @@ export async function mountUniversalCheckout({
     if (isPaypalVenmo) {
       if (expressWrapEl) expressWrapEl.hidden = true;
       if (saveCardWrap) saveCardWrap.hidden = true;
+      const paypalBtnSlot = root.querySelector('[data-up-paypal-slot="paypal"]');
+      const venmoBtnSlot = root.querySelector('[data-up-paypal-slot="venmo"]');
       if (paypalSlotEl) { paypalSlotEl.hidden = false; paypalSlotEl.classList.add('is-highlighted'); }
-      if (state.paypalMounted) {
+
+      if (normalized === 'venmo' && state.venmoDirectMounted) {
+        if (paypalBtnSlot) paypalBtnSlot.hidden = true;
+        if (venmoBtnSlot) venmoBtnSlot.hidden = false;
         if (paymentMountEl) paymentMountEl.hidden = true;
         if (stripeSubmitRow) stripeSubmitRow.hidden = true;
-        setMethodHint(`${label} selected \u2014 tap the ${label} button below to complete checkout.`, false);
+        setMethodHint('', false);
+      } else if (state.paypalMounted) {
+        if (paypalBtnSlot) paypalBtnSlot.hidden = false;
+        if (venmoBtnSlot) venmoBtnSlot.hidden = true;
+        if (paymentMountEl) paymentMountEl.hidden = true;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+        if (normalized === 'venmo') {
+          setMethodHint('Venmo checkout completes through PayPal below.', false);
+        } else {
+          setMethodHint('', false);
+        }
       } else {
         if (paymentMountEl) paymentMountEl.hidden = false;
         if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
-        setMethodHint(`${label} checkout is loading \u2014 tap the ${label} button when ready, or pay with Card below.`, false);
+        setMethodHint('', false);
       }
       return;
     }
@@ -897,26 +912,19 @@ export async function mountUniversalCheckout({
           wallets: resolvedConfig.wallets,
           targetWallet
         });
+        let walletElements = null;
         let expressEl = null;
         try {
-          expressEl = elements.create('expressCheckout', opts);
+          walletElements = stripe.elements({
+            clientSecret: data.clientSecret,
+            appearance
+          });
+          state.expressElements[targetWallet] = walletElements;
+          expressEl = walletElements.create('expressCheckout', opts);
         } catch {
-          if (targetWallet === 'amazon-pay') {
-            try {
-              expressEl = elements.create('expressCheckout', {
-                ...opts,
-                paymentMethods: { amazonPay: 'auto', googlePay: 'never', applePay: 'never', link: 'never' }
-              });
-            } catch {
-              state.expressLoaded[targetWallet] = true;
-              state.expressReady[targetWallet] = false;
-              return;
-            }
-          } else {
-            state.expressLoaded[targetWallet] = true;
-            state.expressReady[targetWallet] = false;
-            return;
-          }
+          state.expressLoaded[targetWallet] = true;
+          state.expressReady[targetWallet] = false;
+          return;
         }
         expressEl.on('ready', ({ availablePaymentMethods }) => {
           state.expressLoaded[targetWallet] = true;
@@ -929,7 +937,7 @@ export async function mountUniversalCheckout({
         expressEl.on('confirm', async () => {
           if (!validateGuestInputs()) return;
           const { error } = await stripe.confirmPayment({
-            elements,
+            elements: walletElements,
             confirmParams: {
               return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
               payment_method_data: {
@@ -993,10 +1001,8 @@ export async function mountUniversalCheckout({
       const sdkUrl = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(resolvedConfig.paypalVenmo.clientId)}&currency=USD&enable-funding=venmo`;
       const paypal = await loadExternalScript(sdkUrl, 'paypal');
       if (!paypal?.Buttons) return;
-      slot.innerHTML = '<div id="up-paypal-buttons"></div>';
-      state.paypalMounted = true;
-      selectPaymentMethod(state.selectedMethod || 'card');
-      paypal.Buttons({
+      slot.innerHTML = '<div id="up-paypal-btn-slot" data-up-paypal-slot="paypal"></div><div id="up-venmo-btn-slot" data-up-paypal-slot="venmo" hidden></div>';
+      const sharedPaypalConfig = {
         style: { layout: 'horizontal', shape: 'rect', height: 46 },
         createOrder: (_data, actions) => {
           if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
@@ -1027,7 +1033,32 @@ export async function mountUniversalCheckout({
           msgEl.className = 'up-form-msg is-error';
           msgEl.textContent = err?.message || 'PayPal / Venmo checkout could not be completed. Please try again.';
         }
-      }).render('#up-paypal-buttons');
+      };
+
+      const paypalButtons = paypal.FUNDING?.PAYPAL
+        ? paypal.Buttons({ ...sharedPaypalConfig, fundingSource: paypal.FUNDING.PAYPAL })
+        : paypal.Buttons(sharedPaypalConfig);
+      if (!paypalButtons.isEligible || paypalButtons.isEligible()) {
+        await paypalButtons.render('#up-paypal-btn-slot');
+        state.paypalMounted = true;
+      }
+
+      if (paypal.FUNDING?.VENMO) {
+        try {
+          const venmoButtons = paypal.Buttons({
+            ...sharedPaypalConfig,
+            fundingSource: paypal.FUNDING.VENMO
+          });
+          if (venmoButtons.isEligible && venmoButtons.isEligible()) {
+            await venmoButtons.render('#up-venmo-btn-slot');
+            state.venmoDirectMounted = true;
+          }
+        } catch {
+          state.venmoDirectMounted = false;
+        }
+      }
+
+      selectPaymentMethod(state.selectedMethod || 'card');
     } catch {
       // Keep Stripe Payment Element active without blocking checkout
     }
