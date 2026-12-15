@@ -1,4 +1,4 @@
-// Supabase Edge Function: create-payment-intent
+﻿// Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
 // Option A: Always uses capture_method=automatic (real captured charge, never an
@@ -416,7 +416,7 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-${guestEmail || 'anon'}-${saveCard ? 'save' : 'once'}-${customerId || 'nocust'}`
+  const idempotencyKey = `ovr2-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-${saveCard ? 'save' : 'once'}-${randomSuffix}`
     .slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
