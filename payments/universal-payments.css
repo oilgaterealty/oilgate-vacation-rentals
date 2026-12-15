@@ -135,6 +135,11 @@
   height: 26px;
 }
 
+.up-method-btn[data-method="paypal"] svg,
+.up-method-btn[data-method="venmo"] svg {
+  height: 24px;
+}
+
 .up-method-hint {
   margin: 0 0 14px;
   padding: 9px 12px;
@@ -153,7 +158,8 @@
   color: #7c4a00;
 }
 
-.up-express-wrap.is-highlighted {
+.up-express-wrap.is-highlighted,
+.up-paypal-slot.is-highlighted {
   padding: 12px;
   border-radius: 10px;
   border: 1.5px solid var(--navy, #012342);

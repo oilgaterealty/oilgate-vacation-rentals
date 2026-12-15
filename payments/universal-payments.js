@@ -19,7 +19,7 @@ import {
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
   buildLodgifyFallbackUrl
-} from './payments-core.js?v=20261215pay4';
+} from './payments-core.js?v=20261215pay5';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -170,7 +170,7 @@ function renderMethodButtons(wallets) {
       id: 'paypal',
       ariaLabel: 'Pay with PayPal',
       svg:
-        '<svg class="up-brand-paypal" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
+        '<svg class="up-brand-paypal" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">' +
         '<path fill="#003087" d="M7.7 19.6H4.9c-.4 0-.7-.4-.6-.8L6.5 4.9c.1-.6.6-1.1 1.2-1.1h5.8c2.6 0 4.3 1.3 3.9 3.9-.5 3.1-2.5 4.7-5.5 4.7H9.6l-.9 6.3c-.1.5-.5.9-1 .9z"/>' +
         '<path fill="#0079C1" d="M10.4 20.5H8.1c-.4 0-.6-.3-.6-.7l1.7-10.7c.1-.5.5-.9 1-.9h4.6c2.2 0 3.7 1.1 3.3 3.4-.4 2.7-2.2 4.1-4.8 4.1h-2l-.7 4.1c-.1.4-.4.7-.8.7z"/>' +
         '<path fill="#001C64" d="M9.6 12.4h2.3c2.4 0 4.1-1.1 4.9-3.1-.4-.7-1.2-1.1-2.4-1.1H10.2c-.5 0-.9.4-1 .9l-.5 3.3h.9z"/>' +
@@ -182,7 +182,7 @@ function renderMethodButtons(wallets) {
       id: 'venmo',
       ariaLabel: 'Pay with Venmo',
       svg:
-        '<svg class="up-brand-venmo" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
+        '<svg class="up-brand-venmo" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">' +
         '<rect width="24" height="24" rx="5.5" fill="#008CFF"/>' +
         '<path fill="#FFFFFF" d="M16.9 6.2c.5.8.7 1.7.7 2.8 0 3.5-3 8-5.4 11.2H8.1L6.5 6.8l3.6-.3.9 7.6c.9-1.5 2.1-4 2.1-5.6 0-.9-.2-1.5-.4-2l4.2-.3z"/>' +
         '</svg>'
@@ -537,6 +537,7 @@ export async function mountUniversalCheckout({
   const paymentSectionEl = root.querySelector('[data-up-payment-section]');
   const expressWrapEl = root.querySelector('[data-up-express-wrap]');
   const paymentMountEl = root.querySelector('#up-payment-element');
+  const paypalSlotEl = root.querySelector('#up-paypal-venmo-slot');
 
   const todayIso = new Date().toISOString().slice(0, 10);
   if (arrivalInput) arrivalInput.min = todayIso;
@@ -585,9 +586,11 @@ export async function mountUniversalCheckout({
     const isCard = method === 'visa' || method === 'mastercard' || method === 'amex';
     const isExpressWallet = method === 'apple-pay' || method === 'google-pay';
     const isCashApp = method === 'cashapp';
+    const isPaypalVenmo = method === 'paypal' || method === 'venmo';
     const label = METHOD_DISPLAY_NAMES[method] || method;
 
     if (expressWrapEl) expressWrapEl.classList.remove('is-highlighted');
+    if (paypalSlotEl) paypalSlotEl.classList.remove('is-highlighted');
     if (paymentMountEl) {
       paymentMountEl.classList.remove('is-highlighted', 'is-collapsed');
     }
@@ -630,6 +633,18 @@ export async function mountUniversalCheckout({
       if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
       setMethodHint('Cash App selected ? choose Cash App Pay below and tap Confirm & Pay.', false);
       try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
+      return;
+    }
+
+    if (isPaypalVenmo) {
+      if (paypalSlotEl && !paypalSlotEl.hidden) {
+        paypalSlotEl.classList.add('is-highlighted');
+        if (paymentMountEl) paymentMountEl.classList.add('is-collapsed');
+        setMethodHint(`${label} selected ? tap the ${label} button below to complete checkout.`, false);
+        paypalSlotEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else {
+        setMethodHint(`${label} checkout is loading ? tap the ${label} button below when ready.`, false);
+      }
       return;
     }
 
@@ -922,14 +937,32 @@ export async function mountUniversalCheckout({
         style: { layout: 'horizontal', shape: 'rect', height: 46 },
         createOrder: (_data, actions) => {
           if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
+          const latestQuote = renderQuote();
+          if (!latestQuote?.ok) return Promise.reject(new Error(latestQuote?.error || 'Invalid stay selection.'));
           return actions.order.create({
             purchase_units: [{
               description: isDepositOnly
-                ? `Refundable security deposit - ${quote.property.name} (${quote.lodgifyReservationId})`
-                : `${quote.property.name} (${quote.arrival} to ${quote.departure})`,
-              amount: { currency_code: 'USD', value: (quote.totalCents / 100).toFixed(2) }
+                ? `Refundable security deposit - ${latestQuote.property.name} (${latestQuote.lodgifyReservationId})`
+                : `${latestQuote.property.name} (${latestQuote.arrival} to ${latestQuote.departure})`,
+              amount: { currency_code: 'USD', value: (latestQuote.totalCents / 100).toFixed(2) }
             }]
           });
+        },
+        onApprove: async (_data, actions) => {
+          const details = await actions.order.capture();
+          const orderId = details?.id || 'confirmed';
+          returnStatusEl.hidden = false;
+          returnStatusEl.className = 'up-status-banner is-success';
+          returnStatusEl.textContent = isDepositOnly
+            ? `Refundable security deposit received via PayPal/Venmo (${orderId}). Check your email for confirmation.`
+            : `Payment and refundable security deposit received via PayPal/Venmo (${orderId}). Check your email for arrival details.`;
+          msgEl.className = 'up-form-msg is-success';
+          msgEl.textContent = 'Payment captured cleanly.';
+          returnStatusEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        },
+        onError: (err) => {
+          msgEl.className = 'up-form-msg is-error';
+          msgEl.textContent = err?.message || 'PayPal / Venmo checkout could not be completed. Please try again.';
         }
       }).render('#up-paypal-buttons');
     } catch {

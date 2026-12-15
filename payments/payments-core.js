@@ -891,13 +891,17 @@ export function validatePaymentsConfig(config = {}) {
   }
 
   const paypalClientId = typeof config?.paypalVenmo?.clientId === 'string' ? config.paypalVenmo.clientId.trim() : '';
+  const cashAppEnabled = config?.wallets?.cashAppPay !== false && config?.wallets?.cashapp !== false;
+  const venmoEnabled = config?.wallets?.venmo !== false && Boolean(config?.paypalVenmo?.enabled && paypalClientId);
   const wallets = {
     cards: config?.wallets?.cards !== false,
     applePay: config?.wallets?.applePay !== false,
     googlePay: config?.wallets?.googlePay !== false,
-    cashAppPay: config?.wallets?.cashAppPay !== false,
+    cashAppPay: cashAppEnabled,
+    cashapp: cashAppEnabled,
     paypal: config?.wallets?.paypal === true || Boolean(config?.paypalVenmo?.enabled && paypalClientId),
-    venmoReady: Boolean(config?.paypalVenmo?.enabled && paypalClientId)
+    venmo: venmoEnabled,
+    venmoReady: venmoEnabled
   };
 
   const readyForStripe = errors.length === 0 && Boolean(pk) && Boolean(endpoint);
@@ -985,7 +989,7 @@ export function buildPaymentElementOptions({
   if (wallets.applePay !== false) order.push('apple_pay');
   if (wallets.googlePay !== false) order.push('google_pay');
   if (wallets.cards !== false) order.push('card');
-  if (wallets.cashAppPay !== false) order.push('cashapp');
+  if (wallets.cashAppPay !== false && wallets.cashapp !== false) order.push('cashapp');
   if (wallets.paypal !== false) order.push('paypal');
   order.push('link');
 

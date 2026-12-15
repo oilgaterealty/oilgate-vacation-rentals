@@ -260,21 +260,30 @@ test('13. Checkout payment method pills use real full-color official brand marks
   assert.ok(upCss.includes('.up-method-btn') && upCss.includes('background: #ffffff'), '.up-method-btn must use crisp white surface so full-color brand logos pop');
 });
 
-test('14. Unlive Venmo/PayPal badges hidden when paypalVenmo.enabled is false + Save Card & Oilgate ID wired', async () => {
+test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + Save Card & Oilgate ID wired', async () => {
   const { validatePaymentsConfig } = await import('../payments/payments-core.js');
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
-  assert.equal(cfg.paypalVenmo.enabled, false);
+  assert.equal(cfg.paypalVenmo.enabled, true, 'Live PayPal/Venmo must be enabled');
+  assert.ok(typeof cfg.paypalVenmo.clientId === 'string' && cfg.paypalVenmo.clientId.trim().length > 20, 'Live PayPal Client ID must be populated');
+  assert.equal(cfg.wallets.cashapp, false, 'Stripe-ineligible Cash App Pay must be false');
+  assert.equal(cfg.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must be false');
+  assert.equal(cfg.wallets.paypal, true, 'PayPal wallet must be enabled');
+  assert.equal(cfg.wallets.venmo, true, 'Venmo wallet must be enabled');
+
   const res = validatePaymentsConfig(cfg);
-  assert.equal(res.capabilities.wallets.venmoReady, false, 'Unlive Venmo badge must stay hidden when paypalVenmo.enabled is false');
-  assert.equal(res.capabilities.wallets.paypal, false, 'Unlive PayPal badge must stay hidden when not active');
+  assert.equal(res.valid, true);
+  assert.equal(res.capabilities.paypalSdkReady, true, 'PayPal SDK capability must be ready');
   assert.equal(res.capabilities.wallets.cards, true);
   assert.equal(res.capabilities.wallets.applePay, true);
   assert.equal(res.capabilities.wallets.googlePay, true);
-  assert.equal(res.capabilities.wallets.cashAppPay, true);
+  assert.equal(res.capabilities.wallets.paypal, true, 'Live PayPal button must be enabled');
+  assert.equal(res.capabilities.wallets.venmo, true, 'Live Venmo button must be enabled');
+  assert.equal(res.capabilities.wallets.venmoReady, true, 'Live Venmo button must be enabled');
+  assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215pay4'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215pay4'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215pay5'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215pay5'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -323,16 +332,18 @@ test('16. Checkout DOM order puts Stay Review FIRST, Guest Details second, Payme
   assert.ok(payBtnIdx > methodGridIdx, 'Confirm & Pay button must appear LAST after Payment method');
 });
 
-test('17. Interactive logo-only payment buttons (separate Visa, Mastercard, Amex, Apple Pay, Google Pay, Cash App) + cache-busters', () => {
+test('17. Interactive logo-only payment buttons (Visa, Mastercard, Amex, Apple Pay, Google Pay, PayPal, Venmo - Cash App hidden) + cache-busters', () => {
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   const fn = upJs.match(/function renderMethodButtons\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
-  for (const id of ['visa', 'mastercard', 'amex', 'apple-pay', 'google-pay', 'cashapp']) {
+  for (const id of ['visa', 'mastercard', 'amex', 'apple-pay', 'google-pay', 'paypal', 'venmo']) {
     assert.ok(fn.includes(`id: '${id}'`), `renderMethodButtons must include separate ${id} button`);
   }
+  assert.ok(fn.includes('if (wallets.cashAppPay)'), 'Cash App button must remain gated behind wallets.cashAppPay');
   assert.ok(fn.includes('<button type="button" class="up-method-btn"'), 'Payment methods must render interactive <button> elements');
   assert.equal(fn.includes('>Cards<'), false, 'Logo-only buttons must not render redundant "Cards" text');
   assert.equal(fn.includes('>Cash App Pay<'), false, 'Logo-only buttons must not render redundant "Cash App Pay" text');
   assert.ok(upJs.includes('selectPaymentMethod'), 'universal-payments.js must wire interactive selectPaymentMethod handler');
+  assert.ok(upJs.includes('enable-funding=venmo'), 'universal-payments.js must load PayPal SDK with enable-funding=venmo');
 
   for (const rel of [
     'index.html',
@@ -343,7 +354,7 @@ test('17. Interactive logo-only payment buttons (separate Visa, Mastercard, Amex
     'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261215pay4'), `${rel} must cache-bust og-account.css?v=20261215pay4`);
-    assert.ok(html.includes('og-account.js?v=20261215pay4'), `${rel} must cache-bust og-account.js?v=20261215pay4`);
+    assert.ok(html.includes('og-account.css?v=20261215pay5'), `${rel} must cache-bust og-account.css?v=20261215pay5`);
+    assert.ok(html.includes('og-account.js?v=20261215pay5'), `${rel} must cache-bust og-account.js?v=20261215pay5`);
   }
 });
