@@ -551,7 +551,8 @@ export function buildPaymentIntentPayload({
   termsAccepted = false,
   depositAmountCents = DEFAULT_DEPOSIT_CENTS,
   lodgifyReservationId = '',
-  channelSource = 'direct'
+  channelSource = 'direct',
+  saveCard = false
 } = {}) {
   const mode = CHECKOUT_MODES.includes(checkoutMode) ? checkoutMode : 'stay_with_deposit';
   const cleanChannel = CHANNEL_SOURCES.includes(channelSource)
@@ -589,6 +590,7 @@ export function buildPaymentIntentPayload({
     guestEmail: String(guestEmail || '').trim(),
     guestPhone: String(guestPhone || '').trim(),
     termsAccepted: Boolean(termsAccepted),
+    saveCard: Boolean(saveCard),
     depositAmountCents: resolvedDepositCents,
     lodgifyReservationId: cleanReservation,
     channelSource: cleanChannel,
@@ -894,8 +896,8 @@ export function validatePaymentsConfig(config = {}) {
     applePay: config?.wallets?.applePay !== false,
     googlePay: config?.wallets?.googlePay !== false,
     cashAppPay: config?.wallets?.cashAppPay !== false,
-    paypal: config?.wallets?.paypal !== false,
-    venmoReady: Boolean(paypalClientId) || config?.wallets?.venmo === 'ready_via_paypal_sdk'
+    paypal: config?.wallets?.paypal === true || Boolean(config?.paypalVenmo?.enabled && paypalClientId),
+    venmoReady: Boolean(config?.paypalVenmo?.enabled && paypalClientId)
   };
 
   const readyForStripe = errors.length === 0 && Boolean(pk) && Boolean(endpoint);

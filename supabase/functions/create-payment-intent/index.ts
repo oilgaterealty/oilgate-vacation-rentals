@@ -481,9 +481,6 @@ Deno.serve(async (req: Request) => {
           currency: 'usd',
           stripe_payment_intent_id: stripeJson.id,
           stripe_mode: stripeMode,
-    stripeCustomerId: customerId,
-    customerSessionClientSecret,
-    saveCardEnabled: Boolean(saveCard && customerId),
           payment_status: 'pending_payment'
         })
       });
@@ -543,6 +540,9 @@ Deno.serve(async (req: Request) => {
     autoRefundAt,
     autoRefundDelayHours: depositAmountCents > 0 ? autoRefundDelayHours : null,
     mode: stripeMode,
+    stripeCustomerId: customerId,
+    customerSessionClientSecret,
+    saveCardEnabled: Boolean(saveCard && customerId),
     quote: {
       nights,
       nightlyRateCents: checkoutMode === 'security_deposit_only' ? 0 : prop.nightlyCents,
