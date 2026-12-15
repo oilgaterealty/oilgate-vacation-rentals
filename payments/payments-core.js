@@ -1037,7 +1037,7 @@ export function buildExpressCheckoutOptions({
     layout: {
       maxColumns: targetWallet ? 1 : 2,
       maxRows: targetWallet ? 1 : 2,
-      overflow: targetWallet ? 'never' : 'auto'
+      overflow: 'auto'
     }
   };
   if (targetWallet === 'google-pay') {
