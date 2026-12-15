@@ -628,8 +628,8 @@ test('Option A schema, stay-tied auto-refund migration, Edge Functions, and cron
   assert.match(webhookFn, /stripe_refund_id/);
 
   const uiJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
-  assert.equal(/after checkout inspection/i.test(uiJs), false);
-  assert.match(uiJs, /automatically refunded/i);
+  assert.match(uiJs, /released after checkout inspection/i);
+  assert.equal(/48\s*hours/i.test(uiJs), false);
 });
 
 test('repo hygiene: .nojekyll exists, zero Netlify/Vercel configs, zero secrets, zero internal jargon in UI', () => {

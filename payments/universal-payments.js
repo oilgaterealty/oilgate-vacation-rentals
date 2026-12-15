@@ -1,13 +1,9 @@
 /**
- * Oilgate Universal Online Payments — Browser Adapter
+ * Oilgate Universal Online Payments ? Browser Adapter
  *
- * Mounts Stripe Express Checkout Element + Stripe Payment Element (Cards, Apple Pay,
- * Google Pay, Cash App Pay, PayPal) plus PayPal/Venmo SDK readiness and a safe
- * Test-Mode Preview when live/test Stripe keys are not yet connected.
- *
- * Supports:
- * - Direct stay + collected refundable security deposit (stay_with_deposit)
- * - Standalone refundable security deposit links for partner/channel reservations (?mode=deposit&reservation=...)
+ * Mounts Stay Review first, followed by Guest Details, interactive logo-only
+ * Payment Method selector + Stripe Express Checkout & Payment Element, and
+ * Confirm & Pay last at the bottom.
  */
 
 import {
@@ -23,17 +19,30 @@ import {
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
   buildLodgifyFallbackUrl
-} from './payments-core.js?v=20261215ogid1';
+} from './payments-core.js?v=20261215pay4';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
 
+const DEPOSIT_POLICY_NOTE =
+  'Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days).';
+
 const CHANNEL_LABELS = Object.freeze({
-  direct: 'Direct booking',
   lodgify: 'Lodgify',
   airbnb: 'Airbnb',
   vrbo: 'Vrbo',
   booking_com: 'Booking.com'
+});
+
+const METHOD_DISPLAY_NAMES = Object.freeze({
+  visa: 'Visa',
+  mastercard: 'Mastercard',
+  amex: 'American Express',
+  'apple-pay': 'Apple Pay',
+  'google-pay': 'Google Pay',
+  cashapp: 'Cash App',
+  paypal: 'PayPal',
+  venmo: 'Venmo'
 });
 
 function loadExternalScript(src, cacheRef) {
@@ -87,60 +96,81 @@ function defaultDates() {
   };
 }
 
-function renderMethodBadges(wallets) {
+function renderMethodButtons(wallets) {
   const items = [];
   if (wallets.cards) {
     items.push({
-      id: 'card',
-      labelHtml: '<span>Cards</span>',
+      id: 'visa',
+      ariaLabel: 'Pay with Visa',
       svg:
-        '<span class="up-card-brands" aria-hidden="true">' +
-        '<svg class="up-brand-visa" viewBox="0 0 38 24" width="32" height="20"><rect x="0.5" y="0.5" width="37" height="23" rx="3.5" fill="#FFFFFF" stroke="#D1D5DB"/><text x="19" y="16" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-weight="800" font-style="italic" font-size="11.5" letter-spacing="-0.4" fill="#1A1F71">VISA</text></svg>' +
-        '<svg class="up-brand-mc" viewBox="0 0 38 24" width="32" height="20"><rect x="0.5" y="0.5" width="37" height="23" rx="3.5" fill="#FFFFFF" stroke="#D1D5DB"/><circle cx="15" cy="12" r="6.5" fill="#EB001B"/><circle cx="23" cy="12" r="6.5" fill="#F79E1B"/><path d="M19 6.9a6.5 6.5 0 0 0 0 10.2 6.5 6.5 0 0 0 0-10.2z" fill="#FF5F00"/></svg>' +
-        '<svg class="up-brand-amex" viewBox="0 0 38 24" width="32" height="20"><rect width="38" height="24" rx="4" fill="#2E77BC"/><text x="19" y="15.2" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-weight="800" font-size="8.6" letter-spacing="0.2" fill="#FFFFFF">AMEX</text></svg>' +
-        '</span>'
+        '<svg class="up-brand-visa" viewBox="0 0 54 22" width="54" height="22" aria-hidden="true">' +
+        '<text x="27" y="17.5" text-anchor="middle" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="800" font-style="italic" font-size="18" letter-spacing="-0.6" fill="#1A1F71">VISA</text>' +
+        '</svg>'
+    });
+    items.push({
+      id: 'mastercard',
+      ariaLabel: 'Pay with Mastercard',
+      svg:
+        '<svg class="up-brand-mc" viewBox="0 0 38 24" width="38" height="24" aria-hidden="true">' +
+        '<circle cx="14" cy="12" r="8.5" fill="#EB001B"/>' +
+        '<circle cx="24" cy="12" r="8.5" fill="#F79E1B"/>' +
+        '<path d="M19 5.3a8.5 8.5 0 0 0 0 13.4 8.5 8.5 0 0 0 0-13.4z" fill="#FF5F00"/>' +
+        '</svg>'
+    });
+    items.push({
+      id: 'amex',
+      ariaLabel: 'Pay with American Express',
+      svg:
+        '<svg class="up-brand-amex" viewBox="0 0 46 24" width="46" height="24" aria-hidden="true">' +
+        '<rect width="46" height="24" rx="4" fill="#2E77BC"/>' +
+        '<text x="23" y="15.6" text-anchor="middle" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="800" font-size="9.8" letter-spacing="0.35" fill="#FFFFFF">AMEX</text>' +
+        '</svg>'
     });
   }
   if (wallets.applePay) {
     items.push({
       id: 'apple-pay',
-      labelHtml: '<span class="up-brand-wordmark up-brand-apple">Pay</span>',
+      ariaLabel: 'Pay with Apple Pay',
       svg:
-        '<svg class="up-brand-icon" viewBox="0 0 20 24" width="17" height="20" aria-hidden="true">' +
-        '<path fill="#000000" d="M15.1 12.7c0-2.1 1.7-3.1 1.8-3.2-1-1.4-2.5-1.6-3-1.7-1.3-.1-2.5.8-3.2.8-.7 0-1.7-.7-2.8-.7-1.4 0-2.8.8-3.5 2.1-1.5 2.6-.4 6.4 1.1 8.5.7 1 1.6 2.2 2.7 2.1 1.1 0 1.5-.7 2.8-.7 1.3 0 1.7.7 2.8.7 1.2 0 1.9-1 2.6-2.1.8-1.2 1.2-2.4 1.2-2.4-.1 0-2.5-1-2.5-3.4zM13 6.3c.6-.7 1-1.7.9-2.8-.9 0-2 .6-2.6 1.3-.5.6-1 1.7-.9 2.7 1 .1 2-.5 2.6-1.2z"/>' +
+        '<svg class="up-brand-applepay" viewBox="0 0 56 24" width="56" height="24" aria-hidden="true">' +
+        '<path fill="#000000" d="M13.3 12.6c0-1.9 1.6-2.9 1.7-2.9-.9-1.3-2.3-1.5-2.8-1.5-1.2-.1-2.3.7-2.9.7-.6 0-1.5-.7-2.5-.7-1.3 0-2.5.8-3.2 2-1.4 2.4-.4 5.9 1 7.8.6.9 1.4 2 2.4 1.9 1 0 1.4-.6 2.5-.6 1.2 0 1.5.6 2.6.6 1.1 0 1.7-.9 2.4-1.9.7-1.1 1-2.2 1.1-2.2-.1 0-2.3-.9-2.3-3.2zM11.4 6.9c.5-.7.9-1.6.8-2.5-.8 0-1.8.5-2.4 1.2-.5.6-.9 1.5-.8 2.4.9.1 1.8-.4 2.4-1.1z"/>' +
+        '<text x="20.5" y="17.5" font-family="-apple-system,BlinkMacSystemFont,Inter,Helvetica,Arial,sans-serif" font-weight="600" font-size="14.5" letter-spacing="-0.3" fill="#000000">Pay</text>' +
         '</svg>'
     });
   }
   if (wallets.googlePay) {
     items.push({
       id: 'google-pay',
-      labelHtml: '<span class="up-brand-wordmark up-brand-gpay">Pay</span>',
+      ariaLabel: 'Pay with Google Pay',
       svg:
-        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">' +
+        '<svg class="up-brand-gpay" viewBox="0 0 58 24" width="58" height="24" aria-hidden="true">' +
+        '<g transform="translate(2 2) scale(0.8333)">' +
         '<path fill="#4285F4" d="M21.8 12.2c0-.7-.1-1.4-.2-2H12v3.9h5.5c-.2 1.3-1 2.4-2.1 3.1v2.6h3.4c2-1.8 3-4.5 3-7.6z"/>' +
         '<path fill="#34A853" d="M12 22c2.8 0 5.1-.9 6.8-2.5l-3.4-2.6c-.9.6-2.1 1-3.4 1-2.6 0-4.9-1.8-5.7-4.2H2.8v2.7C4.5 19.8 8 22 12 22z"/>' +
         '<path fill="#FBBC05" d="M6.3 13.7c-.2-.6-.3-1.2-.3-1.7s.1-1.2.3-1.7V7.6H2.8C2.1 9 1.7 10.4 1.7 12s.4 3 1.1 4.4l3.5-2.7z"/>' +
         '<path fill="#EA4335" d="M12 6.1c1.5 0 2.9.5 3.9 1.5l2.9-2.9C17.1 3.1 14.8 2 12 2 8 2 4.5 4.2 2.8 7.6l3.5 2.7C7.1 7.9 9.4 6.1 12 6.1z"/>' +
+        '</g>' +
+        '<text x="24.5" y="17.2" font-family="Inter,Roboto,Arial,sans-serif" font-weight="500" font-size="14" letter-spacing="-0.2" fill="#5F6368">Pay</text>' +
         '</svg>'
     });
   }
   if (wallets.cashAppPay) {
     items.push({
       id: 'cashapp',
-      labelHtml: '<span>Cash App Pay</span>',
+      ariaLabel: 'Pay with Cash App',
       svg:
-        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
-        '<rect width="24" height="24" rx="5.5" fill="#00D632"/>' +
-        '<path fill="#FFFFFF" d="M15.8 9.2c-.4-.9-1.3-1.6-2.6-1.8V6.1h-1.6v1.3c-1.8.2-3 1.2-3 2.7 0 1.4.9 2.2 2.8 2.6l.8.2c1.2.3 1.6.6 1.6 1.2 0 .7-.7 1.1-1.7 1.1-1.1 0-1.9-.5-2.3-1.3l-1.7.9c.5 1.2 1.6 2 3.2 2.2v1.3h1.6V17c2-.2 3.3-1.3 3.3-2.9 0-1.5-.9-2.3-2.9-2.8l-.8-.2c-1.1-.3-1.5-.6-1.5-1.1 0-.6.6-1 1.5-1 .9 0 1.5.4 1.9 1l1.4-.8z"/>' +
+        '<svg class="up-brand-cashapp" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">' +
+        '<rect width="32" height="32" rx="7.5" fill="#00D632"/>' +
+        '<path fill="#FFFFFF" d="M21.4 11.7l1.2-1.5c.2-.3.2-.7-.1-.9-.8-.6-1.8-1-2.9-1.2l.4-1.5c.1-.4-.1-.7-.5-.8l-1.5-.3c-.4-.1-.7.1-.8.5l-.4 1.5c-2.6.2-4.6 1.7-5 4-.4 2.2 1 3.7 3.6 4.6l1.3.4c1.4.4 2 .9 1.8 1.8-.2 1-1.2 1.5-2.7 1.4-1.3-.1-2.5-.6-3.4-1.4-.3-.2-.7-.2-.9.1l-1.2 1.5c-.2.3-.2.7.1.9 1 .9 2.3 1.5 3.8 1.7l-.4 1.5c-.1.4.1.7.5.8l1.5.3c.4.1.7-.1.8-.5l.4-1.5c2.9-.2 5-1.8 5.4-4.2.4-2.3-1-3.8-3.8-4.7l-1.2-.4c-1.3-.4-1.8-.9-1.7-1.6.2-.9 1.1-1.4 2.4-1.3 1.1.1 2 .5 2.7 1 .3.2.7.2.9-.1z"/>' +
         '</svg>'
     });
   }
   if (wallets.paypal) {
     items.push({
       id: 'paypal',
-      labelHtml: '<span class="up-brand-wordmark"><span style="color:#003087">Pay</span><span style="color:#0079C1">Pal</span></span>',
+      ariaLabel: 'Pay with PayPal',
       svg:
-        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">' +
+        '<svg class="up-brand-paypal" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
         '<path fill="#003087" d="M7.7 19.6H4.9c-.4 0-.7-.4-.6-.8L6.5 4.9c.1-.6.6-1.1 1.2-1.1h5.8c2.6 0 4.3 1.3 3.9 3.9-.5 3.1-2.5 4.7-5.5 4.7H9.6l-.9 6.3c-.1.5-.5.9-1 .9z"/>' +
         '<path fill="#0079C1" d="M10.4 20.5H8.1c-.4 0-.6-.3-.6-.7l1.7-10.7c.1-.5.5-.9 1-.9h4.6c2.2 0 3.7 1.1 3.3 3.4-.4 2.7-2.2 4.1-4.8 4.1h-2l-.7 4.1c-.1.4-.4.7-.8.7z"/>' +
         '<path fill="#001C64" d="M9.6 12.4h2.3c2.4 0 4.1-1.1 4.9-3.1-.4-.7-1.2-1.1-2.4-1.1H10.2c-.5 0-.9.4-1 .9l-.5 3.3h.9z"/>' +
@@ -150,9 +180,9 @@ function renderMethodBadges(wallets) {
   if (wallets.venmoReady) {
     items.push({
       id: 'venmo',
-      labelHtml: '<span class="up-brand-wordmark" style="color:#008CFF">Venmo</span>',
+      ariaLabel: 'Pay with Venmo',
       svg:
-        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
+        '<svg class="up-brand-venmo" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
         '<rect width="24" height="24" rx="5.5" fill="#008CFF"/>' +
         '<path fill="#FFFFFF" d="M16.9 6.2c.5.8.7 1.7.7 2.8 0 3.5-3 8-5.4 11.2H8.1L6.5 6.8l3.6-.3.9 7.6c.9-1.5 2.1-4 2.1-5.6 0-.9-.2-1.5-.4-2l4.2-.3z"/>' +
         '</svg>'
@@ -161,7 +191,7 @@ function renderMethodBadges(wallets) {
   return items
     .map(
       item =>
-        `<span class="up-badge" data-method="${item.id}">${item.svg}${item.labelHtml}</span>`
+        `<button type="button" class="up-method-btn" data-method="${item.id}" aria-label="${item.ariaLabel}" aria-pressed="false">${item.svg}</button>`
     )
     .join('');
 }
@@ -236,10 +266,13 @@ export async function mountUniversalCheckout({
     guestPhone: '',
     termsAccepted: false,
     saveCard: false,
+    selectedMethod: null,
+    expressAvailable: false,
     submitting: false,
     stripeReady: false,
     stripeInstance: null,
     elements: null,
+    paymentElement: null,
     activeBookingRef: null,
     activeDepositRef: null
   };
@@ -251,14 +284,13 @@ export async function mountUniversalCheckout({
     state.departure = addDaysIso(state.arrival, 3);
   }
 
-  // Update page hero copy cleanly when opening standalone deposit link
   const heroTitleEl = document.querySelector('[data-checkout-hero-title]');
   const heroLeadEl = document.querySelector('[data-checkout-hero-lead]');
   if (isDepositOnly) {
     if (heroTitleEl) heroTitleEl.textContent = 'Refundable security deposit';
     if (heroLeadEl) {
       heroLeadEl.textContent =
-        `Collected once for your full stay · Automatically refunded ${autoRefundDelayHours} hours after checkout · No cleaning fees, ever`;
+        'Refundable $100 security deposit released after checkout inspection ? No cleaning fees, ever';
     }
   }
 
@@ -309,12 +341,63 @@ export async function mountUniversalCheckout({
     ? 'Pay your refundable security deposit'
     : 'Complete your reservation';
   const panelLead = isDepositOnly
-    ? `Your deposit is tied to your stay dates (never an expiring temporary hold) and automatically refunded in full to your original payment method ${autoRefundDelayHours} hours after checkout with no action needed on clean stays.`
-    : 'Select your payment method below. Every Akron home includes free parking, smart lock entry, and no cleaning fees.';
+    ? DEPOSIT_POLICY_NOTE
+    : 'Enter your details and choose how you would like to pay.';
 
   root.innerHTML = `
     <div class="up-shell">
       <div class="up-grid">
+        <aside class="up-summary" data-up-stay-review aria-labelledby="up-summary-title">
+          <div class="up-summary-card">
+            <h2 id="up-summary-title" class="up-summary-heading">${isDepositOnly ? 'Deposit summary' : 'Review your stay'}</h2>
+            <div class="up-stay-hero">
+              <img data-up-prop-img src="../v4-preview/photos/u1/hero.webp" width="320" height="200" alt="Oakdale / Unit 1">
+              <div>
+                <strong data-up-prop-name>Oakdale / Unit 1</strong>
+                <span data-up-prop-meta>3 Bedrooms ? 3 Beds ? 1 Bathroom ? Up to 6 guests</span>
+              </div>
+            </div>
+
+            <div class="up-stay-controls">
+              <div class="up-field">
+                <label for="up-stay-select">Home</label>
+                <select id="up-stay-select" name="stay">${propertyOptionsHtml}</select>
+              </div>
+              <div data-up-stay-dates-wrap>
+                <div class="up-fields-two">
+                  <div class="up-field">
+                    <label for="up-arrival">Check in</label>
+                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+                  </div>
+                  <div class="up-field">
+                    <label for="up-departure">Check out</label>
+                    <input id="up-departure" name="departure" type="date" required value="${escapeHtml(state.departure)}">
+                    <p class="up-field-error" id="up-err-departure" hidden></p>
+                  </div>
+                </div>
+                <div class="up-field" data-up-guests-wrap ${isDepositOnly ? 'hidden' : ''}>
+                  <label for="up-guests">Guests</label>
+                  <select id="up-guests" name="guests">${guestOptionsHtml}</select>
+                </div>
+              </div>
+            </div>
+
+            <dl class="up-breakdown" data-up-breakdown>
+              <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
+              <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
+              <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
+              <div data-up-deposit-row ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
+                <dt>Refundable security deposit</dt>
+                <dd data-up-deposit>$100.00</dd>
+              </div>
+              <div class="up-total-row"><dt>Total due today (USD)</dt><dd data-up-total>$0.00</dd></div>
+            </dl>
+
+            <p class="up-deposit-note" data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>${DEPOSIT_POLICY_NOTE}</p>
+            <p class="up-summary-note">Check-in 3:00 PM ? Check-out 11:00 AM ? Door code sent at 2:45 PM.</p>
+          </div>
+        </aside>
+
         <section class="up-panel" aria-labelledby="up-checkout-title">
           <div class="up-panel-head">
             <h2 id="up-checkout-title" class="up-title">${escapeHtml(panelTitle)}</h2>
@@ -322,14 +405,10 @@ export async function mountUniversalCheckout({
           </div>
           <p class="up-lead">${escapeHtml(panelLead)}</p>
 
-          <div class="up-badges" aria-label="Supported payment methods">
-            ${renderMethodBadges(validation.capabilities.wallets)}
-          </div>
-
           <div class="up-status-banner" data-up-return-status hidden role="status" aria-live="polite"></div>
 
           <form class="up-form" data-up-form novalidate>
-            <div class="up-section">
+            <div class="up-section" data-up-guest-section>
               <h3 class="up-section-title">1. Guest details</h3>
               <div class="up-ogid-bar" data-up-ogid-bar>
                 <span data-up-ogid-status>Have an Oilgate ID? Sign in to pre-fill details &amp; save your card.</span>
@@ -345,7 +424,7 @@ export async function mountUniversalCheckout({
                   <p class="up-field-error" id="up-err-reservation" hidden></p>
                 </div>
                 <div class="up-field">
-                  <label for="up-channel-source">Booking channel</label>
+                  <label for="up-channel-source">Booking source</label>
                   <select id="up-channel-source" name="channelSource">${channelOptionsHtml}</select>
                 </div>
               </div>
@@ -370,8 +449,14 @@ export async function mountUniversalCheckout({
               </div>
             </div>
 
-            <div class="up-section">
+            <div class="up-section" id="up-payment-section" data-up-payment-section>
               <h3 class="up-section-title">2. Payment method</h3>
+
+              <div class="up-method-grid" data-up-method-grid role="group" aria-label="Choose payment method">
+                ${renderMethodButtons(validation.capabilities.wallets)}
+              </div>
+              <p class="up-method-hint" data-up-method-hint hidden role="status" aria-live="polite"></p>
+
               <div data-up-stripe-area hidden>
                 <div class="up-express-wrap" data-up-express-wrap hidden>
                   <div id="up-express-checkout"></div>
@@ -410,7 +495,7 @@ export async function mountUniversalCheckout({
             <div class="up-terms-row">
               <label class="up-checkbox">
                 <input type="checkbox" id="up-terms" name="termsAccepted" required>
-                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM – 10 AM) and refundable security deposit terms.</span>
+                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM ? 10 AM) and refundable security deposit terms.</span>
               </label>
               <p class="up-field-error" id="up-err-terms" hidden></p>
             </div>
@@ -424,78 +509,6 @@ export async function mountUniversalCheckout({
             </div>
           </form>
         </section>
-
-        <aside class="up-summary" aria-labelledby="up-summary-title">
-          <div class="up-summary-card">
-            <h2 id="up-summary-title" class="up-summary-heading">${isDepositOnly ? 'Deposit summary' : 'Your stay summary'}</h2>
-            <div class="up-stay-hero">
-              <img data-up-prop-img src="../v4-preview/photos/u1/hero.webp" width="320" height="200" alt="Oakdale / Unit 1">
-              <div>
-                <strong data-up-prop-name>Oakdale / Unit 1</strong>
-                <span data-up-prop-meta>3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests</span>
-              </div>
-            </div>
-
-            <div class="up-stay-controls">
-              <div class="up-field">
-                <label for="up-stay-select">Home</label>
-                <select id="up-stay-select" name="stay">${propertyOptionsHtml}</select>
-              </div>
-              <div data-up-stay-dates-wrap>
-                <div class="up-fields-two">
-                  <div class="up-field">
-                    <label for="up-arrival">Check in</label>
-                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
-                  </div>
-                  <div class="up-field">
-                    <label for="up-departure">Check out</label>
-                    <input id="up-departure" name="departure" type="date" required value="${escapeHtml(state.departure)}">
-                    <p class="up-field-error" id="up-err-departure" hidden></p>
-                  </div>
-                </div>
-                <div class="up-field" data-up-guests-wrap ${isDepositOnly ? 'hidden' : ''}>
-                  <label for="up-guests">Guests</label>
-                  <select id="up-guests" name="guests">${guestOptionsHtml}</select>
-                </div>
-              </div>
-              <div class="up-reservation-meta" data-up-reservation-meta ${isDepositOnly ? '' : 'hidden'}>
-                <div class="up-res-row">
-                  <span>Reservation</span>
-                  <strong data-up-res-label>${escapeHtml(state.lodgifyReservationId || 'Enter ID')}</strong>
-                </div>
-                <div class="up-res-row">
-                  <span>Channel</span>
-                  <strong data-up-channel-label>${escapeHtml(CHANNEL_LABELS[state.channelSource] || state.channelSource)}</strong>
-                </div>
-              </div>
-            </div>
-
-            <dl class="up-breakdown" data-up-breakdown>
-              <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
-              <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
-              <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
-              <div data-up-deposit-row ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
-                <dt>Refundable security deposit</dt>
-                <dd data-up-deposit>$100.00</dd>
-              </div>
-              <div class="up-total-row"><dt>Total due today (USD)</dt><dd data-up-total>$0.00</dd></div>
-            </dl>
-
-            <div class="up-deposit-card" data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
-              <p class="up-deposit-card-title">Automatic refund ${autoRefundDelayHours} hours after checkout</p>
-              <p class="up-deposit-card-copy">
-                Collected once with checkout — never a 5-day card hold that expires mid-stay — and automatically refunded in full to your original payment method ${autoRefundDelayHours} hours after checkout with zero steps needed on clean stays.
-              </p>
-              <p class="up-deposit-card-copy" data-up-auto-refund-date style="margin-top:6px;font-weight:600;"></p>
-            </div>
-
-            <p class="up-summary-note">Door code arrives at 2:45 PM on check-in day. Check-in 3:00 PM · Check-out 11:00 AM.</p>
-            <p class="up-summary-alt">
-              Prefer our partner booking portal?
-              <a data-up-fallback-link-alt href="${escapeHtml(buildLodgifyFallbackUrl(state))}" target="_blank" rel="noopener noreferrer">Open partner checkout</a>
-            </p>
-          </div>
-        </aside>
       </div>
     </div>
   `;
@@ -519,6 +532,11 @@ export async function mountUniversalCheckout({
   const previewBtn = root.querySelector('[data-up-preview-submit]');
   const payBtn = root.querySelector('[data-up-pay-btn]');
   const btnTotal = root.querySelector('[data-up-btn-total]');
+  const methodGrid = root.querySelector('[data-up-method-grid]');
+  const methodHintEl = root.querySelector('[data-up-method-hint]');
+  const paymentSectionEl = root.querySelector('[data-up-payment-section]');
+  const expressWrapEl = root.querySelector('[data-up-express-wrap]');
+  const paymentMountEl = root.querySelector('#up-payment-element');
 
   const todayIso = new Date().toISOString().slice(0, 10);
   if (arrivalInput) arrivalInput.min = todayIso;
@@ -540,6 +558,93 @@ export async function mountUniversalCheckout({
     }
   };
 
+  const setMethodHint = (text, isWarn = false) => {
+    if (!methodHintEl) return;
+    if (!text) {
+      methodHintEl.textContent = '';
+      methodHintEl.hidden = true;
+      methodHintEl.classList.remove('is-warn');
+      return;
+    }
+    methodHintEl.textContent = text;
+    methodHintEl.hidden = false;
+    methodHintEl.classList.toggle('is-warn', Boolean(isWarn));
+  };
+
+  const selectPaymentMethod = (method) => {
+    state.selectedMethod = method;
+    if (methodGrid) methodGrid.setAttribute('data-selected-method', method);
+    if (paymentSectionEl) paymentSectionEl.setAttribute('data-selected-method', method);
+
+    root.querySelectorAll('.up-method-btn').forEach(btn => {
+      const active = btn.getAttribute('data-method') === method;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    const isCard = method === 'visa' || method === 'mastercard' || method === 'amex';
+    const isExpressWallet = method === 'apple-pay' || method === 'google-pay';
+    const isCashApp = method === 'cashapp';
+    const label = METHOD_DISPLAY_NAMES[method] || method;
+
+    if (expressWrapEl) expressWrapEl.classList.remove('is-highlighted');
+    if (paymentMountEl) {
+      paymentMountEl.classList.remove('is-highlighted', 'is-collapsed');
+    }
+
+    if (isCard) {
+      if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
+      setMethodHint(`${label} selected ? enter your card details below.`, false);
+      try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
+      return;
+    }
+
+    const nameVal = nameInput?.value?.trim() || '';
+    const emailVal = emailInput?.value?.trim() || '';
+    const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal);
+    if (nameVal.length < 2 || !emailOk) {
+      const missingField = nameVal.length < 2 ? nameInput : emailInput;
+      setMethodHint(`Enter your name and email above to continue with ${label}.`, true);
+      if (missingField) {
+        missingField.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        missingField.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (isExpressWallet) {
+      if (state.expressAvailable && expressWrapEl && !expressWrapEl.hidden) {
+        expressWrapEl.classList.add('is-highlighted');
+        if (paymentMountEl) paymentMountEl.classList.add('is-collapsed');
+        setMethodHint(`${label} selected ? tap the express button below to pay.`, false);
+        expressWrapEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else {
+        if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
+        setMethodHint(`${label} selected ? choose ${label} below or continue with your card.`, false);
+        try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
+      }
+      return;
+    }
+
+    if (isCashApp) {
+      if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
+      setMethodHint('Cash App selected ? choose Cash App Pay below and tap Confirm & Pay.', false);
+      try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
+      return;
+    }
+
+    setMethodHint(`${label} selected.`, false);
+  };
+
+  if (methodGrid) {
+    methodGrid.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.up-method-btn');
+      if (!btn) return;
+      const method = btn.getAttribute('data-method');
+      if (method) selectPaymentMethod(method);
+    });
+  }
+
   const syncFallbackLinks = () => {
     const href = buildLodgifyFallbackUrl({
       propertyId: state.propertyId,
@@ -547,7 +652,7 @@ export async function mountUniversalCheckout({
       departure: state.departure,
       guests: state.guests
     });
-    root.querySelectorAll('[data-up-fallback-link], [data-up-fallback-link-alt]').forEach(a => {
+    root.querySelectorAll('[data-up-fallback-link]').forEach(a => {
       a.href = href;
     });
   };
@@ -563,21 +668,16 @@ export async function mountUniversalCheckout({
       root.querySelector('[data-up-prop-meta]').textContent = prop.subtitle;
     }
 
-    const resLabel = root.querySelector('[data-up-res-label]');
-    const channelLabel = root.querySelector('[data-up-channel-label]');
-    if (resLabel) resLabel.textContent = state.lodgifyReservationId || 'Enter ID';
-    if (channelLabel) channelLabel.textContent = CHANNEL_LABELS[state.channelSource] || state.channelSource;
-
     syncFallbackLinks();
 
     if (!quote.ok) {
       if (!isDepositOnly) {
         root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
-        root.querySelector('[data-up-subtotal]').textContent = '—';
-        root.querySelector('[data-up-tax]').textContent = '—';
+        root.querySelector('[data-up-subtotal]').textContent = '?';
+        root.querySelector('[data-up-tax]').textContent = '?';
       }
-      root.querySelector('[data-up-deposit]').textContent = '—';
-      root.querySelector('[data-up-total]').textContent = '—';
+      root.querySelector('[data-up-deposit]').textContent = '?';
+      root.querySelector('[data-up-total]').textContent = '?';
       if (btnTotal) btnTotal.textContent = '';
       if (!isDepositOnly || state.lodgifyReservationId) {
         msgEl.className = 'up-form-msg is-error';
@@ -592,30 +692,16 @@ export async function mountUniversalCheckout({
     }
 
     if (!isDepositOnly) {
-      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} × ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
+      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} ? ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
       root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
       root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
     }
 
     const depositRow = root.querySelector('[data-up-deposit-row]');
     const depositCard = root.querySelector('[data-up-deposit-card]');
-    const autoRefundDateEl = root.querySelector('[data-up-auto-refund-date]');
     const showDeposit = (quote.depositAmountCents || 0) > 0;
     if (depositRow) depositRow.hidden = !showDeposit;
     if (depositCard) depositCard.hidden = !showDeposit;
-    if (autoRefundDateEl) {
-      if (showDeposit && quote.autoRefundAt) {
-        const formattedRefundDate = new Intl.DateTimeFormat('en-US', {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-          timeZone: 'UTC'
-        }).format(new Date(quote.autoRefundAt));
-        autoRefundDateEl.textContent = `Scheduled automatic refund: ${formattedRefundDate}`;
-      } else {
-        autoRefundDateEl.textContent = '';
-      }
-    }
     root.querySelector('[data-up-deposit]').textContent = quote.formatted.securityDeposit || '$0.00';
     root.querySelector('[data-up-total]').textContent = quote.formatted.total;
     if (btnTotal) btnTotal.textContent = quote.formatted.total;
@@ -692,14 +778,13 @@ export async function mountUniversalCheckout({
     stripeSubmitRow.hidden = false;
     previewBox.hidden = true;
     msgEl.className = 'up-form-msg';
-    msgEl.textContent = 'Preparing secure payment options…';
+    msgEl.textContent = 'Preparing secure payment options?';
 
     try {
       const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
       const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
       state.stripeInstance = stripe;
 
-      // Check redirect return status first if returning from Cash App Pay / PayPal / 3DS
       const returnedClientSecret = urlParams.get('payment_intent_client_secret');
       if (returnedClientSecret) {
         const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecret);
@@ -733,6 +818,7 @@ export async function mountUniversalCheckout({
         guestEmail: state.guestEmail || '',
         guestPhone: state.guestPhone || '',
         termsAccepted: state.termsAccepted,
+        saveCard: state.saveCard,
         depositAmountCents: quote.depositAmountCents,
         lodgifyReservationId: state.lodgifyReservationId,
         channelSource: state.channelSource
@@ -759,14 +845,16 @@ export async function mountUniversalCheckout({
       state.elements = elements;
 
       const expressMount = root.querySelector('#up-express-checkout');
-      const expressWrap = root.querySelector('[data-up-express-wrap]');
-      if (validation.capabilities.expressCheckoutElement && expressMount) {
+      if (validation.capabilities.expressCheckoutElement && expressMount && expressWrapEl) {
         const expressEl = elements.create(
           'expressCheckout',
           buildExpressCheckoutOptions({ buttonType: isDepositOnly ? 'pay' : 'book', wallets: resolvedConfig.wallets })
         );
         expressEl.on('ready', ({ availablePaymentMethods }) => {
-          if (availablePaymentMethods) expressWrap.hidden = false;
+          if (availablePaymentMethods && Object.values(availablePaymentMethods).some(Boolean)) {
+            state.expressAvailable = true;
+            expressWrapEl.hidden = false;
+          }
         });
         expressEl.on('confirm', async () => {
           if (!validateGuestInputs()) return;
@@ -791,7 +879,6 @@ export async function mountUniversalCheckout({
         expressEl.mount(expressMount);
       }
 
-      const paymentMount = root.querySelector('#up-payment-element');
       const paymentEl = elements.create(
         'payment',
         buildPaymentElementOptions({
@@ -804,7 +891,8 @@ export async function mountUniversalCheckout({
           }
         })
       );
-      paymentEl.mount(paymentMount);
+      state.paymentElement = paymentEl;
+      paymentEl.mount(paymentMountEl);
       state.stripeReady = true;
       msgEl.textContent = '';
 
@@ -849,10 +937,7 @@ export async function mountUniversalCheckout({
     }
   };
 
-  // Event wiring for live stay & deposit updates
-  staySelect.addEventListener('change', () => {
-    state.propertyId = staySelect.value;
-  
+  // Oilgate ID sign-in & pre-fill wiring
   const ogidStatusEl = root.querySelector('[data-up-ogid-status]');
   const ogidSigninBtn = root.querySelector('[data-up-ogid-signin]');
   const saveCardWrap = root.querySelector('[data-up-save-card-wrap]');
@@ -871,7 +956,7 @@ export async function mountUniversalCheckout({
     if (signedIn) {
       if (ogidStatusEl) {
         const who = prof?.fullName || prof?.email || 'Oilgate ID';
-        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) — details pre-filled.`;
+        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) ? details pre-filled.`;
       }
       if (ogidSigninBtn) ogidSigninBtn.hidden = true;
       if (saveCardWrap) saveCardWrap.hidden = false;
@@ -920,7 +1005,10 @@ export async function mountUniversalCheckout({
     applyOilgateAccountState(ev.detail, true);
   });
 
-  renderQuote();
+  // Event wiring for live stay & deposit updates
+  staySelect.addEventListener('change', () => {
+    state.propertyId = staySelect.value;
+    renderQuote();
   });
 
   if (arrivalInput) {
@@ -1005,7 +1093,7 @@ export async function mountUniversalCheckout({
     state.submitting = true;
     payBtn.disabled = true;
     msgEl.className = 'up-form-msg';
-    msgEl.textContent = 'Confirming payment…';
+    msgEl.textContent = 'Confirming payment?';
 
     try {
       const { error } = await state.stripeInstance.confirmPayment({

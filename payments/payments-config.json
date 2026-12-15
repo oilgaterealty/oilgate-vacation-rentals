@@ -12,7 +12,7 @@
     "defaultAmountCents": 10000,
     "captureMethod": "automatic",
     "autoRefundDelayHours": 48,
-    "refundWindowNote": "Collected once with your stay and automatically refunded in full to your original payment method 48 hours after checkout with no action needed on clean stays."
+    "refundWindowNote": "Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days)."
   },
   "lodgifyChannelSync": {
     "enabled": true,

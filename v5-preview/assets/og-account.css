@@ -1,4 +1,4 @@
-﻿/* Oilgate ID — Universal 32px Account Circle, Menu & Auth Modal */
+﻿/* Oilgate ID — Universal 27px Account Circle, Menu & Auth Modal */
 
 .og-acct-wrap {
   position: relative;
@@ -15,11 +15,12 @@
   gap: 10px;
 }
 
-.og-acct-btn {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+.og-acct-btn,
+.og-account-btn {
+  width: 27px;
+  height: 27px;
+  min-width: 27px;
+  min-height: 27px;
   padding: 0;
   border-radius: 50%;
   border: 1.5px solid rgba(255, 255, 255, 0.85);
@@ -33,7 +34,7 @@
   box-shadow: 0 2px 10px rgba(1, 18, 36, 0.35);
   transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
   font-family: Inter, system-ui, -apple-system, sans-serif;
-  font-size: 12px;
+  font-size: 10.5px;
   font-weight: 700;
   letter-spacing: 0.02em;
   line-height: 1;
@@ -47,9 +48,10 @@
   outline: none;
 }
 
-.og-acct-btn svg {
-  width: 20px;
-  height: 20px;
+.og-acct-btn svg,
+.og-account-btn svg {
+  width: 15px;
+  height: 15px;
   display: block;
 }
 

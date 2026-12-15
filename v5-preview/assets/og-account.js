@@ -1,4 +1,4 @@
-﻿// Oilgate ID — Universal 32px Account Circle + Real Supabase Auth & Guest Profile
+﻿// Oilgate ID — Universal 27px Account Circle + Real Supabase Auth & Guest Profile
 // Connects directly to canonical Oilgate ID (qapbcjvcslablonfpuyd.supabase.co)
 // and persists guest profile / Stripe customer / stays on Oilgate Realty Supabase.
 
@@ -170,7 +170,7 @@ function mountAccountUi() {
   const wrap = document.createElement('div');
   wrap.className = 'og-acct-wrap';
   wrap.innerHTML = `
-    <button type="button" class="og-acct-btn" data-og-acct-btn aria-label="Sign in with Oilgate ID" aria-haspopup="menu" aria-expanded="false" title="Oilgate ID">
+    <button type="button" class="og-acct-btn og-account-btn" data-og-acct-btn aria-label="Sign in with Oilgate ID" aria-haspopup="menu" aria-expanded="false" title="Oilgate ID">
       ${BLANK_AVATAR_SVG}
     </button>
     <div class="og-acct-menu" data-og-acct-menu role="menu" aria-label="Oilgate ID menu" hidden></div>

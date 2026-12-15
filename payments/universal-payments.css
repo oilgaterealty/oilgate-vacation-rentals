@@ -1,4 +1,4 @@
-/* Oilgate Universal Online Payments — Mobile-first Accessible Checkout Styles */
+/* Oilgate Universal Online Payments ? Mobile-first Accessible Checkout Styles */
 
 .up-main {
   background: var(--stone-light, #f7f4ee);
@@ -6,14 +6,14 @@
 }
 
 .up-shell {
-  max-width: 1160px;
+  max-width: 780px;
   margin: 0 auto;
 }
 
 .up-grid {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 24px;
+  gap: 22px;
   align-items: start;
 }
 
@@ -40,7 +40,7 @@
   margin: 0;
   font-family: var(--serif, Georgia, serif);
   font-weight: 600;
-  font-size: clamp(26px, 4vw, 34px);
+  font-size: clamp(24px, 3.6vw, 32px);
   line-height: 1.15;
   color: var(--navy, #012342);
 }
@@ -51,10 +51,10 @@
 }
 
 .up-lead {
-  margin: 0 0 18px;
+  margin: 0 0 16px;
   color: var(--muted, #535c67);
-  font-size: 15px;
-  line-height: 1.55;
+  font-size: 14.5px;
+  line-height: 1.5;
   max-width: 65ch;
 }
 
@@ -82,61 +82,107 @@
   color: #0f6b47;
 }
 
-.up-badges {
+/* Interactive Logo-Only Payment Method Selector (inside Payment section) */
+.up-method-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 22px;
+  gap: 10px;
+  margin: 0 0 14px;
 }
 
-.up-badge {
+.up-method-btn {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 12px;
-  border-radius: 8px;
+  justify-content: center;
+  min-width: 68px;
+  height: 44px;
+  padding: 6px 12px;
+  border-radius: 10px;
   background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-  color: #111827;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1;
+  border: 1.5px solid rgba(15, 23, 42, 0.16);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, background-color 0.15s ease;
 }
 
-.up-badge svg {
-  height: 20px;
+.up-method-btn:hover {
+  border-color: var(--navy, #012342);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(1, 35, 66, 0.12);
+}
+
+.up-method-btn:focus-visible {
+  outline: none;
+  border-color: var(--navy, #012342);
+  box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.45);
+}
+
+.up-method-btn.is-active,
+.up-method-btn[aria-pressed="true"] {
+  border-color: var(--navy, #012342);
+  background: #f4f8fc;
+  box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.35), 0 3px 10px rgba(1, 35, 66, 0.12);
+}
+
+.up-method-btn svg {
+  height: 22px;
   width: auto;
-  flex: 0 0 auto;
   display: block;
+  flex: 0 0 auto;
 }
 
-.up-card-brands {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.up-method-btn[data-method="cashapp"] svg {
+  height: 26px;
 }
 
-.up-brand-wordmark {
-  font-weight: 700;
-  letter-spacing: -0.015em;
+.up-method-hint {
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #f5f7fa;
+  border: 1px solid rgba(1, 35, 66, 0.14);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--navy, #012342);
+  line-height: 1.45;
 }
 
-.up-brand-apple {
-  color: #000000;
-  font-size: 14px;
+.up-method-hint.is-warn {
+  background: #fff7e6;
+  border-color: #f0b429;
+  color: #7c4a00;
 }
 
-.up-brand-gpay {
-  color: #3c4043;
-  font-size: 14px;
+.up-express-wrap.is-highlighted {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1.5px solid var(--navy, #012342);
+  box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.28);
+  background: #fbfcfe;
+  margin-bottom: 14px;
+}
+
+.up-payment-element {
+  min-height: 56px;
+  border-radius: 10px;
+  transition: box-shadow 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
+}
+
+.up-payment-element.is-highlighted {
+  padding: 10px;
+  border: 1.5px solid var(--navy, #012342);
+  box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.24);
+}
+
+.up-payment-element.is-collapsed {
+  display: none;
 }
 
 .up-status-banner {
   padding: 14px 16px;
   border-radius: 8px;
   border: 1px solid var(--line, #ddd6ca);
-  margin-bottom: 20px;
+  margin-bottom: 18px;
   font-size: 14.5px;
   font-weight: 500;
   line-height: 1.5;
@@ -161,8 +207,8 @@
 }
 
 .up-section {
-  margin-top: 24px;
-  padding-top: 20px;
+  margin-top: 22px;
+  padding-top: 18px;
   border-top: 1px solid var(--line, #ddd6ca);
 }
 
@@ -173,7 +219,7 @@
 }
 
 .up-section-title {
-  margin: 0 0 14px;
+  margin: 0 0 12px;
   font-family: var(--sans, system-ui, sans-serif);
   font-size: 16px;
   font-weight: 700;
@@ -235,15 +281,11 @@
   color: #b42318;
 }
 
-.up-payment-element {
-  min-height: 56px;
-}
-
 .up-divider {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin: 18px 0;
+  margin: 16px 0;
   color: var(--muted, #535c67);
   font-size: 12.5px;
   font-weight: 600;
@@ -296,7 +338,7 @@
 }
 
 .up-terms-row {
-  margin-top: 20px;
+  margin-top: 18px;
 }
 
 .up-checkbox {
@@ -318,7 +360,7 @@
 }
 
 .up-form-msg {
-  margin: 14px 0 0;
+  margin: 12px 0 0;
   font-size: 14px;
   font-weight: 600;
   min-height: 0;
@@ -336,7 +378,7 @@
   margin-top: 16px;
 }
 
-/* Summary card */
+/* Stay Review / Summary Card (TOP) */
 .up-stay-hero {
   display: flex;
   align-items: center;
@@ -369,8 +411,8 @@
 }
 
 .up-breakdown {
-  margin: 18px 0 0;
-  padding-top: 14px;
+  margin: 16px 0 0;
+  padding-top: 12px;
   border-top: 1px solid var(--line, #ddd6ca);
   font-variant-numeric: tabular-nums;
 }
@@ -412,23 +454,22 @@
   font-weight: 700;
 }
 
-.up-summary-note {
-  margin: 14px 0 0;
+.up-deposit-note {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--stone-light, #f7f4ee);
+  border: 1px solid var(--line, #ddd6ca);
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--muted, #535c67);
 }
 
-.up-summary-alt {
+.up-summary-note {
   margin: 10px 0 0;
   font-size: 13px;
+  line-height: 1.45;
   color: var(--muted, #535c67);
-}
-
-.up-summary-alt a {
-  font-weight: 600;
-  color: var(--navy, #012342);
-  text-underline-offset: 3px;
 }
 
 /* Header & hero compact adjustments for direct/checkout.html */
@@ -438,7 +479,7 @@
 }
 
 .hero--checkout .c {
-  max-width: 1160px;
+  max-width: 780px;
 }
 
 .hero--checkout h1 {
@@ -470,18 +511,6 @@
   }
 }
 
-@media (min-width: 960px) {
-  .up-grid {
-    grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.9fr);
-    gap: 28px;
-  }
-
-  .up-summary {
-    position: sticky;
-    top: 24px;
-  }
-}
-
 @media (max-width: 768px) {
   .hero--checkout {
     min-height: auto;
@@ -492,60 +521,10 @@
 @media (prefers-reduced-motion: reduce) {
   .up-panel,
   .up-summary-card,
-  .up-submit-btn {
+  .up-submit-btn,
+  .up-method-btn {
     transition: none;
   }
-}
-
-/* Option A: Refundable Security Deposit & Standalone Reservation Summary */
-.up-reservation-meta {
-  display: grid;
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: var(--stone-light, #f7f4ee);
-  border: 1px solid var(--line, #ddd6ca);
-}
-
-.up-res-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-  font-size: 13.5px;
-}
-
-.up-res-row span {
-  color: var(--muted, #535c67);
-}
-
-.up-res-row strong {
-  color: var(--navy, #012342);
-  font-weight: 700;
-  word-break: break-word;
-  text-align: right;
-}
-
-.up-deposit-card {
-  margin-top: 14px;
-  padding: 14px 16px;
-  border-radius: 10px;
-  background: var(--stone-light, #f7f4ee);
-  border: 1px solid var(--line, #ddd6ca);
-}
-
-.up-deposit-card-title {
-  margin: 0 0 4px;
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--navy, #012342);
-}
-
-.up-deposit-card-copy {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--muted, #535c67);
 }
 
 .up-ogid-bar {
@@ -562,6 +541,7 @@
   font-size: 13px;
   color: #17202b;
 }
+
 .up-ogid-link {
   border: 0;
   background: transparent;
@@ -573,6 +553,7 @@
   cursor: pointer;
   padding: 0;
 }
+
 .up-save-card-row {
   margin-top: 12px;
   padding: 10px 12px;

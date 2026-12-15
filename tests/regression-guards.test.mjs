@@ -116,7 +116,7 @@ test('7. Mobile-only hero shift & 2x translucent photo-backed modals locked in v
   assert.ok(v5css.includes('rgba(1, 35, 66, 0.36)'), '.promise-square must keep 0.36 alpha');
 });
 
-test('8. Clean 32px Oilgate ID account circle wired (no clunky Sign-In pill) & no duplicate root pepper copies', () => {
+test('8. Clean 27px Oilgate ID account circle wired (no clunky Sign-In pill) & no duplicate root pepper copies', () => {
   const ACCOUNT_PAGES = [
     'index.html',
     'unit-1-at-oilgate-at-oakdale.html',
@@ -134,7 +134,11 @@ test('8. Clean 32px Oilgate ID account circle wired (no clunky Sign-In pill) & n
     assert.ok(html.includes('og-account.js') && html.includes('og-account.css'), `${rel} must include clean Oilgate ID account circle assets`);
   }
   const ogCss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.css'), 'utf8');
-  assert.match(ogCss, /\.og-acct-btn\s*\{[^}]*width:\s*32px[^}]*height:\s*32px[^}]*border-radius:\s*50%/s, '.og-acct-btn must be a 32x32 circle (never a pill)');
+  const sizeMatch = ogCss.match(/\.og-acct-btn[^{]*\{[^}]*width:\s*(\d+)px[^}]*height:\s*(\d+)px[^}]*border-radius:\s*50%/s);
+  assert.ok(sizeMatch, '.og-acct-btn / .og-account-btn must define circular width/height');
+  assert.equal(Number(sizeMatch[1]), 27, '.og-acct-btn width must be 27px (<= 28px)');
+  assert.equal(Number(sizeMatch[2]), 27, '.og-acct-btn height must be 27px (<= 28px)');
+  assert.match(ogCss, /\.og-acct-btn svg[^{]*\{[^}]*width:\s*15px[^}]*height:\s*15px/s, '.og-acct-btn svg must be 15px');
   for (const dup of ['pepper.js', 'pepper.css', 'pepper-core.js', 'pepper-knowledge.json']) {
     assert.equal(fs.existsSync(path.join(ROOT, dup)), false, `Duplicate root file must not exist: ${dup}`);
   }
@@ -250,9 +254,10 @@ test('13. Checkout payment method pills use real full-color official brand marks
   for (const hex of requiredColors) {
     assert.ok(upJs.includes(hex), `universal-payments.js must include official brand color ${hex}`);
   }
-  const badgeFn = upJs.match(/function renderMethodBadges\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
-  assert.ok(!badgeFn.includes('currentColor'), 'renderMethodBadges must not use monochrome currentColor icons');
-  assert.ok(upCss.includes('background: #ffffff'), '.up-badge must use crisp white pill surface so full-color brand logos pop');
+  const badgeFn = upJs.match(/function renderMethodButtons\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(badgeFn.length > 0, 'renderMethodButtons must exist');
+  assert.ok(!badgeFn.includes('currentColor'), 'renderMethodButtons must not use monochrome currentColor icons');
+  assert.ok(upCss.includes('.up-method-btn') && upCss.includes('background: #ffffff'), '.up-method-btn must use crisp white surface so full-color brand logos pop');
 });
 
 test('14. Unlive Venmo/PayPal badges hidden when paypalVenmo.enabled is false + Save Card & Oilgate ID wired', async () => {
@@ -268,11 +273,77 @@ test('14. Unlive Venmo/PayPal badges hidden when paypalVenmo.enabled is false + 
   assert.equal(res.capabilities.wallets.cashAppPay, true);
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215ogid1'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215ogid1'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215pay4'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215pay4'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
   assert.ok(fs.existsSync(path.join(ROOT, 'supabase/migrations/20261215_guest_payment_profiles.sql')), 'guest_payment_profiles migration must exist');
   assert.ok(fs.existsSync(path.join(ROOT, 'supabase/functions/guest-profile/index.ts')), 'guest-profile Edge Function must exist');
+});
+
+test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" metadata box on checkout', () => {
+  const filesToCheck48h = [
+    'direct/checkout.html',
+    'payments/universal-payments.js',
+    'payments/payments-core.js',
+    'payments/payments-config.json',
+  ];
+  for (const rel of filesToCheck48h) {
+    const body = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(/48\s*hours/i.test(body), false, `${rel} must not contain "48 hours"`);
+    assert.equal(/Automatic refund 48 hours after checkout/i.test(body), false, `${rel} must not contain old 48-hour claim`);
+  }
+
+  const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  assert.ok(
+    upJs.includes('Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days).'),
+    'universal-payments.js must include the crisp 1-line honest deposit policy note'
+  );
+  for (const [label, body] of [['direct/checkout.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
+    assert.equal(/Enter ID/i.test(body), false, `${label} must not contain "Enter ID" metadata box`);
+    assert.equal(/up-reservation-meta/i.test(body), false, `${label} must not contain .up-reservation-meta box`);
+    assert.equal(/Direct booking/i.test(body), false, `${label} must not contain "Direct booking" metadata row`);
+  }
+});
+
+test('16. Checkout DOM order puts Stay Review FIRST, Guest Details second, Payment Method third, Confirm & Pay LAST', () => {
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const stayIdx = upJs.indexOf('data-up-stay-review');
+  const guestIdx = upJs.indexOf('data-up-guest-section');
+  const paymentIdx = upJs.indexOf('data-up-payment-section');
+  const methodGridIdx = upJs.indexOf('data-up-method-grid');
+  const payBtnIdx = upJs.indexOf('data-up-pay-btn');
+
+  assert.ok(stayIdx > -1, 'Stay review section (data-up-stay-review) must exist');
+  assert.ok(guestIdx > stayIdx, 'Stay review must appear BEFORE 1. Guest details in DOM order');
+  assert.ok(paymentIdx > guestIdx, '2. Payment method must appear AFTER 1. Guest details in DOM order');
+  assert.ok(methodGridIdx > paymentIdx, 'Payment method logo buttons must be INSIDE 2. Payment method (not above Guest details)');
+  assert.ok(payBtnIdx > methodGridIdx, 'Confirm & Pay button must appear LAST after Payment method');
+});
+
+test('17. Interactive logo-only payment buttons (separate Visa, Mastercard, Amex, Apple Pay, Google Pay, Cash App) + cache-busters', () => {
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const fn = upJs.match(/function renderMethodButtons\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
+  for (const id of ['visa', 'mastercard', 'amex', 'apple-pay', 'google-pay', 'cashapp']) {
+    assert.ok(fn.includes(`id: '${id}'`), `renderMethodButtons must include separate ${id} button`);
+  }
+  assert.ok(fn.includes('<button type="button" class="up-method-btn"'), 'Payment methods must render interactive <button> elements');
+  assert.equal(fn.includes('>Cards<'), false, 'Logo-only buttons must not render redundant "Cards" text');
+  assert.equal(fn.includes('>Cash App Pay<'), false, 'Logo-only buttons must not render redundant "Cash App Pay" text');
+  assert.ok(upJs.includes('selectPaymentMethod'), 'universal-payments.js must wire interactive selectPaymentMethod handler');
+
+  for (const rel of [
+    'index.html',
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+    'direct/index.html',
+    'direct/checkout.html',
+  ]) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(html.includes('og-account.css?v=20261215pay4'), `${rel} must cache-bust og-account.css?v=20261215pay4`);
+    assert.ok(html.includes('og-account.js?v=20261215pay4'), `${rel} must cache-bust og-account.js?v=20261215pay4`);
+  }
 });
