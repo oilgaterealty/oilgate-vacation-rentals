@@ -92,20 +92,44 @@
 .up-badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--stone-light, #f7f4ee);
-  border: 1px solid var(--line, #ddd6ca);
-  color: var(--navy, #012342);
-  font-size: 12.5px;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  color: #111827;
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1;
 }
 
 .up-badge svg {
-  width: 16px;
-  height: 16px;
+  height: 20px;
+  width: auto;
   flex: 0 0 auto;
+  display: block;
+}
+
+.up-card-brands {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.up-brand-wordmark {
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.up-brand-apple {
+  color: #000000;
+  font-size: 14px;
+}
+
+.up-brand-gpay {
+  color: #3c4043;
+  font-size: 14px;
 }
 
 .up-status-banner {

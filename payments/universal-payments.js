@@ -92,49 +92,76 @@ function renderMethodBadges(wallets) {
   if (wallets.cards) {
     items.push({
       id: 'card',
-      label: 'Cards',
-      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M2 10h20" stroke="currentColor" stroke-width="1.8"/></svg>'
+      labelHtml: '<span>Cards</span>',
+      svg:
+        '<span class="up-card-brands" aria-hidden="true">' +
+        '<svg class="up-brand-visa" viewBox="0 0 38 24" width="32" height="20"><rect x="0.5" y="0.5" width="37" height="23" rx="3.5" fill="#FFFFFF" stroke="#D1D5DB"/><text x="19" y="16" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-weight="800" font-style="italic" font-size="11.5" letter-spacing="-0.4" fill="#1A1F71">VISA</text></svg>' +
+        '<svg class="up-brand-mc" viewBox="0 0 38 24" width="32" height="20"><rect x="0.5" y="0.5" width="37" height="23" rx="3.5" fill="#FFFFFF" stroke="#D1D5DB"/><circle cx="15" cy="12" r="6.5" fill="#EB001B"/><circle cx="23" cy="12" r="6.5" fill="#F79E1B"/><path d="M19 6.9a6.5 6.5 0 0 0 0 10.2 6.5 6.5 0 0 0 0-10.2z" fill="#FF5F00"/></svg>' +
+        '<svg class="up-brand-amex" viewBox="0 0 38 24" width="32" height="20"><rect width="38" height="24" rx="4" fill="#2E77BC"/><text x="19" y="15.2" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-weight="800" font-size="8.6" letter-spacing="0.2" fill="#FFFFFF">AMEX</text></svg>' +
+        '</span>'
     });
   }
   if (wallets.applePay) {
     items.push({
       id: 'apple-pay',
-      label: 'Apple Pay',
-      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 6.2c.6-.8 1-1.8.9-2.9-.9.1-2 .6-2.6 1.4-.6.7-1.1 1.7-.9 2.8 1 .1 2-.5 2.6-1.3zm2.9 9.5c-.4.9-.9 1.7-1.6 2.5-.6.7-1.2 1.3-2 1.3-.8 0-1.1-.5-2.1-.5s-1.3.5-2.1.5c-.8 0-1.5-.7-2.1-1.5-1.4-1.9-2.4-5.4-1-7.8.7-1.2 1.9-1.9 3.2-1.9.9 0 1.7.6 2.2.6.5 0 1.4-.7 2.5-.6.4 0 1.7.2 2.5 1.3-.1.1-1.5.9-1.5 2.6 0 2.1 1.8 2.8 1.9 2.9-.1.1-.2.5-.9 1.6z" fill="currentColor"/></svg>'
+      labelHtml: '<span class="up-brand-wordmark up-brand-apple">Pay</span>',
+      svg:
+        '<svg class="up-brand-icon" viewBox="0 0 20 24" width="17" height="20" aria-hidden="true">' +
+        '<path fill="#000000" d="M15.1 12.7c0-2.1 1.7-3.1 1.8-3.2-1-1.4-2.5-1.6-3-1.7-1.3-.1-2.5.8-3.2.8-.7 0-1.7-.7-2.8-.7-1.4 0-2.8.8-3.5 2.1-1.5 2.6-.4 6.4 1.1 8.5.7 1 1.6 2.2 2.7 2.1 1.1 0 1.5-.7 2.8-.7 1.3 0 1.7.7 2.8.7 1.2 0 1.9-1 2.6-2.1.8-1.2 1.2-2.4 1.2-2.4-.1 0-2.5-1-2.5-3.4zM13 6.3c.6-.7 1-1.7.9-2.8-.9 0-2 .6-2.6 1.3-.5.6-1 1.7-.9 2.7 1 .1 2-.5 2.6-1.2z"/>' +
+        '</svg>'
     });
   }
   if (wallets.googlePay) {
     items.push({
       id: 'google-pay',
-      label: 'Google Pay',
-      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v2.6h3.7c-.2 1.2-1.4 3.4-3.7 3.4-2.2 0-4-1.8-4-4s1.8-4 4-4c1.3 0 2.1.5 2.6 1l1.8-1.7C15.3 7.2 13.8 6.5 12 6.5 8.4 6.5 5.5 9.4 5.5 13s2.9 6.5 6.5 6.5c3.8 0 6.3-2.6 6.3-6.4 0-.4 0-.8-.1-1.1H12z" fill="currentColor"/></svg>'
+      labelHtml: '<span class="up-brand-wordmark up-brand-gpay">Pay</span>',
+      svg:
+        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">' +
+        '<path fill="#4285F4" d="M21.8 12.2c0-.7-.1-1.4-.2-2H12v3.9h5.5c-.2 1.3-1 2.4-2.1 3.1v2.6h3.4c2-1.8 3-4.5 3-7.6z"/>' +
+        '<path fill="#34A853" d="M12 22c2.8 0 5.1-.9 6.8-2.5l-3.4-2.6c-.9.6-2.1 1-3.4 1-2.6 0-4.9-1.8-5.7-4.2H2.8v2.7C4.5 19.8 8 22 12 22z"/>' +
+        '<path fill="#FBBC05" d="M6.3 13.7c-.2-.6-.3-1.2-.3-1.7s.1-1.2.3-1.7V7.6H2.8C2.1 9 1.7 10.4 1.7 12s.4 3 1.1 4.4l3.5-2.7z"/>' +
+        '<path fill="#EA4335" d="M12 6.1c1.5 0 2.9.5 3.9 1.5l2.9-2.9C17.1 3.1 14.8 2 12 2 8 2 4.5 4.2 2.8 7.6l3.5 2.7C7.1 7.9 9.4 6.1 12 6.1z"/>' +
+        '</svg>'
     });
   }
   if (wallets.cashAppPay) {
     items.push({
       id: 'cashapp',
-      label: 'Cash App Pay',
-      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12.4 7v1.2c1.2.1 2 .7 2.4 1.5l-1.3.8c-.3-.5-.8-.8-1.4-.8-.7 0-1.1.3-1.1.8s.4.7 1.4 1l.7.2c1.4.4 2.1 1.1 2.1 2.2 0 1.3-1 2.2-2.4 2.4V17h-1.2v-1.2c-1.3-.1-2.3-.8-2.7-1.8l1.3-.8c.3.7.9 1.1 1.7 1.1.8 0 1.3-.3 1.3-.9 0-.5-.4-.8-1.4-1.1l-.7-.2c-1.2-.4-2-1-2-2.1 0-1.2.9-2.1 2.3-2.3V7h1z" fill="currentColor"/></svg>'
+      labelHtml: '<span>Cash App Pay</span>',
+      svg:
+        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
+        '<rect width="24" height="24" rx="5.5" fill="#00D632"/>' +
+        '<path fill="#FFFFFF" d="M15.8 9.2c-.4-.9-1.3-1.6-2.6-1.8V6.1h-1.6v1.3c-1.8.2-3 1.2-3 2.7 0 1.4.9 2.2 2.8 2.6l.8.2c1.2.3 1.6.6 1.6 1.2 0 .7-.7 1.1-1.7 1.1-1.1 0-1.9-.5-2.3-1.3l-1.7.9c.5 1.2 1.6 2 3.2 2.2v1.3h1.6V17c2-.2 3.3-1.3 3.3-2.9 0-1.5-.9-2.3-2.9-2.8l-.8-.2c-1.1-.3-1.5-.6-1.5-1.1 0-.6.6-1 1.5-1 .9 0 1.5.4 1.9 1l1.4-.8z"/>' +
+        '</svg>'
     });
   }
   if (wallets.paypal) {
     items.push({
       id: 'paypal',
-      label: 'PayPal',
-      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 18.5H6.2l1.6-10.2A1.2 1.2 0 0 1 9 7.3h4.3c2.4 0 3.9 1.2 3.6 3.3-.4 2.5-2.1 3.7-4.5 3.7h-2.1l-.7 4.2zm2.2-6.1h1.7c1.4 0 2.3-.7 2.5-1.8.2-1-.4-1.5-1.7-1.5H10l-.6 3.3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>'
+      labelHtml: '<span class="up-brand-wordmark"><span style="color:#003087">Pay</span><span style="color:#0079C1">Pal</span></span>',
+      svg:
+        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">' +
+        '<path fill="#003087" d="M7.7 19.6H4.9c-.4 0-.7-.4-.6-.8L6.5 4.9c.1-.6.6-1.1 1.2-1.1h5.8c2.6 0 4.3 1.3 3.9 3.9-.5 3.1-2.5 4.7-5.5 4.7H9.6l-.9 6.3c-.1.5-.5.9-1 .9z"/>' +
+        '<path fill="#0079C1" d="M10.4 20.5H8.1c-.4 0-.6-.3-.6-.7l1.7-10.7c.1-.5.5-.9 1-.9h4.6c2.2 0 3.7 1.1 3.3 3.4-.4 2.7-2.2 4.1-4.8 4.1h-2l-.7 4.1c-.1.4-.4.7-.8.7z"/>' +
+        '<path fill="#001C64" d="M9.6 12.4h2.3c2.4 0 4.1-1.1 4.9-3.1-.4-.7-1.2-1.1-2.4-1.1H10.2c-.5 0-.9.4-1 .9l-.5 3.3h.9z"/>' +
+        '</svg>'
     });
   }
   if (wallets.venmoReady) {
     items.push({
       id: 'venmo',
-      label: 'Venmo',
-      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.9 6.2c.5.9.8 1.9.8 3 0 3.6-3.1 8.3-5.6 11.4H7.6L5.8 6.8l3.7-.4 1 7.9c1-1.6 2.2-4.2 2.2-5.9 0-.9-.2-1.6-.4-2.1l4.6-.1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>'
+      labelHtml: '<span class="up-brand-wordmark" style="color:#008CFF">Venmo</span>',
+      svg:
+        '<svg class="up-brand-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">' +
+        '<rect width="24" height="24" rx="5.5" fill="#008CFF"/>' +
+        '<path fill="#FFFFFF" d="M16.9 6.2c.5.8.7 1.7.7 2.8 0 3.5-3 8-5.4 11.2H8.1L6.5 6.8l3.6-.3.9 7.6c.9-1.5 2.1-4 2.1-5.6 0-.9-.2-1.5-.4-2l4.2-.3z"/>' +
+        '</svg>'
     });
   }
   return items
     .map(
       item =>
-        `<span class="up-badge" data-method="${item.id}">${item.svg}<span>${item.label}</span></span>`
+        `<span class="up-badge" data-method="${item.id}">${item.svg}${item.labelHtml}</span>`
     )
     .join('');
 }

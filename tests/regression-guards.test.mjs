@@ -228,3 +228,15 @@ test('12. Pepper multi-turn stay/date parsing & pre-filled one-click Reserve CTA
   assert.ok(v5js.includes('applyBookingQueryParams'), 'v5.js must hydrate form[data-book] from URL query params');
   assert.ok(pcss.includes('.pepper-reserve-cta'), 'pepper.css must style .pepper-reserve-cta');
 });
+
+test('13. Checkout payment method pills use real full-color official brand marks (no monochrome placeholders)', () => {
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const upCss = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.css'), 'utf8');
+  const requiredColors = ['#00D632', '#008CFF', '#4285F4', '#34A853', '#FBBC05', '#EA4335', '#003087', '#0079C1', '#EB001B', '#F79E1B', '#1A1F71', '#2E77BC'];
+  for (const hex of requiredColors) {
+    assert.ok(upJs.includes(hex), `universal-payments.js must include official brand color ${hex}`);
+  }
+  const badgeFn = upJs.match(/function renderMethodBadges\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(!badgeFn.includes('currentColor'), 'renderMethodBadges must not use monochrome currentColor icons');
+  assert.ok(upCss.includes('background: #ffffff'), '.up-badge must use crisp white pill surface so full-color brand logos pop');
+});
