@@ -174,12 +174,17 @@ if (root) {
             <div class="pepper-foot">
               <div class="pepper-links">
                 <a class="pepper-book" href="#availability">Reserve dates</a>
-                <a class="pepper-contact" href="mailto:oilgaterealty@gmail.com">Email host</a>
               </div>
-              <details class="pepper-safety">
-                <summary>Safety</summary>
-                <p>Don’t share card details or sensitive personal information in chat. Complete reservations and payments only through Reserve checkout.</p>
-              </details>
+              <div class="pepper-safety-wrap">
+                <button type="button" class="pepper-safety-btn" aria-label="Safety & privacy info" aria-expanded="false" aria-controls="pepper-safety-popover" title="Safety & privacy"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></button>
+                <div id="pepper-safety-popover" class="pepper-safety-popover" role="dialog" aria-label="Safety and privacy" hidden>
+                  <div class="pepper-safety-pop-head">
+                    <strong>Safety &amp; Privacy</strong>
+                    <button type="button" class="pepper-safety-close" aria-label="Close safety info">&times;</button>
+                  </div>
+                  <p>Don't share card details or sensitive personal information in chat. Complete reservations and payments only through Reserve checkout.</p>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -784,9 +789,30 @@ if (root) {
       });
     }
 
+    const safetyWrap = root.querySelector('.pepper-safety-wrap');
+    const safetyBtn = root.querySelector('.pepper-safety-btn');
+    const safetyPopover = root.querySelector('#pepper-safety-popover');
+    const safetyClose = root.querySelector('.pepper-safety-close');
+    const setSafetyOpen = (open) => {
+      if (!safetyPopover || !safetyBtn) return;
+      safetyPopover.hidden = !open;
+      safetyBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+    safetyBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setSafetyOpen(safetyPopover.hidden);
+    });
+    safetyClose?.addEventListener('click', () => setSafetyOpen(false));
+    document.addEventListener('click', (e) => {
+      if (safetyPopover && !safetyPopover.hidden && safetyWrap && !safetyWrap.contains(e.target)) {
+        setSafetyOpen(false);
+      }
+    });
+
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !drawer.hidden) {
-        if (!hostPanel.hidden) setHostOpen(false);
+        if (safetyPopover && !safetyPopover.hidden) setSafetyOpen(false);
+        else if (!hostPanel.hidden) setHostOpen(false);
         else setOpen(false);
       }
     });

@@ -136,3 +136,14 @@ test('9. Pepper chat drawer omits removed clutter (no Home: selector, Message ho
   assert.ok(!pjs.includes('pepper-chips-box'), 'pepper.js must not render Quick questions bar (.pepper-chips-box)');
   assert.ok(!pjs.includes('>Quick questions<'), 'pepper.js must not render Quick questions bar text');
 });
+
+test('10. Pepper footer omits Email host & raw Safety details label, uses Safety icon button + popover', () => {
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+  assert.ok(!pjs.includes('>Email host<'), 'pepper.js footer must not render Email host');
+  assert.ok(!pjs.includes('class="pepper-contact"'), 'pepper.js footer must not render .pepper-contact link');
+  assert.ok(!pjs.includes('<summary>Safety</summary>'), 'pepper.js footer must not render raw <summary>Safety</summary>');
+  assert.ok(pjs.includes('class="pepper-safety-btn"'), 'pepper.js must render .pepper-safety-btn icon button');
+  assert.ok(pjs.includes('id="pepper-safety-popover"'), 'pepper.js must render #pepper-safety-popover overlay');
+  assert.ok(pcss.includes('.pepper-safety-btn') && pcss.includes('.pepper-safety-popover'), 'pepper.css must style safety icon button and floating popover');
+});
