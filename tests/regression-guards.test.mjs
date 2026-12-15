@@ -90,7 +90,7 @@ test('6. Pepper date/availability queries return real guidance (never "ask the h
     fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-knowledge.json'), 'utf8')
   );
   const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
-  assert.ok(pjs.includes("data.intent === 'stuck_question'"), 'pepper.js must intercept worker stuck_question when local intent matches');
+  assert.ok(pjs.includes('isHostEscalationReply(data)'), 'pepper.js must unconditionally intercept worker host escalations via isHostEscalationReply(data)');
 
   const queries = [
     'Can you find me a stay for next Friday',
@@ -146,4 +146,85 @@ test('10. Pepper footer omits Email host & raw Safety details label, uses Safety
   assert.ok(pjs.includes('class="pepper-safety-btn"'), 'pepper.js must render .pepper-safety-btn icon button');
   assert.ok(pjs.includes('id="pepper-safety-popover"'), 'pepper.js must render #pepper-safety-popover overlay');
   assert.ok(pcss.includes('.pepper-safety-btn') && pcss.includes('.pepper-safety-popover'), 'pepper.css must style safety icon button and floating popover');
+});
+
+test('11. Host-callback dead-ends ("Leave email or phone for host reply" / "tap Message host") are permanently locked out', async () => {
+  const core = await import('../v5-preview/assets/pepper-core.js');
+  const files = [
+    'v5-preview/assets/pepper.js',
+    'v5-preview/assets/pepper-core.js',
+    'v5-preview/assets/pepper-booking.js',
+    'v5-preview/assets/pepper.css',
+  ];
+  for (const rel of files) {
+    const body = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(!body.includes('Leave email or phone for host reply'), `${rel} must not contain "Leave email or phone for host reply"`);
+    assert.ok(!body.includes('pepper-inline-host-btn'), `${rel} must not render or style .pepper-inline-host-btn`);
+    assert.ok(!/tap Message host/i.test(body), `${rel} must not contain "tap Message host"`);
+  }
+  assert.equal(core.isHostEscalationReply({ needs_host: true, reply: 'Any reply' }), true);
+  assert.equal(core.isHostEscalationReply({ queued: true, reply: 'Any reply' }), true);
+  assert.equal(core.isHostEscalationReply({ intent: 'stuck_question', reply: 'Any reply' }), true);
+  assert.equal(core.isHostEscalationReply({ reply: "I want to double-check that with the host so you get the exact right answer." }), true);
+  assert.equal(core.isHostEscalationReply({ reply: 'Check-in is at 3:00 PM.' }), false);
+});
+
+test('12. Pepper multi-turn stay/date parsing & pre-filled one-click Reserve CTA + direct query-param hydration', async () => {
+  const core = await import('../v5-preview/assets/pepper-core.js');
+  const now = new Date(2026, 11, 15, 10, 0, 0); // Tue Dec 15, 2026
+  const pricing = { directAvg: '115.41', byProperty: { '603326': 112.76, '603323': 116.74, '728474': 116.74 } };
+
+  // Multi-turn: Turn 1 "Can I get a stay for next Friday?" -> Turn 2 "just 1 day"
+  const t1 = core.parseStayIntent('Can I get a stay for next Friday?', null, now);
+  assert.equal(t1.matched, true);
+  assert.equal(t1.stay.checkin, '2026-12-18');
+  assert.equal(t1.stay.checkout, '2026-12-19');
+  assert.equal(t1.stay.nights, 1);
+  const r1 = core.buildStayReply(t1.stay, pricing);
+  assert.equal(r1.cta.label, 'Reserve Fri, Dec 18 – Sat, Dec 19 (1 night) →');
+  assert.ok(r1.cta.href.includes('direct/index.html?checkin=2026-12-18&checkout=2026-12-19&guests=2'));
+
+  const t2 = core.parseStayIntent('just 1 day', t1.stay, now);
+  assert.equal(t2.matched, true);
+  assert.equal(t2.stay.checkin, '2026-12-18');
+  assert.equal(t2.stay.checkout, '2026-12-19');
+  assert.equal(t2.stay.nights, 1);
+  const r2 = core.buildStayReply(t2.stay, pricing);
+  assert.match(r2.text, /115\.41/);
+  assert.match(r2.text, /no cleaning fees, ever/i);
+  assert.equal(r2.cta.label, 'Reserve Fri, Dec 18 – Sat, Dec 19 (1 night) →');
+
+  // Turn 3 follow-up: "2 nights for 5 guests at Parkgate"
+  const t3 = core.parseStayIntent('2 nights for 5 guests at Parkgate', t2.stay, now);
+  assert.equal(t3.matched, true);
+  assert.equal(t3.stay.checkin, '2026-12-18');
+  assert.equal(t3.stay.checkout, '2026-12-20');
+  assert.equal(t3.stay.nights, 2);
+  assert.equal(t3.stay.guests, 5);
+  assert.equal(t3.stay.unitSlug, 'oilgate-at-parkgate');
+  const r3 = core.buildStayReply(t3.stay, pricing);
+  assert.ok(r3.cta.href.includes('checkin=2026-12-18&checkout=2026-12-20&guests=5&unit=oilgate-at-parkgate'));
+
+  // Single-turn: "stay for next Wednesday 1 night" -> Wed Dec 23 to Thu Dec 24
+  const wed = core.parseStayIntent('stay for next Wednesday 1 night', null, now);
+  assert.equal(wed.matched, true);
+  assert.equal(wed.stay.checkin, '2026-12-23');
+  assert.equal(wed.stay.checkout, '2026-12-24');
+
+  // Explicit range: "January 2nd to 3rd" -> 2027-01-02 to 2027-01-03
+  const jan = core.parseStayIntent('January 2nd to 3rd', null, now);
+  assert.equal(jan.matched, true);
+  assert.equal(jan.stay.checkin, '2027-01-02');
+  assert.equal(jan.stay.checkout, '2027-01-03');
+  assert.equal(jan.stay.nights, 1);
+
+  // Non-booking guard: pet question with weekday must not hijack
+  const petQ = core.parseStayIntent('Can I bring my dog next Friday?', null, now);
+  assert.equal(petQ.matched, false);
+
+  // Verify v5.js query param hydration and pepper.css CTA styling
+  const v5js = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+  assert.ok(v5js.includes('applyBookingQueryParams'), 'v5.js must hydrate form[data-book] from URL query params');
+  assert.ok(pcss.includes('.pepper-reserve-cta'), 'pepper.css must style .pepper-reserve-cta');
 });

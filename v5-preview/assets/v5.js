@@ -565,6 +565,63 @@
     if (inEl) inEl.min = minIn;
     if (outEl) outEl.min = minIn;
 
+    const applyBookingQueryParams = () => {
+      const qs = new URLSearchParams(location.search);
+      const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+      const rawIn = qs.get('checkin') || qs.get('arrival') || '';
+      const rawOut = qs.get('checkout') || qs.get('departure') || '';
+      const rawGuests = qs.get('guests') || qs.get('adults') || '';
+      const rawUnit = (qs.get('unit') || qs.get('stay') || qs.get('property') || '').trim().toLowerCase();
+
+      if (rawUnit) {
+        const unitMap = {
+          '603326': '603326',
+          'unit-1-at-oilgate-at-oakdale': '603326',
+          'oakdale-1': '603326',
+          'unit-1': '603326',
+          '603323': '603323',
+          'unit-2-at-oilgate-at-oakdale': '603323',
+          'oakdale-2': '603323',
+          'unit-2': '603323',
+          '728474': '728474',
+          'oilgate-at-parkgate': '728474',
+          'parkgate': '728474',
+        };
+        const targetId = unitMap[rawUnit];
+        if (targetId) {
+          const opt = form.querySelector(`[data-stay-picker] [role="option"][data-id="${targetId}"]`);
+          if (opt) opt.click();
+          const stayInput = form.querySelector('input[name="stay"]');
+          if (stayInput) stayInput.value = targetId;
+        }
+      }
+
+      const guestsEl = form.querySelector('[name="guests"]');
+      if (guestsEl && /^\d+$/.test(rawGuests)) {
+        const clamped = String(Math.max(1, Math.min(6, Number(rawGuests))));
+        if ([...guestsEl.options].some(o => o.value === clamped)) {
+          guestsEl.value = clamped;
+        }
+      }
+
+      if (inEl && isoRe.test(rawIn)) {
+        inEl.value = rawIn;
+        if (outEl) {
+          const next = new Date(`${rawIn}T12:00:00`);
+          next.setDate(next.getDate() + 1);
+          const nextIso = iso(next);
+          outEl.min = nextIso;
+          if (isoRe.test(rawOut) && rawOut > rawIn) {
+            outEl.value = rawOut;
+          } else {
+            outEl.value = nextIso;
+          }
+        }
+        if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
+      }
+    };
+    applyBookingQueryParams();
+
     inEl?.addEventListener('change', () => {
       if (inEl.value && outEl) {
         const next = new Date(`${inEl.value}T12:00:00`);

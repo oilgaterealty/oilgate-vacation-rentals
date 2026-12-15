@@ -86,7 +86,7 @@ function normalize(message) {
 // Returns a single intent ("pets"), several joined by "+" ("smoking+pets"), or null.
 
 export const INSULT_REPLY =
-  "Haha, tough crowd! I'll laugh that one off. Whenever you're ready, ask about our three Akron homes or tap Message host to reach the host directly.";
+  "Haha, tough crowd! I'll laugh that one off. Whenever you're ready, ask about our three Akron homes or pick your dates to reserve directly.";
 
 export const INSULT_RE =
   /\b(idiot|stupid|dumb|moron|useless|trash|garbage|suck|sucks|shut\s*up|loser|clown|terrible|worst|pathetic|worthless|fuck|fucking|shit|bitch|asshole|bullshit)\b/i;
@@ -331,3 +331,15 @@ export function answer(knowledge, propertyId, intent, live = null, message = '')
   const text = parts.join('\n\n') || pick(knowledge.common?.unknown, seed) || SAFE;
   return safeReply(text, live?.allowedAmounts || []);
 }
+
+export {
+  UNIT_CATALOG,
+  addDaysIso,
+  buildDirectBookingUrl,
+  buildStayReply,
+  formatShortDate,
+  isHostEscalationReply,
+  parseIsoDate,
+  parseStayIntent,
+  toIsoDate,
+} from './pepper-booking.js';

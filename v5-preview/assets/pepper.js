@@ -1,9 +1,12 @@
 import {
   INSULT_REPLY,
   answer,
+  buildStayReply,
   detectIntentWithHistory,
   detectPropertyMention,
+  isHostEscalationReply,
   isInsult,
+  parseStayIntent,
   safeReply,
   sanitizeHistory,
 } from './pepper-core.js';
@@ -11,6 +14,7 @@ import {
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
 const REPLY_TOKENS_KEY = 'ovr-pepper-reply-tokens-v5';
+const STAY_KEY = 'ovr-pepper-stay-v5';
 const ACTIVE_VIDEO_MS = 15000;
 
 const root = document.querySelector('[data-concierge]');
@@ -27,9 +31,21 @@ if (root) {
         if (pr.ok) {
           const pd = await pr.json();
           const avg = pd?.averages?.direct?.averageNightly;
+          const byProperty = {};
+          const allowed = [];
+          if (pd?.properties && typeof pd.properties === 'object') {
+            for (const [id, prop] of Object.entries(pd.properties)) {
+              const pAvg = prop?.channels?.direct?.averageNightly;
+              if (typeof pAvg === 'number' && Number.isFinite(pAvg)) {
+                byProperty[id] = pAvg;
+                allowed.push(`${pAvg.toFixed(2)}`);
+              }
+            }
+          }
           if (typeof avg === 'number' && Number.isFinite(avg)) {
             const formatted = avg.toFixed(2);
-            livePricing = { directAvg: formatted, allowedAmounts: [`$${formatted}`] };
+            allowed.push(`${formatted}`);
+            livePricing = { directAvg: formatted, byProperty, allowedAmounts: [...new Set(allowed)] };
           }
         }
       } catch {}
@@ -88,6 +104,25 @@ if (root) {
         /* ignore storage quota */
       }
     };
+
+    const loadPendingStay = () => {
+      try {
+        const raw = JSON.parse(sessionStorage.getItem(STAY_KEY) || 'null');
+        return raw && typeof raw === 'object' ? raw : null;
+      } catch {
+        return null;
+      }
+    };
+    const savePendingStay = (stay) => {
+      try {
+        if (stay) sessionStorage.setItem(STAY_KEY, JSON.stringify(stay));
+        else sessionStorage.removeItem(STAY_KEY);
+      } catch {
+        /* ignore storage quota */
+      }
+    };
+    let pendingStay = loadPendingStay();
+    const getBookingBasePath = () => (/\/direct(\/|$)/.test(window.location.pathname) ? 'index.html' : 'direct/index.html');
 
     let history = loadHistory();
     if (!history.length) {
@@ -380,13 +415,15 @@ if (root) {
           div.append(badge, body);
         } else {
           div.className = `pepper-msg pepper-msg--${item.role === 'user' ? 'user' : 'assistant'}`;
-          div.textContent = item.text;
-          if (item.queued) {
-            const cta = document.createElement('button');
-            cta.type = 'button';
-            cta.className = 'pepper-inline-host-btn';
-            cta.textContent = 'Leave email or phone for host reply';
-            cta.addEventListener('click', () => setHostOpen(true, item.sourceQuestion || ''));
+          const body = document.createElement('span');
+          body.className = 'pepper-msg-text';
+          body.textContent = item.text;
+          div.appendChild(body);
+          if (item.role !== 'user' && item.cta && item.cta.href && item.cta.label) {
+            const cta = document.createElement('a');
+            cta.className = 'pepper-reserve-cta';
+            cta.href = item.cta.href;
+            cta.textContent = item.cta.label;
             div.appendChild(cta);
           }
         }
@@ -456,9 +493,11 @@ if (root) {
     fab.addEventListener('click', () => setOpen(drawer.hidden));
     closeBtn.addEventListener('click', () => setOpen(false));
     clearBtn.addEventListener('click', () => {
+      pendingStay = null;
+      savePendingStay(null);
       history = [{
         role: 'assistant',
-        text: "Chat cleared! I'm Pepper — ask me anything about our three private 3-bedroom Akron homes.",
+        text: "Chat cleared! I'm Pepper — ask me anything about our three private 3-bedroom Akron homes or tell me your dates to reserve.",
         intent: 'welcome',
       }];
       saveHistory(history);
@@ -486,6 +525,13 @@ if (root) {
       drawer.style.height = `${Math.max(400, Math.min(window.innerHeight - 110, rStartH + dh))}px`;
     });
     window.addEventListener('pointerup', () => { resizing = false; });
+    const clampDrawerOnResize = () => {
+      if (window.innerWidth < 640) {
+        drawer.style.width = '';
+        drawer.style.height = '';
+      }
+    };
+    window.addEventListener('resize', clampDrawerOnResize, { passive: true });
 
     const handleUserText = async (rawText) => {
       const text = String(rawText || '').trim();
@@ -501,6 +547,40 @@ if (root) {
 
       clearTimeout(revertTimer);
       setAvatarState('thinking');
+
+      if (isInsult(text)) {
+        await new Promise(r => setTimeout(r, reducedMotion ? 20 : 180));
+        history.push({ role: 'assistant', text: INSULT_REPLY, intent: 'insult' });
+        saveHistory(history);
+        renderThread();
+        setAvatarState('stuck', 'Laughing it off');
+        revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
+        return;
+      }
+
+      // Smart multi-turn stay/date/duration booking engine (deterministic, instant, with one-click Reserve CTA)
+      const stayResult = parseStayIntent(text, pendingStay, new Date());
+      if (stayResult.matched) {
+        pendingStay = stayResult.stay;
+        savePendingStay(pendingStay);
+        if (pendingStay?.unitId && knowledge.properties?.[pendingStay.unitId]) {
+          currentPropertyId = pendingStay.unitId;
+        }
+        await new Promise(r => setTimeout(r, reducedMotion ? 20 : 180));
+        const built = buildStayReply(pendingStay, livePricing, { basePath: getBookingBasePath() });
+        const safe = safeReply(built.text, built.allowedAmounts || []);
+        history.push({
+          role: 'assistant',
+          text: safe,
+          intent: 'availability',
+          cta: built.cta,
+        });
+        saveHistory(history);
+        renderThread();
+        setAvatarState('talking');
+        revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
+        return;
+      }
 
       const cleaned = sanitizeHistory(history.slice(0, -1)).slice(-6);
       const localIntent = detectIntentWithHistory(text, cleaned);
@@ -522,34 +602,20 @@ if (root) {
           if (r.ok) {
             const data = await r.json();
             if (data.reply_token) saveReplyToken(data.reply_token);
-            if (typeof data.reply === 'string' && data.reply.trim()) {
-              const workerPunted =
-                data.intent === 'stuck_question' ||
-                data.animation === 'stuck' ||
-                data.live === false ||
-                /double-check that with the host|ask the host/i.test(data.reply);
-              const hasLocalAnswer = Boolean(localIntent && localIntent !== 'unknown');
-              if (!(workerPunted && hasLocalAnswer)) {
-                const allowed = data.reply.match(/\$\d[\d,]*(?:\.\d+)?/g) || [];
-                const safe = safeReply(data.reply, allowed);
-                history.push({
-                  role: 'assistant',
-                  text: safe,
-                  intent: data.intent || localIntent || 'free_text',
-                  queued: Boolean(data.queued),
-                  sourceQuestion: data.queued ? text : undefined,
-                });
-                saveHistory(history);
-                renderThread();
-                const nextState = data.animation === 'stuck' ? 'stuck' : 'talking';
-                const nextLabel = nextState === 'stuck'
-                  ? (data.intent === 'insult' ? 'Laughing it off' : 'Checking with host')
-                  : 'Answering';
-                setAvatarState(nextState, nextLabel);
-                clearTimeout(revertTimer);
-                revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
-                return;
-              }
+            if (typeof data.reply === 'string' && data.reply.trim() && !isHostEscalationReply(data)) {
+              const allowed = data.reply.match(/\$\d[\d,]*(?:\.\d+)?/g) || [];
+              const safe = safeReply(data.reply, allowed);
+              history.push({
+                role: 'assistant',
+                text: safe,
+                intent: data.intent || localIntent || 'free_text',
+              });
+              saveHistory(history);
+              renderThread();
+              setAvatarState('talking', 'Answering');
+              clearTimeout(revertTimer);
+              revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
+              return;
             }
           }
         } catch {
@@ -557,16 +623,7 @@ if (root) {
         }
       }
 
-      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 240));
-      if (isInsult(text)) {
-        history.push({ role: 'assistant', text: INSULT_REPLY, intent: 'insult' });
-        saveHistory(history);
-        renderThread();
-        setAvatarState('stuck', 'Laughing it off');
-        revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
-        return;
-      }
-
+      await new Promise(r => setTimeout(r, reducedMotion ? 20 : 200));
       const reply = answer(knowledge, propId, localIntent, livePricing, text);
       history.push({ role: 'assistant', text: reply, intent: localIntent || 'contact' });
       saveHistory(history);
@@ -640,7 +697,7 @@ if (root) {
       if (found === 0) {
         history.push({
           role: 'assistant',
-          text: 'No new host replies matched that email yet — check back soon, or tap Message host to send an update.',
+          text: 'No new host replies matched that email yet — check back soon, or email oilgaterealty@gmail.com for an update.',
           intent: 'host_reply_check',
         });
         saveHistory(history);
