@@ -1,42 +1,42 @@
 {
-    "enabled":  true,
-    "mode":  "live",
-    "brandName":  "Oilgate Vacation Rentals",
-    "currency":  "usd",
-    "stripePublishableKey":  "pk_live_51PGB8gGJpRJ7m2nPxKYDLiwOobudJAsYoVbXuN9Q74MAoirEfg2MCoGJqcNtq9u88dH68yh0p61xU4Vai9Vk1ggf00KHIAVCjx",
-    "paymentIntentEndpoint":  "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent",
-    "returnUrl":  "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
-    "applePayDomainVerified":  true,
-    "securityDeposit":  {
-                            "enabled":  true,
-                            "defaultAmountCents":  10000,
-                            "captureMethod":  "automatic",
-                            "autoRefundDelayHours":  48,
-                            "refundWindowNote":  "Collected once with your stay and automatically refunded in full to your original payment method 48 hours after checkout with no action needed on clean stays."
-                        },
-    "lodgifyChannelSync":  {
-                               "enabled":  true,
-                               "channels":  [
-                                                "airbnb",
-                                                "vrbo",
-                                                "booking_com"
-                                            ]
-                           },
-    "wallets":  {
-                    "cards":  true,
-                    "applePay":  true,
-                    "googlePay":  true,
-                    "cashAppPay":  true,
-                    "paypal":  true,
-                    "venmo":  "ready_via_paypal_sdk"
-                },
-    "paypalVenmo":  {
-                        "enabled":  false,
-                        "clientId":  "",
-                        "fundingSources":  [
-                                               "paypal",
-                                               "venmo"
-                                           ]
-                    },
-    "lodgifyFallback":  true
+  "enabled": true,
+  "mode": "live",
+  "brandName": "Oilgate Vacation Rentals",
+  "currency": "usd",
+  "stripePublishableKey": "pk_live_51PGB8gGJpRJ7m2nPxKYDLiwOobudJAsYoVbXuN9Q74MAoirEfg2MCoGJqcNtq9u88dH68yh0p61xU4Vai9Vk1ggf00KHIAVCjx",
+  "paymentIntentEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent",
+  "returnUrl": "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
+  "applePayDomainVerified": true,
+  "securityDeposit": {
+    "enabled": true,
+    "defaultAmountCents": 10000,
+    "captureMethod": "automatic",
+    "autoRefundDelayHours": 48,
+    "refundWindowNote": "Collected once with your stay and automatically refunded in full to your original payment method 48 hours after checkout with no action needed on clean stays."
+  },
+  "lodgifyChannelSync": {
+    "enabled": true,
+    "channels": [
+      "airbnb",
+      "vrbo",
+      "booking_com"
+    ]
+  },
+  "wallets": {
+    "cards": true,
+    "applePay": true,
+    "googlePay": true,
+    "cashAppPay": true,
+    "paypal": false,
+    "venmo": false
+  },
+  "paypalVenmo": {
+    "enabled": false,
+    "clientId": "",
+    "fundingSources": [
+      "paypal",
+      "venmo"
+    ]
+  },
+  "lodgifyFallback": true
 }

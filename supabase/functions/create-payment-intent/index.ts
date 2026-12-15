@@ -28,6 +28,136 @@ const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
 const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h = 2 days post-checkout
 const MAX_AUTO_REFUND_DELAY_HOURS = 336;
 
+const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
+const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
+
+async function verifyOilgateUser(authHeader: string | null): Promise<{ id: string; email: string; fullName: string; phone: string } | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  try {
+    const res = await fetch(`${OGID_SUPABASE_URL}/auth/v1/user`, {
+      headers: { 'Authorization': `Bearer ${token}`, 'apikey': OGID_ANON_KEY }
+    });
+    if (!res.ok) return null;
+    const u = await res.json();
+    if (!u?.id || !u?.email) return null;
+    const meta = u.user_metadata || {};
+    return {
+      id: String(u.id),
+      email: String(u.email).trim().toLowerCase(),
+      fullName: String(meta.full_name || meta.name || '').trim(),
+      phone: String(u.phone || meta.phone || '').trim()
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveOrCreateStripeCustomer(opts: {
+  stripeSecret: string;
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  ogUser: { id: string; email: string; fullName: string; phone: string } | null;
+  guestName: string;
+  guestEmail: string;
+  guestPhone: string;
+  saveCard: boolean;
+}): Promise<{ customerId: string | null; customerSessionClientSecret: string | null }> {
+  const { stripeSecret, supabaseUrl, serviceRoleKey, ogUser, guestName, guestEmail, guestPhone, saveCard } = opts;
+  if (!ogUser && !saveCard) return { customerId: null, customerSessionClientSecret: null };
+  const effectiveEmail = (ogUser?.email || guestEmail || '').trim().toLowerCase();
+  if (!effectiveEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(effectiveEmail)) {
+    return { customerId: null, customerSessionClientSecret: null };
+  }
+  const dbHeaders = {
+    'apikey': serviceRoleKey,
+    'Authorization': `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json'
+  };
+
+  let existingCustomerId: string | null = null;
+  if (supabaseUrl && serviceRoleKey && ogUser) {
+    const profRes = await fetch(
+      `${supabaseUrl}/rest/v1/guest_payment_profiles?ogid_user_id=eq.${encodeURIComponent(ogUser.id)}&select=stripe_customer_id`,
+      { headers: dbHeaders }
+    ).catch(() => null);
+    if (profRes?.ok) {
+      const rows = await profRes.json().catch(() => []);
+      if (Array.isArray(rows) && rows[0]?.stripe_customer_id) {
+        existingCustomerId = String(rows[0].stripe_customer_id);
+      }
+    }
+  }
+
+  let customerId = existingCustomerId;
+  if (!customerId) {
+    const listRes = await fetch(
+      `https://api.stripe.com/v1/customers?email=${encodeURIComponent(effectiveEmail)}&limit=1`,
+      { headers: { 'Authorization': `Bearer ${stripeSecret}` } }
+    ).catch(() => null);
+    if (listRes?.ok) {
+      const listJson = await listRes.json().catch(() => null);
+      if (Array.isArray(listJson?.data) && listJson.data[0]?.id) {
+        customerId = String(listJson.data[0].id);
+      }
+    }
+  }
+
+  if (!customerId) {
+    const cForm = new URLSearchParams();
+    cForm.set('email', effectiveEmail);
+    if (guestName || ogUser?.fullName) cForm.set('name', guestName || ogUser?.fullName || '');
+    if (guestPhone || ogUser?.phone) cForm.set('phone', guestPhone || ogUser?.phone || '');
+    if (ogUser?.id) cForm.set('metadata[ogid_user_id]', ogUser.id);
+    const createRes = await fetch('https://api.stripe.com/v1/customers', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: cForm.toString()
+    }).catch(() => null);
+    if (createRes?.ok) {
+      const created = await createRes.json().catch(() => null);
+      if (created?.id) customerId = String(created.id);
+    }
+  }
+
+  if (customerId && supabaseUrl && serviceRoleKey && ogUser) {
+    await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?on_conflict=ogid_user_id`, {
+      method: 'POST',
+      headers: { ...dbHeaders, 'Prefer': 'resolution=merge-duplicates' },
+      body: JSON.stringify({
+        ogid_user_id: ogUser.id,
+        email: effectiveEmail,
+        full_name: guestName || ogUser.fullName || null,
+        phone: guestPhone || ogUser.phone || null,
+        stripe_customer_id: customerId,
+        updated_at: new Date().toISOString()
+      })
+    }).catch(() => undefined);
+  }
+
+  let customerSessionClientSecret: string | null = null;
+  if (customerId) {
+    const csForm = new URLSearchParams();
+    csForm.set('customer', customerId);
+    csForm.set('components[payment_element][enabled]', 'true');
+    csForm.set('components[payment_element][features][payment_method_redisplay]', 'enabled');
+    csForm.set('components[payment_element][features][payment_method_save]', 'enabled');
+    csForm.set('components[payment_element][features][payment_method_save_usage]', 'off_session');
+    const csRes = await fetch('https://api.stripe.com/v1/customer_sessions', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: csForm.toString()
+    }).catch(() => null);
+    if (csRes?.ok) {
+      const csJson = await csRes.json().catch(() => null);
+      if (csJson?.client_secret) customerSessionClientSecret = String(csJson.client_secret);
+    }
+  }
+
+  return { customerId, customerSessionClientSecret };
+}
+
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
   return {
@@ -207,6 +337,20 @@ Deno.serve(async (req: Request) => {
   const guestName = String(body.guestName || '').trim().slice(0, 120);
   const guestEmail = String(body.guestEmail || '').trim().slice(0, 160);
   const guestPhone = String(body.guestPhone || '').trim().slice(0, 40);
+  const saveCard = body.saveCard === true;
+  const ogUser = await verifyOilgateUser(req.headers.get('authorization'));
+  const supabaseUrlPre = Deno.env.get('SUPABASE_URL') || '';
+  const serviceRoleKeyPre = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const { customerId, customerSessionClientSecret } = await resolveOrCreateStripeCustomer({
+    stripeSecret,
+    supabaseUrl: supabaseUrlPre,
+    serviceRoleKey: serviceRoleKeyPre,
+    ogUser,
+    guestName,
+    guestEmail,
+    guestPhone,
+    saveCard
+  });
 
   const dateTag = arrival ? arrival.replace(/-/g, '') : new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const randomSuffix = crypto.randomUUID().slice(0, 6).toUpperCase();
@@ -234,6 +378,8 @@ Deno.serve(async (req: Request) => {
   formParams.set('automatic_payment_methods[enabled]', 'true');
   formParams.set('automatic_payment_methods[allow_redirects]', 'always');
   formParams.set('description', description);
+  if (customerId) formParams.set('customer', customerId);
+  if (saveCard && customerId) formParams.set('setup_future_usage', 'off_session');
   if (guestEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail)) {
     formParams.set('receipt_email', guestEmail);
   }
@@ -270,7 +416,7 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-${guestEmail || 'anon'}`
+  const idempotencyKey = `ovr-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-${guestEmail || 'anon'}-${saveCard ? 'save' : 'once'}-${customerId || 'nocust'}`
     .slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
@@ -335,6 +481,9 @@ Deno.serve(async (req: Request) => {
           currency: 'usd',
           stripe_payment_intent_id: stripeJson.id,
           stripe_mode: stripeMode,
+    stripeCustomerId: customerId,
+    customerSessionClientSecret,
+    saveCardEnabled: Boolean(saveCard && customerId),
           payment_status: 'pending_payment'
         })
       });

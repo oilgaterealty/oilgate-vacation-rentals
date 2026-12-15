@@ -547,3 +547,36 @@
   line-height: 1.5;
   color: var(--muted, #535c67);
 }
+
+.up-ogid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: #f5f7fa;
+  border: 1px solid rgba(1, 35, 66, 0.12);
+  font-size: 13px;
+  color: #17202b;
+}
+.up-ogid-link {
+  border: 0;
+  background: transparent;
+  color: #012342;
+  font-weight: 700;
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  padding: 0;
+}
+.up-save-card-row {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #faf8f4;
+  border: 1px solid #e5dfd3;
+}

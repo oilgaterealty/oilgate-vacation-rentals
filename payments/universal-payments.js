@@ -23,7 +23,7 @@ import {
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
   buildLodgifyFallbackUrl
-} from './payments-core.js';
+} from './payments-core.js?v=20261215ogid1';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -235,6 +235,7 @@ export async function mountUniversalCheckout({
     guestEmail: '',
     guestPhone: '',
     termsAccepted: false,
+    saveCard: false,
     submitting: false,
     stripeReady: false,
     stripeInstance: null,
@@ -330,6 +331,10 @@ export async function mountUniversalCheckout({
           <form class="up-form" data-up-form novalidate>
             <div class="up-section">
               <h3 class="up-section-title">1. Guest details</h3>
+              <div class="up-ogid-bar" data-up-ogid-bar>
+                <span data-up-ogid-status>Have an Oilgate ID? Sign in to pre-fill details &amp; save your card.</span>
+                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign in with Oilgate ID</button>
+              </div>
               ${
                 isDepositOnly
                   ? `
@@ -370,10 +375,16 @@ export async function mountUniversalCheckout({
               <div data-up-stripe-area hidden>
                 <div class="up-express-wrap" data-up-express-wrap hidden>
                   <div id="up-express-checkout"></div>
-                  <div class="up-divider"><span>Or pay with card, bank wallet, or PayPal</span></div>
+                  <div class="up-divider"><span>Or pay with card or digital wallet</span></div>
                 </div>
                 <div id="up-payment-element" class="up-payment-element"></div>
                 <div id="up-paypal-venmo-slot" class="up-paypal-slot" hidden></div>
+                <div class="up-save-card-row" data-up-save-card-wrap hidden>
+                  <label class="up-checkbox">
+                    <input type="checkbox" id="up-save-card" name="saveCard" checked>
+                    <span>Save card for future stays (Oilgate ID)</span>
+                  </label>
+                </div>
               </div>
 
               <div class="up-preview-box" data-up-preview-box>
@@ -841,7 +852,75 @@ export async function mountUniversalCheckout({
   // Event wiring for live stay & deposit updates
   staySelect.addEventListener('change', () => {
     state.propertyId = staySelect.value;
-    renderQuote();
+  
+  const ogidStatusEl = root.querySelector('[data-up-ogid-status]');
+  const ogidSigninBtn = root.querySelector('[data-up-ogid-signin]');
+  const saveCardWrap = root.querySelector('[data-up-save-card-wrap]');
+  const saveCardInput = root.querySelector('#up-save-card');
+
+  if (ogidSigninBtn) {
+    ogidSigninBtn.addEventListener('click', () => {
+      window.OilgateAccount?.openAuthModal?.('signin');
+    });
+  }
+
+  let lastOgSignedIn = false;
+  const applyOilgateAccountState = (acct, allowReinit = false) => {
+    const signedIn = Boolean(acct?.signedIn);
+    const prof = acct?.profile;
+    if (signedIn) {
+      if (ogidStatusEl) {
+        const who = prof?.fullName || prof?.email || 'Oilgate ID';
+        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) — details pre-filled.`;
+      }
+      if (ogidSigninBtn) ogidSigninBtn.hidden = true;
+      if (saveCardWrap) saveCardWrap.hidden = false;
+      if (saveCardInput && !lastOgSignedIn) {
+        saveCardInput.checked = true;
+        state.saveCard = true;
+      }
+      if (prof?.fullName && !nameInput.value.trim()) {
+        nameInput.value = prof.fullName;
+        state.guestName = prof.fullName;
+      }
+      if (prof?.email && !emailInput.value.trim()) {
+        emailInput.value = prof.email;
+        state.guestEmail = prof.email;
+      }
+      if (prof?.phone && !phoneInput.value.trim()) {
+        phoneInput.value = prof.phone;
+        state.guestPhone = prof.phone;
+      }
+    } else {
+      if (ogidStatusEl) ogidStatusEl.textContent = 'Have an Oilgate ID? Sign in to pre-fill details & save your card.';
+      if (ogidSigninBtn) ogidSigninBtn.hidden = false;
+      if (saveCardWrap) saveCardWrap.hidden = true;
+      state.saveCard = false;
+    }
+    const changedAuth = signedIn !== lastOgSignedIn;
+    lastOgSignedIn = signedIn;
+    if (allowReinit && changedAuth && validation.readyForStripe) {
+      initializeStripeElements();
+    }
+  };
+
+  if (saveCardInput) {
+    saveCardInput.addEventListener('change', () => {
+      state.saveCard = Boolean(saveCardInput.checked);
+      if (validation.readyForStripe && lastOgSignedIn) {
+        initializeStripeElements();
+      }
+    });
+  }
+
+  if (window.OilgateAccount?.getState) {
+    applyOilgateAccountState(window.OilgateAccount.getState(), false);
+  }
+  window.addEventListener('og-account:changed', (ev) => {
+    applyOilgateAccountState(ev.detail, true);
+  });
+
+  renderQuote();
   });
 
   if (arrivalInput) {

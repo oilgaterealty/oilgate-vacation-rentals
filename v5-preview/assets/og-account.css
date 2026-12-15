@@ -1,0 +1,386 @@
+﻿/* Oilgate ID — Universal 32px Account Circle, Menu & Auth Modal */
+
+.og-acct-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: 10px;
+  flex: 0 0 auto;
+}
+
+.top-right-group {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.og-acct-btn {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  background: #ffffff;
+  color: #000000;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  overflow: hidden;
+  box-shadow: 0 2px 10px rgba(1, 18, 36, 0.35);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+.og-acct-btn:hover,
+.og-acct-btn:focus-visible {
+  transform: scale(1.06);
+  border-color: var(--gold, #fea802);
+  box-shadow: 0 4px 14px rgba(1, 18, 36, 0.45);
+  outline: none;
+}
+
+.og-acct-btn svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.og-acct-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.og-acct-menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 256px;
+  background: #ffffff;
+  color: #111827;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 12px;
+  box-shadow: 0 18px 44px rgba(1, 18, 36, 0.24);
+  padding: 8px;
+  z-index: 90;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+}
+
+.og-acct-menu[hidden] {
+  display: none;
+}
+
+.og-acct-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 10px;
+  border-bottom: 1px solid #ece7dd;
+  margin-bottom: 6px;
+}
+
+.og-acct-avatar-lg {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffffff;
+  background: #0f2537;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.og-acct-avatar-lg img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.og-acct-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #012342;
+  line-height: 1.25;
+  word-break: break-word;
+}
+
+.og-acct-email {
+  font-size: 12px;
+  color: #535c67;
+  line-height: 1.3;
+  word-break: break-all;
+}
+
+.og-acct-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #17202b;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-acct-item:hover,
+.og-acct-item:focus-visible {
+  background: #f5f2eb;
+  color: #012342;
+  outline: none;
+}
+
+.og-acct-item--danger {
+  color: #b42318;
+  border-top: 1px solid #ece7dd;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-radius: 0 0 8px 8px;
+}
+
+.og-acct-item--danger:hover {
+  background: #fef3f2;
+  color: #912018;
+}
+
+/* Modal */
+.og-auth-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(1, 20, 40, 0.62);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.og-auth-backdrop[hidden] {
+  display: none;
+}
+
+.og-auth-modal {
+  width: 100%;
+  max-width: 420px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: #ffffff;
+  color: #17202b;
+  border-radius: 14px;
+  border: 1px solid rgba(1, 35, 66, 0.14);
+  box-shadow: 0 24px 60px rgba(1, 16, 34, 0.38);
+  padding: 22px;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+}
+
+.og-auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.og-auth-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: #012342;
+}
+
+.og-auth-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid #e2ddd3;
+  background: #ffffff;
+  color: #374151;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.og-auth-close:hover {
+  background: #f7f4ee;
+}
+
+.og-auth-sub {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: #535c67;
+}
+
+.og-auth-tabs {
+  display: flex;
+  gap: 16px;
+  border-bottom: 1px solid #e5dfd3;
+  margin-bottom: 16px;
+}
+
+.og-auth-tab {
+  border: 0;
+  background: transparent;
+  padding: 8px 2px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #535c67;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+
+.og-auth-tab.is-active {
+  color: #012342;
+  border-bottom-color: #012342;
+}
+
+.og-auth-field {
+  margin-bottom: 12px;
+}
+
+.og-auth-field label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #17202b;
+  margin-bottom: 5px;
+}
+
+.og-auth-field input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid #d5cfc3;
+  border-radius: 8px;
+  font-size: 14.5px;
+  color: #111827;
+  background: #ffffff;
+}
+
+.og-auth-field input:focus {
+  outline: none;
+  border-color: #012342;
+  box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.25);
+}
+
+.og-auth-submit {
+  width: 100%;
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #012342;
+  color: #ffffff;
+  font-size: 14.5px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 4px;
+}
+
+.og-auth-submit:hover {
+  background: #02325d;
+}
+
+.og-auth-submit:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.og-auth-google {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid #d5cfc3;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #17202b;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 10px;
+}
+
+.og-auth-google:hover {
+  background: #f9f7f2;
+}
+
+.og-auth-msg {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  min-height: 18px;
+}
+
+.og-auth-msg.is-error {
+  color: #b42318;
+}
+
+.og-auth-msg.is-success {
+  color: #0f6b47;
+}
+
+.og-acct-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0 0;
+}
+
+.og-acct-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid #e5dfd3;
+  border-radius: 10px;
+  background: #faf8f4;
+  font-size: 13.5px;
+}
+
+.og-acct-remove-btn {
+  border: 1px solid #e5c6c3;
+  background: #ffffff;
+  color: #b42318;
+  border-radius: 6px;
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@media (max-width: 768px) {
+  .og-acct-wrap {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    margin-left: 0;
+    z-index: 30;
+  }
+  .top-location {
+    padding-right: 40px;
+  }
+}

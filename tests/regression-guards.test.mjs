@@ -116,11 +116,25 @@ test('7. Mobile-only hero shift & 2x translucent photo-backed modals locked in v
   assert.ok(v5css.includes('rgba(1, 35, 66, 0.36)'), '.promise-square must keep 0.36 alpha');
 });
 
-test('8. No custom Sign-In pill regression & no duplicate root pepper copies', () => {
+test('8. Clean 32px Oilgate ID account circle wired (no clunky Sign-In pill) & no duplicate root pepper copies', () => {
+  const ACCOUNT_PAGES = [
+    'index.html',
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+    'direct/index.html',
+    'direct/checkout.html',
+  ];
   for (const rel of LIVE_HTML_FILES) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(!html.includes('oilgate-id.js') && !html.includes('oilgate-id.css'), `${rel} must not inject custom oilgate-id pill`);
+    assert.ok(!html.includes('oilgate-id.js') && !html.includes('oilgate-id.css'), `${rel} must not inject old clunky oilgate-id pill`);
   }
+  for (const rel of ACCOUNT_PAGES) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(html.includes('og-account.js') && html.includes('og-account.css'), `${rel} must include clean Oilgate ID account circle assets`);
+  }
+  const ogCss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.css'), 'utf8');
+  assert.match(ogCss, /\.og-acct-btn\s*\{[^}]*width:\s*32px[^}]*height:\s*32px[^}]*border-radius:\s*50%/s, '.og-acct-btn must be a 32x32 circle (never a pill)');
   for (const dup of ['pepper.js', 'pepper.css', 'pepper-core.js', 'pepper-knowledge.json']) {
     assert.equal(fs.existsSync(path.join(ROOT, dup)), false, `Duplicate root file must not exist: ${dup}`);
   }
@@ -239,4 +253,26 @@ test('13. Checkout payment method pills use real full-color official brand marks
   const badgeFn = upJs.match(/function renderMethodBadges\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
   assert.ok(!badgeFn.includes('currentColor'), 'renderMethodBadges must not use monochrome currentColor icons');
   assert.ok(upCss.includes('background: #ffffff'), '.up-badge must use crisp white pill surface so full-color brand logos pop');
+});
+
+test('14. Unlive Venmo/PayPal badges hidden when paypalVenmo.enabled is false + Save Card & Oilgate ID wired', async () => {
+  const { validatePaymentsConfig } = await import('../payments/payments-core.js');
+  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
+  assert.equal(cfg.paypalVenmo.enabled, false);
+  const res = validatePaymentsConfig(cfg);
+  assert.equal(res.capabilities.wallets.venmoReady, false, 'Unlive Venmo badge must stay hidden when paypalVenmo.enabled is false');
+  assert.equal(res.capabilities.wallets.paypal, false, 'Unlive PayPal badge must stay hidden when not active');
+  assert.equal(res.capabilities.wallets.cards, true);
+  assert.equal(res.capabilities.wallets.applePay, true);
+  assert.equal(res.capabilities.wallets.googlePay, true);
+  assert.equal(res.capabilities.wallets.cashAppPay, true);
+
+  const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215ogid1'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215ogid1'), 'checkout.html must cache-bust universal-payments.js');
+
+  const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
+  assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
+  assert.ok(fs.existsSync(path.join(ROOT, 'supabase/migrations/20261215_guest_payment_profiles.sql')), 'guest_payment_profiles migration must exist');
+  assert.ok(fs.existsSync(path.join(ROOT, 'supabase/functions/guest-profile/index.ts')), 'guest-profile Edge Function must exist');
 });
