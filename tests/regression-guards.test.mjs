@@ -354,7 +354,7 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
     'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261215fix7'), `${rel} must cache-bust og-account.css?v=20261215fix7`);
+    assert.ok(html.includes('og-account.css?v=20261215fix8'), `${rel} must cache-bust og-account.css?v=20261215fix8`);
     assert.ok(html.includes('og-account.js?v=20261215fix7'), `${rel} must cache-bust og-account.js?v=20261215fix7`);
   }
 });
