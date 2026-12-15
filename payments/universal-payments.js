@@ -1,5 +1,5 @@
 /**
- * Oilgate Universal Online Payments ? Browser Adapter
+ * Oilgate Universal Online Payments — Browser Adapter
  *
  * Mounts Stay Review first, followed by Guest Details, interactive logo-only
  * Payment Method selector + Stripe Express Checkout & Payment Element, and
@@ -19,7 +19,7 @@ import {
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
   buildLodgifyFallbackUrl
-} from './payments-core.js?v=20261215pay5';
+} from './payments-core.js?v=20261215fix7';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -35,9 +35,7 @@ const CHANNEL_LABELS = Object.freeze({
 });
 
 const METHOD_DISPLAY_NAMES = Object.freeze({
-  visa: 'Visa',
-  mastercard: 'Mastercard',
-  amex: 'American Express',
+  card: 'Card',
   'apple-pay': 'Apple Pay',
   'google-pay': 'Google Pay',
   cashapp: 'Cash App',
@@ -100,31 +98,15 @@ function renderMethodButtons(wallets) {
   const items = [];
   if (wallets.cards) {
     items.push({
-      id: 'visa',
-      ariaLabel: 'Pay with Visa',
+      id: 'card',
+      ariaLabel: 'Pay with Card (Visa, Mastercard, American Express)',
       svg:
-        '<svg class="up-brand-visa" viewBox="0 0 54 22" width="54" height="22" aria-hidden="true">' +
-        '<text x="27" y="17.5" text-anchor="middle" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="800" font-style="italic" font-size="18" letter-spacing="-0.6" fill="#1A1F71">VISA</text>' +
-        '</svg>'
-    });
-    items.push({
-      id: 'mastercard',
-      ariaLabel: 'Pay with Mastercard',
-      svg:
-        '<svg class="up-brand-mc" viewBox="0 0 38 24" width="38" height="24" aria-hidden="true">' +
-        '<circle cx="14" cy="12" r="8.5" fill="#EB001B"/>' +
-        '<circle cx="24" cy="12" r="8.5" fill="#F79E1B"/>' +
-        '<path d="M19 5.3a8.5 8.5 0 0 0 0 13.4 8.5 8.5 0 0 0 0-13.4z" fill="#FF5F00"/>' +
-        '</svg>'
-    });
-    items.push({
-      id: 'amex',
-      ariaLabel: 'Pay with American Express',
-      svg:
-        '<svg class="up-brand-amex" viewBox="0 0 46 24" width="46" height="24" aria-hidden="true">' +
-        '<rect width="46" height="24" rx="4" fill="#2E77BC"/>' +
-        '<text x="23" y="15.6" text-anchor="middle" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="800" font-size="9.8" letter-spacing="0.35" fill="#FFFFFF">AMEX</text>' +
-        '</svg>'
+        '<span class="up-method-card-label">Card</span>' +
+        '<span class="up-method-card-marks" aria-hidden="true">' +
+        '<svg class="up-brand-visa" viewBox="0 0 42 18" width="34" height="15" aria-hidden="true"><text x="21" y="14" text-anchor="middle" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="800" font-style="italic" font-size="14" letter-spacing="-0.5" fill="#1A1F71">VISA</text></svg>' +
+        '<svg class="up-brand-mc" viewBox="0 0 30 18" width="24" height="15" aria-hidden="true"><circle cx="11" cy="9" r="6.5" fill="#EB001B"/><circle cx="19" cy="9" r="6.5" fill="#F79E1B"/><path d="M15 3.9a6.5 6.5 0 0 0 0 10.2 6.5 6.5 0 0 0 0-10.2z" fill="#FF5F00"/></svg>' +
+        '<svg class="up-brand-amex" viewBox="0 0 36 18" width="28" height="15" aria-hidden="true"><rect width="36" height="18" rx="3" fill="#2E77BC"/><text x="18" y="12" text-anchor="middle" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="800" font-size="8" letter-spacing="0.25" fill="#FFFFFF">AMEX</text></svg>' +
+        '</span>'
     });
   }
   if (wallets.applePay) {
@@ -270,6 +252,10 @@ export async function mountUniversalCheckout({
     expressAvailable: false,
     submitting: false,
     stripeReady: false,
+    selectedMethod: 'card',
+    expressAvailable: false,
+    expressMethods: null,
+    paypalMounted: false,
     stripeInstance: null,
     elements: null,
     paymentElement: null,
@@ -290,7 +276,7 @@ export async function mountUniversalCheckout({
     if (heroTitleEl) heroTitleEl.textContent = 'Refundable security deposit';
     if (heroLeadEl) {
       heroLeadEl.textContent =
-        'Refundable $100 security deposit released after checkout inspection ? No cleaning fees, ever';
+        'Refundable $100 security deposit released after checkout inspection \u00b7 No cleaning fees, ever';
     }
   }
 
@@ -335,7 +321,7 @@ export async function mountUniversalCheckout({
 
   const testBadgeHtml = validation.mode === 'test'
     ? '<span class="up-mode-pill is-test">Test Mode</span>'
-    : '<span class="up-mode-pill is-live">Encrypted Checkout</span>';
+    : '';
 
   const panelTitle = isDepositOnly
     ? 'Pay your refundable security deposit'
@@ -354,7 +340,7 @@ export async function mountUniversalCheckout({
               <img data-up-prop-img src="../v4-preview/photos/u1/hero.webp" width="320" height="200" alt="Oakdale / Unit 1">
               <div>
                 <strong data-up-prop-name>Oakdale / Unit 1</strong>
-                <span data-up-prop-meta>3 Bedrooms ? 3 Beds ? 1 Bathroom ? Up to 6 guests</span>
+                <span data-up-prop-meta>3 Bedrooms &middot; 3 Beds &middot; 1 Bathroom &middot; Up to 6 guests</span>
               </div>
             </div>
 
@@ -393,8 +379,10 @@ export async function mountUniversalCheckout({
               <div class="up-total-row"><dt>Total due today (USD)</dt><dd data-up-total>$0.00</dd></div>
             </dl>
 
-            <p class="up-deposit-note" data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>${DEPOSIT_POLICY_NOTE}</p>
-            <p class="up-summary-note">Check-in 3:00 PM ? Check-out 11:00 AM ? Door code sent at 2:45 PM.</p>
+            <ul class="up-policy-bullets" data-up-policy-bullets>
+              <li data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>${DEPOSIT_POLICY_NOTE}</li>
+              <li>Check-in 3:00 PM &middot; Check-out 11:00 AM &middot; Door code sent at 2:45 PM.</li>
+            </ul>
           </div>
         </aside>
 
@@ -460,7 +448,6 @@ export async function mountUniversalCheckout({
               <div data-up-stripe-area hidden>
                 <div class="up-express-wrap" data-up-express-wrap hidden>
                   <div id="up-express-checkout"></div>
-                  <div class="up-divider"><span>Or pay with card or digital wallet</span></div>
                 </div>
                 <div id="up-payment-element" class="up-payment-element"></div>
                 <div id="up-paypal-venmo-slot" class="up-paypal-slot" hidden></div>
@@ -495,7 +482,7 @@ export async function mountUniversalCheckout({
             <div class="up-terms-row">
               <label class="up-checkbox">
                 <input type="checkbox" id="up-terms" name="termsAccepted" required>
-                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM ? 10 AM) and refundable security deposit terms.</span>
+                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM &ndash; 10 AM) and refundable security deposit terms.</span>
               </label>
               <p class="up-field-error" id="up-err-terms" hidden></p>
             </div>
@@ -572,79 +559,99 @@ export async function mountUniversalCheckout({
     methodHintEl.classList.toggle('is-warn', Boolean(isWarn));
   };
 
-  const selectPaymentMethod = (method) => {
-    state.selectedMethod = method;
-    if (methodGrid) methodGrid.setAttribute('data-selected-method', method);
-    if (paymentSectionEl) paymentSectionEl.setAttribute('data-selected-method', method);
+  const selectPaymentMethod = (method, { userInitiated = false } = {}) => {
+    const normalized = method || 'card';
+    state.selectedMethod = normalized;
+    if (methodGrid) methodGrid.setAttribute('data-selected-method', normalized);
+    if (paymentSectionEl) paymentSectionEl.setAttribute('data-selected-method', normalized);
 
     root.querySelectorAll('.up-method-btn').forEach(btn => {
-      const active = btn.getAttribute('data-method') === method;
+      const active = btn.getAttribute('data-method') === normalized;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
 
-    const isCard = method === 'visa' || method === 'mastercard' || method === 'amex';
-    const isExpressWallet = method === 'apple-pay' || method === 'google-pay';
-    const isCashApp = method === 'cashapp';
-    const isPaypalVenmo = method === 'paypal' || method === 'venmo';
-    const label = METHOD_DISPLAY_NAMES[method] || method;
+    const isCard = normalized === 'card';
+    const isGooglePay = normalized === 'google-pay';
+    const isApplePay = normalized === 'apple-pay';
+    const isCashApp = normalized === 'cashapp';
+    const isPaypalVenmo = normalized === 'paypal' || normalized === 'venmo';
+    const label = METHOD_DISPLAY_NAMES[normalized] || normalized;
 
     if (expressWrapEl) expressWrapEl.classList.remove('is-highlighted');
     if (paypalSlotEl) paypalSlotEl.classList.remove('is-highlighted');
-    if (paymentMountEl) {
-      paymentMountEl.classList.remove('is-highlighted', 'is-collapsed');
-    }
+    if (paymentMountEl) paymentMountEl.classList.remove('is-highlighted', 'is-collapsed');
+
+    const canShowSaveCard = Boolean(typeof lastOgSignedIn !== 'undefined' && lastOgSignedIn);
 
     if (isCard) {
-      if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
-      setMethodHint(`${label} selected ? enter your card details below.`, false);
-      try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
-      return;
-    }
-
-    const nameVal = nameInput?.value?.trim() || '';
-    const emailVal = emailInput?.value?.trim() || '';
-    const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal);
-    if (nameVal.length < 2 || !emailOk) {
-      const missingField = nameVal.length < 2 ? nameInput : emailInput;
-      setMethodHint(`Enter your name and email above to continue with ${label}.`, true);
-      if (missingField) {
-        missingField.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        missingField.focus({ preventScroll: true });
-      }
-      return;
-    }
-
-    if (isExpressWallet) {
-      if (state.expressAvailable && expressWrapEl && !expressWrapEl.hidden) {
-        expressWrapEl.classList.add('is-highlighted');
-        if (paymentMountEl) paymentMountEl.classList.add('is-collapsed');
-        setMethodHint(`${label} selected ? tap the express button below to pay.`, false);
-        expressWrapEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      } else {
-        if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
-        setMethodHint(`${label} selected ? choose ${label} below or continue with your card.`, false);
+      if (paymentMountEl) paymentMountEl.hidden = false;
+      if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
+      if (saveCardWrap) saveCardWrap.hidden = !canShowSaveCard;
+      if (expressWrapEl) expressWrapEl.hidden = true;
+      if (paypalSlotEl) paypalSlotEl.hidden = true;
+      setMethodHint('', false);
+      if (userInitiated) {
         try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
       }
       return;
     }
 
-    if (isCashApp) {
-      if (paymentMountEl) paymentMountEl.classList.add('is-highlighted');
-      setMethodHint('Cash App selected ? choose Cash App Pay below and tap Confirm & Pay.', false);
-      try { state.paymentElement?.focus?.(); } catch { /* ignore */ }
+    if (isGooglePay) {
+      if (paymentMountEl) paymentMountEl.hidden = true;
+      if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+      if (saveCardWrap) saveCardWrap.hidden = true;
+      if (paypalSlotEl) paypalSlotEl.hidden = true;
+      const gpayReady = Boolean(state.expressMethods?.googlePay || (state.expressAvailable && !state.expressMethods));
+      if (expressWrapEl) expressWrapEl.hidden = !gpayReady;
+      if (gpayReady) {
+        if (expressWrapEl) expressWrapEl.classList.add('is-highlighted');
+        setMethodHint('Google Pay selected \u2014 tap the Google Pay button below to complete checkout.', false);
+      } else {
+        setMethodHint('Google Pay is not available in this browser \u2014 choose Card, PayPal, or Venmo above.', false);
+      }
+      return;
+    }
+
+    if (isApplePay) {
+      if (paymentMountEl) paymentMountEl.hidden = true;
+      if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+      if (saveCardWrap) saveCardWrap.hidden = true;
+      if (paypalSlotEl) paypalSlotEl.hidden = true;
+      const appleReady = Boolean(state.expressMethods?.applePay);
+      if (expressWrapEl) expressWrapEl.hidden = !appleReady;
+      if (appleReady) {
+        if (expressWrapEl) expressWrapEl.classList.add('is-highlighted');
+        setMethodHint('Apple Pay selected \u2014 tap the Apple Pay button below to complete checkout.', false);
+      } else {
+        setMethodHint('Apple Pay is available on Safari / Apple devices \u2014 choose Card, Google Pay, PayPal, or Venmo above.', false);
+      }
       return;
     }
 
     if (isPaypalVenmo) {
-      if (paypalSlotEl && !paypalSlotEl.hidden) {
+      if (paymentMountEl) paymentMountEl.hidden = true;
+      if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+      if (saveCardWrap) saveCardWrap.hidden = true;
+      if (expressWrapEl) expressWrapEl.hidden = true;
+      if (paypalSlotEl) {
+        paypalSlotEl.hidden = false;
         paypalSlotEl.classList.add('is-highlighted');
-        if (paymentMountEl) paymentMountEl.classList.add('is-collapsed');
-        setMethodHint(`${label} selected ? tap the ${label} button below to complete checkout.`, false);
-        paypalSlotEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      } else {
-        setMethodHint(`${label} checkout is loading ? tap the ${label} button below when ready.`, false);
       }
+      if (state.paypalMounted) {
+        setMethodHint(`${label} selected \u2014 tap the ${label} button below to complete checkout.`, false);
+      } else {
+        setMethodHint(`${label} checkout is loading \u2014 tap the ${label} button below when ready.`, false);
+      }
+      return;
+    }
+
+    if (isCashApp) {
+      if (paymentMountEl) paymentMountEl.hidden = false;
+      if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
+      if (expressWrapEl) expressWrapEl.hidden = true;
+      if (paypalSlotEl) paypalSlotEl.hidden = true;
+      setMethodHint('Cash App selected \u2014 choose Cash App Pay below and tap Confirm & Pay.', false);
       return;
     }
 
@@ -656,7 +663,7 @@ export async function mountUniversalCheckout({
       const btn = ev.target.closest('.up-method-btn');
       if (!btn) return;
       const method = btn.getAttribute('data-method');
-      if (method) selectPaymentMethod(method);
+      if (method) selectPaymentMethod(method, { userInitiated: true });
     });
   }
 
@@ -688,11 +695,11 @@ export async function mountUniversalCheckout({
     if (!quote.ok) {
       if (!isDepositOnly) {
         root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
-        root.querySelector('[data-up-subtotal]').textContent = '?';
-        root.querySelector('[data-up-tax]').textContent = '?';
+        root.querySelector('[data-up-subtotal]').textContent = '\u2014';
+        root.querySelector('[data-up-tax]').textContent = '\u2014';
       }
-      root.querySelector('[data-up-deposit]').textContent = '?';
-      root.querySelector('[data-up-total]').textContent = '?';
+      root.querySelector('[data-up-deposit]').textContent = '\u2014';
+      root.querySelector('[data-up-total]').textContent = '\u2014';
       if (btnTotal) btnTotal.textContent = '';
       if (!isDepositOnly || state.lodgifyReservationId) {
         msgEl.className = 'up-form-msg is-error';
@@ -707,7 +714,7 @@ export async function mountUniversalCheckout({
     }
 
     if (!isDepositOnly) {
-      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} ? ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
+      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} \u00d7 ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
       root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
       root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
     }
@@ -793,7 +800,7 @@ export async function mountUniversalCheckout({
     stripeSubmitRow.hidden = false;
     previewBox.hidden = true;
     msgEl.className = 'up-form-msg';
-    msgEl.textContent = 'Preparing secure payment options?';
+    msgEl.textContent = 'Preparing secure payment options\u2026';
 
     try {
       const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
@@ -866,10 +873,11 @@ export async function mountUniversalCheckout({
           buildExpressCheckoutOptions({ buttonType: isDepositOnly ? 'pay' : 'book', wallets: resolvedConfig.wallets })
         );
         expressEl.on('ready', ({ availablePaymentMethods }) => {
+          state.expressMethods = availablePaymentMethods || null;
           if (availablePaymentMethods && Object.values(availablePaymentMethods).some(Boolean)) {
             state.expressAvailable = true;
-            expressWrapEl.hidden = false;
           }
+          selectPaymentMethod(state.selectedMethod || 'card');
         });
         expressEl.on('confirm', async () => {
           if (!validateGuestInputs()) return;
@@ -910,6 +918,7 @@ export async function mountUniversalCheckout({
       paymentEl.mount(paymentMountEl);
       state.stripeReady = true;
       msgEl.textContent = '';
+      selectPaymentMethod(state.selectedMethod || 'card');
 
       if (validation.capabilities.paypalSdkReady) {
         await mountPaypalVenmoButtons(quote);
@@ -931,8 +940,9 @@ export async function mountUniversalCheckout({
       const sdkUrl = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(resolvedConfig.paypalVenmo.clientId)}&currency=USD&enable-funding=venmo`;
       const paypal = await loadExternalScript(sdkUrl, 'paypal');
       if (!paypal?.Buttons) return;
-      slot.hidden = false;
-      slot.innerHTML = '<div class="up-divider"><span>Or check out with PayPal or Venmo</span></div><div id="up-paypal-buttons"></div>';
+      slot.innerHTML = '<div id="up-paypal-buttons"></div>';
+      state.paypalMounted = true;
+      selectPaymentMethod(state.selectedMethod || 'card');
       paypal.Buttons({
         style: { layout: 'horizontal', shape: 'rect', height: 46 },
         createOrder: (_data, actions) => {
@@ -989,10 +999,10 @@ export async function mountUniversalCheckout({
     if (signedIn) {
       if (ogidStatusEl) {
         const who = prof?.fullName || prof?.email || 'Oilgate ID';
-        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) ? details pre-filled.`;
+        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) \u2014 details pre-filled.`;
       }
       if (ogidSigninBtn) ogidSigninBtn.hidden = true;
-      if (saveCardWrap) saveCardWrap.hidden = false;
+      if (saveCardWrap) saveCardWrap.hidden = (state.selectedMethod || 'card') !== 'card';
       if (saveCardInput && !lastOgSignedIn) {
         saveCardInput.checked = true;
         state.saveCard = true;
@@ -1126,7 +1136,7 @@ export async function mountUniversalCheckout({
     state.submitting = true;
     payBtn.disabled = true;
     msgEl.className = 'up-form-msg';
-    msgEl.textContent = 'Confirming payment?';
+    msgEl.textContent = 'Confirming payment\u2026';
 
     try {
       const { error } = await state.stripeInstance.confirmPayment({
@@ -1156,6 +1166,7 @@ export async function mountUniversalCheckout({
   });
 
   renderQuote();
+  selectPaymentMethod(state.selectedMethod || 'card');
   if (validation.readyForStripe) {
     await initializeStripeElements();
   }

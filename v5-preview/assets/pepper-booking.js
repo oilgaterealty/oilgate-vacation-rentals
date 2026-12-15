@@ -256,7 +256,7 @@ export function parseStayIntent(message = '', pendingStay = null, now = new Date
   return { matched: false, stay: pendingStay };
 }
 
-export function buildDirectBookingUrl(stay, basePath = 'direct/index.html') {
+export function buildDirectBookingUrl(stay, basePath = '/direct/index.html') {
   const params = new URLSearchParams();
   if (stay?.checkin) params.set('checkin', stay.checkin);
   if (stay?.checkout) params.set('checkout', stay.checkout);
@@ -267,7 +267,7 @@ export function buildDirectBookingUrl(stay, basePath = 'direct/index.html') {
 }
 
 export function buildStayReply(stay, pricing = null, options = {}) {
-  const basePath = options.basePath || 'direct/index.html';
+  const basePath = options.basePath || '/direct/index.html';
   const unit = stay?.unitId ? UNIT_CATALOG[stay.unitId] : null;
   const nightlyNum = Number((unit && pricing?.byProperty?.[unit.id]) || pricing?.directAvg || 115.41);
   const nightlyStr = Number.isFinite(nightlyNum) ? nightlyNum.toFixed(2) : '115.41';

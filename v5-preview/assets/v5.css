@@ -1510,38 +1510,52 @@ footer.site-footer p {
 
 @media (max-width: 768px) {
   .top-inner {
-    grid-template-columns: auto 1fr;
-    gap: 8px 12px;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px 10px;
     padding: 10px 14px;
   }
   .plate { padding: 6px 10px; }
-  .plate img { height: 40px; }
+  .plate img { height: 38px; }
   .top-location {
     justify-self: end;
-    font-size: 22px;
-    letter-spacing: 0.16em;
+    font-size: 20px;
+    letter-spacing: 0.14em;
     word-spacing: -0.02em;
+    min-width: 0;
   }
-  .top nav {
+  .top nav,
+  .top-right-group {
     grid-column: 1 / -1;
     justify-self: center;
+    width: 100%;
+    min-width: 0;
   }
-  .top ul {
-    gap: 8px;
-    flex-wrap: wrap;
+  .top-right-group {
+    display: flex;
     justify-content: center;
   }
-  .top li { gap: 8px; }
-  .top ul a { font-size: 13px; }
+  .top ul {
+    gap: 6px;
+    flex-wrap: nowrap;
+    justify-content: center;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .top ul::-webkit-scrollbar { display: none; }
+  .top li { gap: 6px; flex: 0 0 auto; }
+  .top li + li::before { width: 4px; height: 4px; }
+  .top ul a { font-size: 12.5px; letter-spacing: 0.02em; }
 
   /* MOBILE HERO FIX FROM V4 — ensures Akron building & flowers clearly show */
   .hero {
     min-height: auto;
-    padding: 118px 14px 48px;
+    padding: 124px 14px 48px;
   }
-  .hero--unit {
+  .hero--unit,
+  .hero--compact {
     min-height: auto;
-    padding: 118px 14px 48px;
+    padding: 124px 14px 48px;
   }
   .hero > img.hero-bg {
     object-position: 28% 100%;

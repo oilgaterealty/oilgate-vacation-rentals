@@ -200,7 +200,7 @@ test('12. Pepper multi-turn stay/date parsing & pre-filled one-click Reserve CTA
   assert.equal(t1.stay.nights, 1);
   const r1 = core.buildStayReply(t1.stay, pricing);
   assert.equal(r1.cta.label, 'Reserve Fri, Dec 18 – Sat, Dec 19 (1 night) →');
-  assert.ok(r1.cta.href.includes('direct/index.html?checkin=2026-12-18&checkout=2026-12-19&guests=2'));
+  assert.ok(r1.cta.href.startsWith('/direct/index.html?checkin=2026-12-18&checkout=2026-12-19&guests=2'), 'Pepper CTA href must be root-relative /direct/index.html');
 
   const t2 = core.parseStayIntent('just 1 day', t1.stay, now);
   assert.equal(t2.matched, true);
@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215pay5'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215pay5'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215fix7'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215fix7'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -332,10 +332,10 @@ test('16. Checkout DOM order puts Stay Review FIRST, Guest Details second, Payme
   assert.ok(payBtnIdx > methodGridIdx, 'Confirm & Pay button must appear LAST after Payment method');
 });
 
-test('17. Interactive logo-only payment buttons (Visa, Mastercard, Amex, Apple Pay, Google Pay, PayPal, Venmo - Cash App hidden) + cache-busters', () => {
+test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, PayPal, Venmo - Cash App hidden) + cache-busters', () => {
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   const fn = upJs.match(/function renderMethodButtons\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
-  for (const id of ['visa', 'mastercard', 'amex', 'apple-pay', 'google-pay', 'paypal', 'venmo']) {
+  for (const id of ['card', 'apple-pay', 'google-pay', 'paypal', 'venmo']) {
     assert.ok(fn.includes(`id: '${id}'`), `renderMethodButtons must include separate ${id} button`);
   }
   assert.ok(fn.includes('if (wallets.cashAppPay)'), 'Cash App button must remain gated behind wallets.cashAppPay');
@@ -354,7 +354,48 @@ test('17. Interactive logo-only payment buttons (Visa, Mastercard, Amex, Apple P
     'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261215pay5'), `${rel} must cache-bust og-account.css?v=20261215pay5`);
-    assert.ok(html.includes('og-account.js?v=20261215pay5'), `${rel} must cache-bust og-account.js?v=20261215pay5`);
+    assert.ok(html.includes('og-account.css?v=20261215fix7'), `${rel} must cache-bust og-account.css?v=20261215fix7`);
+    assert.ok(html.includes('og-account.js?v=20261215fix7'), `${rel} must cache-bust og-account.js?v=20261215fix7`);
   }
+});
+
+test('18. Permanent guards: zero mojibake, zero Encrypted Checkout pill, single unified Card button, 2 policy bullets, root-relative Pepper & 404', () => {
+  const mojibakeFiles = [
+    'direct/checkout.html',
+    'payments/universal-payments.js',
+    'payments/payments-core.js',
+    'payments/universal-payments.css',
+    'v5-preview/assets/pepper.js',
+    'v5-preview/assets/pepper-booking.js',
+    'v5-preview/assets/pepper-core.js',
+  ];
+  const badPatterns = [
+    /\uFFFD/,
+    /\$\d[\d.,]*\s*\?\s*\d|nightlyRate\}\s*\?\s*\$|PM\s*\?\s*\d+\s*AM|Bedrooms\s*\?/i,
+    /selected\s*\?/i,
+    /years old\s*\?/i,
+    /Check-in[^\n]*\?/i,
+    /Akron,\s*Ohio\s*\?/i,
+  ];
+  for (const rel of mojibakeFiles) {
+    const body = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    for (const re of badPatterns) {
+      assert.equal(re.test(body), false, `${rel} failed mojibake guard (${re})`);
+    }
+  }
+
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  assert.equal(/Encrypted\s+Checkout/i.test(upJs), false, 'universal-payments.js must not render Encrypted Checkout pill');
+  const fn = upJs.match(/function renderMethodButtons\(wallets\) \{[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(fn.includes("id: 'card'"), 'renderMethodButtons must render a single unified card button');
+  assert.equal(fn.includes("id: 'visa'"), false, 'renderMethodButtons must not render separate visa button');
+  assert.equal(fn.includes("id: 'mastercard'"), false, 'renderMethodButtons must not render separate mastercard button');
+  assert.equal(fn.includes("id: 'amex'"), false, 'renderMethodButtons must not render separate amex button');
+  assert.ok(upJs.includes('class="up-policy-bullets"'), 'universal-payments.js must render two clean policy bullet points');
+
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  assert.ok(pjs.includes("getBookingBasePath = () => '/direct/index.html'"), 'pepper.js must always use root-relative /direct/index.html');
+  const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
+  assert.ok(html404.includes('href="/v5-preview/assets/v5.css'), '404.html must use root-relative /v5-preview/assets/v5.css');
+  assert.ok(html404.includes('src="/previews/img/ovr-primary.webp"'), '404.html must use root-relative /previews/img/ovr-primary.webp');
 });

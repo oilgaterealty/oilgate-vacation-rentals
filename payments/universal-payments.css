@@ -1,4 +1,4 @@
-/* Oilgate Universal Online Payments ? Mobile-first Accessible Checkout Styles */
+/* Oilgate Universal Online Payments — Mobile-first Accessible Checkout Styles */
 
 .up-main {
   background: var(--stone-light, #f7f4ee);
@@ -138,6 +138,54 @@
 .up-method-btn[data-method="paypal"] svg,
 .up-method-btn[data-method="venmo"] svg {
   height: 24px;
+}
+
+
+.up-method-btn[data-method="card"] {
+  gap: 7px;
+  padding: 6px 12px;
+}
+
+.up-method-card-label {
+  font-family: var(--sans, Inter, system-ui, sans-serif);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--navy, #012342);
+  letter-spacing: -0.01em;
+}
+
+.up-method-card-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.up-method-card-marks svg {
+  height: 15px;
+  width: auto;
+}
+
+.up-express-wrap[hidden],
+.up-paypal-slot[hidden],
+.up-payment-element[hidden],
+.up-save-card-row[hidden],
+.up-submit-row[hidden] {
+  display: none !important;
+}
+
+.up-policy-bullets {
+  margin: 14px 0 0;
+  padding: 0 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--muted, #535c67);
+}
+
+.up-policy-bullets li[hidden] {
+  display: none;
 }
 
 .up-method-hint {
@@ -520,7 +568,7 @@
 @media (max-width: 768px) {
   .hero--checkout {
     min-height: auto;
-    padding: 116px 14px 28px;
+    padding: 124px 14px 28px;
   }
 }
 

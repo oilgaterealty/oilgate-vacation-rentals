@@ -9,7 +9,7 @@ import {
   parseStayIntent,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js';
+} from './pepper-core.js?v=20261215fix7';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -122,7 +122,7 @@ if (root) {
       }
     };
     let pendingStay = loadPendingStay();
-    const getBookingBasePath = () => (/\/direct(\/|$)/.test(window.location.pathname) ? 'index.html' : 'direct/index.html');
+    const getBookingBasePath = () => '/direct/index.html';
 
     let history = loadHistory();
     if (!history.length) {
@@ -422,7 +422,7 @@ if (root) {
           if (item.role !== 'user' && item.cta && item.cta.href && item.cta.label) {
             const cta = document.createElement('a');
             cta.className = 'pepper-reserve-cta';
-            cta.href = item.cta.href;
+            cta.href = String(item.cta.href || '').replace(/^(?:\.\/)?(?:direct\/)?index\.html(?=\?|#|$)/, '/direct/index.html');
             cta.textContent = item.cta.label;
             div.appendChild(cta);
           }
