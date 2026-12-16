@@ -108,11 +108,11 @@ test('6. Pepper date/availability queries return real guidance (never "ask the h
 test('7. Mobile-only hero shift & 2x translucent photo-backed modals locked in v5.css', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
   assert.match(v5css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.hero\s*>\s*img\.hero-bg[\s\S]*?top:\s*-36%/, 'v5.css must keep mobile-only hero upward shift');
-  assert.ok(v5css.includes('rgba(1, 28, 54, 0.20)'), '.glass-book must keep 0.20 alpha');
-  assert.ok(v5css.includes('rgba(1, 29, 58, 0.22)'), '.slogan-chip must keep 0.22 alpha');
-  assert.match(v5css, /\.broll-band::after\s*\{[^}]*rgba\(1,\s*35,\s*66,\s*0\.34\)/, '.broll-band::after must keep 0.34 alpha');
-  assert.ok(v5css.includes('rgba(252, 250, 246, 0.34)'), '.squared-frame must keep 0.34 alpha');
-  assert.ok(v5css.includes('rgba(1, 35, 66, 0.28)'), '.promise-square must keep 0.28 alpha');
+  assert.ok(v5css.includes('rgba(1, 28, 54, 0.14)'), '.glass-book must keep 0.14 alpha');
+  assert.ok(v5css.includes('rgba(1, 29, 58, 0.16)'), '.slogan-chip must keep 0.16 alpha');
+  assert.match(v5css, /\.broll-band::after\s*\{[^}]*rgba\(1,\s*35,\s*66,\s*0\.24\)/, '.broll-band::after must keep 0.24 alpha');
+  assert.ok(v5css.includes('rgba(252, 250, 246, 0.22)'), '.squared-frame must keep 0.24 alpha');
+  assert.ok(v5css.includes('rgba(1, 35, 66, 0.20)'), '.promise-square must keep 0.20 alpha');
 });
 
 test('8. Clean 27px Oilgate ID account circle wired (no clunky Sign-In pill) & no duplicate root pepper copies', () => {
@@ -412,7 +412,7 @@ test('19. RESERVE button root-relative checkout, Pepper Reserve dates link, hero
   const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   assert.ok(checkoutHtml.includes('src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html must keep approved hero background');
   assert.ok(directHtml.includes('window.location.replace(target)'), 'direct/index.html must redirect to canonical /');
-  assert.ok(indexHtml.includes('src="samples/img/akron-lock3-canal.webp"'), 'index.html must keep approved hero background');
+  assert.ok(indexHtml.includes('src="v3-preview/img/akron-civic-stage.webp"'), 'index.html must use sharp akron-civic-stage.webp hero background');
   assert.ok(fs.existsSync(path.join(ROOT, 'v3-preview/img/akron-evening-skyline.webp')), 'akron-evening-skyline.webp must exist on disk');
   assert.ok(fs.existsSync(path.join(ROOT, 'samples/img/akron-lock3-canal.webp')), 'akron-lock3-canal.webp must exist on disk');
 
@@ -450,7 +450,7 @@ test('21. Moving wave-band backgrounds use two distinct Akron photos (Lock 3 flo
 
   const waveImgs = [...indexHtml.matchAll(/<img class="wave-bg" src="([^"]+)"/g)].map(m => m[1]);
   assert.equal(waveImgs.length, 2, 'index.html must have exactly 2 moving wave-band background photos');
-  assert.equal(waveImgs[0], 'samples/img/akron-lock3-canal.webp', 'Moving background #1 (#rentals) must use Lock 3 floral mural');
+  assert.equal(waveImgs[0], 'v3-preview/img/akron-stan-hywet.webp', 'Moving background #1 (#rentals) must use Stan Hywet (not duplicating hero)');
   assert.equal(waveImgs[1], 'v3-preview/img/akron-art-museum.webp', 'Moving background #2 (#pricing) must use Akron Art Museum');
   assert.notEqual(waveImgs[0], waveImgs[1], 'Moving background #1 and #2 must be two distinct photos');
   assert.ok(fs.existsSync(path.join(ROOT, waveImgs[0])), 'Moving background #1 image must exist on disk');
@@ -460,4 +460,12 @@ test('21. Moving wave-band backgrounds use two distinct Akron photos (Lock 3 flo
   assert.ok(checkoutHtml.includes('<img class="hero-bg" src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html hero must remain akron-evening-skyline.webp');
   assert.ok(v5css.includes('.wave-band > img.wave-bg'), 'v5.css must style .wave-band > img.wave-bg');
   assert.ok(v5css.includes('@keyframes ovrWaveBgDrift'), 'v5.css must animate moving wave-band photo backgrounds');
+});
+
+test('22. Public Pepper supports continuous dictation and arrow Send button', () => {
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+  assert.ok(pjs.includes('rec.continuous = true'), 'pepper.js must enable continuous SpeechRecognition');
+  assert.ok(pjs.includes('class="pepper-send-btn"'), 'pepper.js must render arrow Send button (.pepper-send-btn)');
+  assert.ok(pcss.includes('.pepper-send-btn'), 'pepper.css must style .pepper-send-btn');
 });

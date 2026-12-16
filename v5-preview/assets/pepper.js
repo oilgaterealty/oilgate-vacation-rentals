@@ -203,7 +203,7 @@ if (root) {
               <div class="pepper-send">
                 <input id="pepper-message" maxlength="1000" autocomplete="off" placeholder="Say hi or ask about units, beds, parking, nearby spots...">
                 <button type="button" class="pepper-mic" aria-label="Speak your question" aria-pressed="false" title="Dictate your question"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.93V21h2v-3.07A7 7 0 0 0 19 11h-2Z"/></svg></button>
-                <button type="submit">Send</button>
+                <button type="submit" class="pepper-send-btn" aria-label="Send message" title="Send"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
               </div>
             </form>
             <div class="pepper-foot">
@@ -772,68 +772,93 @@ if (root) {
       if (t && !/^\[.*\]$|^\(.*\)$/.test(t)) handleUserText(t);
     };
     let nativeRec = null;
+    let dictating = false;
+    let committedText = '';
+    const stopAllDictation = () => {
+      dictating = false;
+      if (nativeRec) {
+        try { nativeRec.stop(); } catch {}
+        nativeRec = null;
+      }
+      if (recording && recording.recorder.state !== 'inactive') {
+        recording.keepOpen = false;
+        recording.recorder.stop();
+      }
+      setMic('idle');
+    };
     const nativeDictate = () => {
       if (!NativeRecognition) return false;
-      if (nativeRec) { nativeRec.stop(); return true; }
-      nativeRec = new NativeRecognition();
-      nativeRec.lang = 'en-US';
-      nativeRec.interimResults = true;
-      let finalText = '';
-      nativeRec.onresult = (e) => {
-        let interim = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          const t = e.results[i][0].transcript;
-          if (e.results[i].isFinal) finalText += t; else interim += t;
+      if (dictating) {
+        stopAllDictation();
+        return true;
+      }
+      dictating = true;
+      committedText = input.value ? input.value.trim() + ' ' : '';
+      const startSession = () => {
+        if (!dictating) return;
+        const rec = new NativeRecognition();
+        nativeRec = rec;
+        rec.lang = 'en-US';
+        rec.continuous = true;
+        rec.interimResults = true;
+        let sessionFinal = '';
+        rec.onresult = (e) => {
+          let interim = '';
+          for (let i = e.resultIndex; i < e.results.length; i++) {
+            const t = e.results[i][0].transcript;
+            if (e.results[i].isFinal) sessionFinal += t; else interim += t;
+          }
+          input.value = (committedText + sessionFinal + interim).replace(/\s+/g, ' ').trimStart();
+        };
+        rec.onerror = (e) => {
+          if (e?.error === 'not-allowed' || e?.error === 'service-not-allowed' || e?.error === 'audio-capture') {
+            dictating = false;
+            nativeRec = null;
+            setMic('idle');
+          }
+        };
+        rec.onend = () => {
+          if (sessionFinal) committedText = (committedText + sessionFinal + ' ').replace(/\s+/g, ' ');
+          nativeRec = null;
+          if (dictating) {
+            try { startSession(); return; } catch {}
+          }
+          setMic('idle');
+        };
+        try {
+          rec.start();
+          setMic('listening');
+        } catch {
+          dictating = false;
+          nativeRec = null;
+          setMic('idle');
         }
-        input.value = (finalText + interim).trim();
-      };
-      nativeRec.onerror = () => { nativeRec = null; setMic('idle'); };
-      nativeRec.onend = () => {
-        const spoken = (finalText || input.value).trim();
-        nativeRec = null;
-        setMic('idle');
-        input.value = '';
-        sendSpoken(spoken);
       };
       setMic('listening');
-      input.value = '';
-      try { nativeRec.start(); return true; } catch { nativeRec = null; setMic('idle'); return false; }
+      startSession();
+      return true;
     };
     let recording = null;
     const stopRecording = () => { if (recording && recording.recorder.state !== 'inactive') recording.recorder.stop(); };
     const whisperDictate = async () => {
-      if (recording) { stopRecording(); return; }
+      if (recording) { dictating = false; stopRecording(); return; }
       if (!canRecord) { addDictationNote('Voice dictation is not supported in this browser. Please type your question.'); return; }
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
       catch { addDictationNote('Microphone access was blocked. Allow the mic in your browser to use dictation.'); return; }
       loadWhisper();
+      dictating = true;
       const recorder = new MediaRecorder(stream);
       const chunks = [];
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      const meterCtx = new Ctx();
-      const analyser = meterCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      meterCtx.createMediaStreamSource(stream).connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
-      let heard = false, quietSince = performance.now();
-      const started = performance.now();
-      recording = { recorder };
-      const meter = setInterval(() => {
-        analyser.getByteTimeDomainData(buf);
-        let peak = 0;
-        for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
-        const now = performance.now();
-        if (peak > 10) { heard = true; quietSince = now; }
-        if ((heard && now - quietSince > 1600) || now - started > 30000) stopRecording();
-      }, 100);
+      recording = { recorder, keepOpen: true };
       recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
       recorder.onstop = async () => {
-        clearInterval(meter);
         stream.getTracks().forEach(t => t.stop());
-        meterCtx.close().catch(() => {});
+        const sendAfter = recording?.sendAfter;
         recording = null;
-        if (!heard || !chunks.length) { setMic('idle'); return; }
+        dictating = false;
+        if (!chunks.length) { setMic('idle'); return; }
         setMic('busy');
         try {
           const decodeCtx = new Ctx({ sampleRate: 16000 });
@@ -844,7 +869,15 @@ if (root) {
           input.placeholder = 'Transcribing...';
           const out = await asr(audio);
           setMic('idle');
-          sendSpoken(out?.text);
+          const text = String(out?.text || '').replace(/\s+/g, ' ').trim();
+          if (text) {
+            input.value = (input.value ? input.value.trim() + ' ' + text : text).trim();
+            if (sendAfter) {
+              const finalMsg = input.value.trim();
+              input.value = '';
+              sendSpoken(finalMsg);
+            }
+          }
         } catch {
           setMic('idle');
           addDictationNote('Dictation hit a snag. Tap the mic to try again or type your question.');
@@ -853,6 +886,16 @@ if (root) {
       recorder.start();
       setMic('listening');
     };
+    form.addEventListener('submit', () => {
+      if (dictating) {
+        if (recording && recording.recorder.state !== 'inactive') {
+          recording.sendAfter = true;
+          stopRecording();
+        } else {
+          stopAllDictation();
+        }
+      }
+    }, true);
     if (mic) {
       mic.addEventListener('click', () => {
         if (NativeRecognition) {

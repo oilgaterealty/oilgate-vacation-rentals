@@ -320,6 +320,14 @@
   cursor: pointer;
 }
 .pepper-send button:hover { background: #ffbe3b; }
+.pepper-send .pepper-send-btn {
+  padding: 0 12px;
+  min-width: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
 .pepper-send .pepper-mic {
   padding: 0 10px;
   display: inline-flex;
