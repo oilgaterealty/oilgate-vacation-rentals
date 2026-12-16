@@ -11,7 +11,6 @@ const LIVE_HTML_FILES = [
   'unit-2-at-oilgate-at-oakdale.html',
   'oilgate-at-parkgate.html',
   '404.html',
-  'direct/index.html',
   'direct/checkout.html',
 ];
 
@@ -108,12 +107,12 @@ test('6. Pepper date/availability queries return real guidance (never "ask the h
 
 test('7. Mobile-only hero shift & 2x translucent photo-backed modals locked in v5.css', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
-  assert.match(v5css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.hero\s*>\s*img\.hero-bg[\s\S]*?top:\s*-24%/, 'v5.css must keep mobile-only hero upward shift');
-  assert.ok(v5css.includes('rgba(1, 28, 54, 0.24)'), '.glass-book must keep 0.24 alpha');
-  assert.ok(v5css.includes('rgba(1, 29, 58, 0.26)'), '.slogan-chip must keep 0.26 alpha');
+  assert.match(v5css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.hero\s*>\s*img\.hero-bg[\s\S]*?top:\s*-36%/, 'v5.css must keep mobile-only hero upward shift');
+  assert.ok(v5css.includes('rgba(1, 28, 54, 0.20)'), '.glass-book must keep 0.20 alpha');
+  assert.ok(v5css.includes('rgba(1, 29, 58, 0.22)'), '.slogan-chip must keep 0.22 alpha');
   assert.match(v5css, /\.broll-band::after\s*\{[^}]*rgba\(1,\s*35,\s*66,\s*0\.34\)/, '.broll-band::after must keep 0.34 alpha');
-  assert.ok(v5css.includes('rgba(252, 250, 246, 0.44)'), '.squared-frame must keep 0.44 alpha');
-  assert.ok(v5css.includes('rgba(1, 35, 66, 0.36)'), '.promise-square must keep 0.36 alpha');
+  assert.ok(v5css.includes('rgba(252, 250, 246, 0.34)'), '.squared-frame must keep 0.34 alpha');
+  assert.ok(v5css.includes('rgba(1, 35, 66, 0.28)'), '.promise-square must keep 0.28 alpha');
 });
 
 test('8. Clean 27px Oilgate ID account circle wired (no clunky Sign-In pill) & no duplicate root pepper copies', () => {
@@ -122,8 +121,7 @@ test('8. Clean 27px Oilgate ID account circle wired (no clunky Sign-In pill) & n
     'unit-1-at-oilgate-at-oakdale.html',
     'unit-2-at-oilgate-at-oakdale.html',
     'oilgate-at-parkgate.html',
-    'direct/index.html',
-    'direct/checkout.html',
+      'direct/checkout.html',
   ];
   for (const rel of LIVE_HTML_FILES) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -200,7 +198,7 @@ test('12. Pepper multi-turn stay/date parsing & pre-filled one-click Reserve CTA
   assert.equal(t1.stay.nights, 1);
   const r1 = core.buildStayReply(t1.stay, pricing);
   assert.equal(r1.cta.label, 'Reserve Fri, Dec 18 – Sat, Dec 19 (1 night) →');
-  assert.ok(r1.cta.href.startsWith('/direct/index.html?checkin=2026-12-18&checkout=2026-12-19&guests=2'), 'Pepper CTA href must be root-relative /direct/index.html');
+  assert.ok(r1.cta.href.startsWith('/?checkin=2026-12-18&checkout=2026-12-19&guests=2'), 'Pepper CTA href must be root-relative /');
 
   const t2 = core.parseStayIntent('just 1 day', t1.stay, now);
   assert.equal(t2.matched, true);
@@ -350,8 +348,7 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
     'unit-1-at-oilgate-at-oakdale.html',
     'unit-2-at-oilgate-at-oakdale.html',
     'oilgate-at-parkgate.html',
-    'direct/index.html',
-    'direct/checkout.html',
+      'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.ok(html.includes('og-account.css?v=20261215fix10'), `${rel} must cache-bust og-account.css?v=20261215fix10`);
@@ -394,7 +391,7 @@ test('18. Permanent guards: zero mojibake, zero Encrypted Checkout pill, single 
   assert.ok(upJs.includes('class="up-policy-bullets"'), 'universal-payments.js must render two clean policy bullet points');
 
   const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
-  assert.ok(pjs.includes("getBookingBasePath = () => '/direct/index.html'"), 'pepper.js must always use root-relative /direct/index.html');
+  assert.ok(pjs.includes("getBookingBasePath = () => '/'"), 'pepper.js must always use root-relative /');
   const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
   assert.ok(html404.includes('href="/v5-preview/assets/v5.css'), '404.html must use root-relative /v5-preview/assets/v5.css');
   assert.ok(html404.includes('src="/previews/img/ovr-primary.webp"'), '404.html must use root-relative /previews/img/ovr-primary.webp');
@@ -407,14 +404,14 @@ test('19. RESERVE button root-relative checkout, Pepper Reserve dates link, hero
   assert.ok(v5js.includes("const directCheckoutPath = '/direct/checkout.html'"), 'v5.js must use root-relative /direct/checkout.html');
   assert.ok(v5js.includes("location.assign(checkoutUrl.toString())"), 'v5.js must navigate synchronously via location.assign');
   const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
-  assert.ok(pjs.includes('class="pepper-book" href="/direct/index.html#availability"'), 'pepper.js Reserve dates footer link must point to /direct/index.html#availability');
+  assert.ok(pjs.includes('class="pepper-book" href="/#availability"'), 'pepper.js Reserve dates footer link must point to /#availability');
   assert.ok(pjs.includes('pepperBookLink'), 'pepper.js must bind click handler to close drawer and scroll/navigate cleanly');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   const directHtml = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
   const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   assert.ok(checkoutHtml.includes('src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html must keep approved hero background');
-  assert.ok(directHtml.includes('src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/index.html must keep approved hero background');
+  assert.ok(directHtml.includes('window.location.replace(target)'), 'direct/index.html must redirect to canonical /');
   assert.ok(indexHtml.includes('src="samples/img/akron-lock3-canal.webp"'), 'index.html must keep approved hero background');
   assert.ok(fs.existsSync(path.join(ROOT, 'v3-preview/img/akron-evening-skyline.webp')), 'akron-evening-skyline.webp must exist on disk');
   assert.ok(fs.existsSync(path.join(ROOT, 'samples/img/akron-lock3-canal.webp')), 'akron-lock3-canal.webp must exist on disk');
@@ -459,8 +456,7 @@ test('21. Moving wave-band backgrounds use two distinct Akron photos (Lock 3 flo
   assert.ok(fs.existsSync(path.join(ROOT, waveImgs[0])), 'Moving background #1 image must exist on disk');
   assert.ok(fs.existsSync(path.join(ROOT, waveImgs[1])), 'Moving background #2 image must exist on disk');
 
-  assert.ok(directHtml.includes('<img class="wave-bg" src="../v3-preview/img/akron-art-museum.webp"'), 'direct/index.html #pricing wave-band must use ../v3-preview/img/akron-art-museum.webp');
-  assert.ok(directHtml.includes('<img class="hero-bg" src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/index.html hero must remain akron-evening-skyline.webp');
+  assert.ok(directHtml.includes('window.location.replace(target)'), 'direct/index.html must redirect to canonical /');
   assert.ok(checkoutHtml.includes('<img class="hero-bg" src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html hero must remain akron-evening-skyline.webp');
   assert.ok(v5css.includes('.wave-band > img.wave-bg'), 'v5.css must style .wave-band > img.wave-bg');
   assert.ok(v5css.includes('@keyframes ovrWaveBgDrift'), 'v5.css must animate moving wave-band photo backgrounds');

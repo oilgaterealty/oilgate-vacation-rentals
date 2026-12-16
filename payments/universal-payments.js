@@ -491,17 +491,17 @@ export async function mountUniversalCheckout({
               </div>
 
               <div class="up-preview-box" data-up-preview-box>
-                <p class="up-preview-title">Online checkout preview</p>
+                <p class="up-preview-title">Test checkout mode</p>
                 <p class="up-preview-copy">
                   ${
                     validation.errors.length
                       ? 'Online checkout paused due to configuration validation.'
-                      : 'Interactive card and digital wallet preview is active in safe test mode. No real charge can be made.'
+                      : 'Interactive card and digital wallet test mode is active. No real charge can be made.'
                   }
                 </p>
                 <div class="up-preview-actions">
                   <button type="button" class="btn-reserve up-submit-btn" data-up-preview-submit>
-                    Run test checkout preview
+                    Run test checkout
                   </button>
                   <a class="btn-ghost up-fallback-link" data-up-fallback-link href="${escapeHtml(buildLodgifyFallbackUrl(state))}" target="_blank" rel="noopener noreferrer">
                     Continue to partner checkout

@@ -605,7 +605,7 @@
           outEl.min = nextIso;
           outEl.value = (isoRe.test(rawOut) && rawOut > rawIn) ? rawOut : nextIso;
         }
-        if (msg) msg.textContent = 'Your stay dates are pre-filled ? click Reserve to continue.';
+        if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
       }
     };
     applyBookingQueryParams();
