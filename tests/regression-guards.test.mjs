@@ -444,3 +444,24 @@ test('20. Dedicated Stripe Elements per express wallet (Amazon Pay live), zero r
   assert.ok(upJs.includes('venmoButtons.isEligible'), 'universal-payments.js must check venmoButtons.isEligible()');
   assert.ok(upJs.includes('Venmo checkout completes through PayPal below.'), 'universal-payments.js must keep clean 1-line Venmo fallback note');
 });
+
+test('21. Moving wave-band backgrounds use two distinct Akron photos (Lock 3 floral mural & Akron Art Museum) while keeping /direct/ hero untouched', () => {
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const directHtml = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
+  const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const waveImgs = [...indexHtml.matchAll(/<img class="wave-bg" src="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(waveImgs.length, 2, 'index.html must have exactly 2 moving wave-band background photos');
+  assert.equal(waveImgs[0], 'samples/img/akron-lock3-canal.webp', 'Moving background #1 (#rentals) must use Lock 3 floral mural');
+  assert.equal(waveImgs[1], 'v3-preview/img/akron-art-museum.webp', 'Moving background #2 (#pricing) must use Akron Art Museum');
+  assert.notEqual(waveImgs[0], waveImgs[1], 'Moving background #1 and #2 must be two distinct photos');
+  assert.ok(fs.existsSync(path.join(ROOT, waveImgs[0])), 'Moving background #1 image must exist on disk');
+  assert.ok(fs.existsSync(path.join(ROOT, waveImgs[1])), 'Moving background #2 image must exist on disk');
+
+  assert.ok(directHtml.includes('<img class="wave-bg" src="../v3-preview/img/akron-art-museum.webp"'), 'direct/index.html #pricing wave-band must use ../v3-preview/img/akron-art-museum.webp');
+  assert.ok(directHtml.includes('<img class="hero-bg" src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/index.html hero must remain akron-evening-skyline.webp');
+  assert.ok(checkoutHtml.includes('<img class="hero-bg" src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html hero must remain akron-evening-skyline.webp');
+  assert.ok(v5css.includes('.wave-band > img.wave-bg'), 'v5.css must style .wave-band > img.wave-bg');
+  assert.ok(v5css.includes('@keyframes ovrWaveBgDrift'), 'v5.css must animate moving wave-band photo backgrounds');
+});
