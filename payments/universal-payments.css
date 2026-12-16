@@ -618,3 +618,5 @@
 }
 
 .up-method-btn[data-method="amazon-pay"] svg.up-brand-amazonpay { width: 84px; height: 24px; }
+
+.up-paypal-slot, #up-paypal-btn-slot, #up-venmo-btn-slot { max-width: 100%; overflow: hidden; }

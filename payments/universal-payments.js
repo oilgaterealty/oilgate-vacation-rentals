@@ -990,7 +990,7 @@ export async function mountUniversalCheckout({
       stripeSubmitRow.hidden = true;
       previewBox.hidden = false;
       msgEl.className = 'up-form-msg is-error';
-      msgEl.textContent = err?.message || 'Online checkout is temporarily unavailable. Use partner checkout below.';
+      msgEl.textContent = sanitizeUserError(err, 'Online checkout is temporarily unavailable. Use partner checkout below.');
     }
   };
 
@@ -1003,7 +1003,11 @@ export async function mountUniversalCheckout({
       if (!paypal?.Buttons) return;
       slot.innerHTML = '<div id="up-paypal-btn-slot" data-up-paypal-slot="paypal"></div><div id="up-venmo-btn-slot" data-up-paypal-slot="venmo" hidden></div>';
       const sharedPaypalConfig = {
-        style: { layout: 'horizontal', shape: 'rect', height: 46 },
+        style: { shape: 'rect', height: 46 },
+        onClick: (_data, actions) => {
+          if (!validateGuestInputs()) return actions.reject();
+          return actions.resolve();
+        },
         createOrder: (_data, actions) => {
           if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
           const latestQuote = renderQuote();
@@ -1031,7 +1035,7 @@ export async function mountUniversalCheckout({
         },
         onError: (err) => {
           msgEl.className = 'up-form-msg is-error';
-          msgEl.textContent = err?.message || 'PayPal / Venmo checkout could not be completed. Please try again.';
+          msgEl.textContent = sanitizeUserError(err, 'PayPal / Venmo checkout could not be completed. Please try again.');
         }
       };
 
@@ -1242,7 +1246,7 @@ export async function mountUniversalCheckout({
       }
     } catch (err) {
       msgEl.className = 'up-form-msg is-error';
-      msgEl.textContent = err?.message || 'Unable to process payment right now.';
+      msgEl.textContent = sanitizeUserError(err, 'Unable to process payment right now.');
     } finally {
       state.submitting = false;
       payBtn.disabled = false;

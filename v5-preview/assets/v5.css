@@ -554,6 +554,9 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   will-change: transform;
   animation: ovrWaveBgDrift 26s ease-in-out infinite alternate;
 }
+#rentals > img.wave-bg {
+  object-position: 50% 48%;
+}
 .wave-band.has-wave-bg::before {
   content: "";
   position: absolute;
@@ -1548,6 +1551,7 @@ footer.site-footer p {
 }
 
 @media (max-width: 768px) {
+  #rentals > img.wave-bg { object-position: 42% 48%; }
   .top-inner {
     grid-template-columns: auto minmax(0, 1fr);
     gap: 8px 10px;
@@ -1664,5 +1668,8 @@ footer.site-footer p {
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .marquee .run, .wave-band > img.wave-bg { animation: none; }
+#rentals > img.wave-bg {
+  object-position: 50% 48%;
+}
   .card, .card-media img, .btn-reserve, .glass-card, .price-tile { transition: none; }
 }

@@ -280,8 +280,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261215fix10'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261215fix10'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261216fix3'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261216fix3'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -351,8 +351,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
       'direct/checkout.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261215fix10'), `${rel} must cache-bust og-account.css?v=20261215fix10`);
-    assert.ok(html.includes('og-account.js?v=20261215fix10'), `${rel} must cache-bust og-account.js?v=20261215fix10`);
+    assert.ok(html.includes('og-account.css?v=20261216fix3'), `${rel} must cache-bust og-account.css?v=20261216fix3`);
+    assert.ok(html.includes('og-account.js?v=20261216fix3'), `${rel} must cache-bust og-account.js?v=20261216fix3`);
   }
 });
 
@@ -412,7 +412,7 @@ test('19. RESERVE button root-relative checkout, Pepper Reserve dates link, hero
   const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   assert.ok(checkoutHtml.includes('src="../v3-preview/img/akron-evening-skyline.webp"'), 'direct/checkout.html must keep approved hero background');
   assert.ok(directHtml.includes('window.location.replace(target)'), 'direct/index.html must redirect to canonical /');
-  assert.ok(indexHtml.includes('src="v3-preview/img/akron-civic-stage.webp"'), 'index.html must use sharp akron-civic-stage.webp hero background');
+  assert.ok(indexHtml.includes('src="samples/img/akron-lock3-canal.webp"'), 'index.html must use sharp akron-lock3-canal.webp hero background');
   assert.ok(fs.existsSync(path.join(ROOT, 'v3-preview/img/akron-evening-skyline.webp')), 'akron-evening-skyline.webp must exist on disk');
   assert.ok(fs.existsSync(path.join(ROOT, 'samples/img/akron-lock3-canal.webp')), 'akron-lock3-canal.webp must exist on disk');
 
@@ -468,4 +468,11 @@ test('22. Public Pepper supports continuous dictation and arrow Send button', ()
   assert.ok(pjs.includes('rec.continuous = true'), 'pepper.js must enable continuous SpeechRecognition');
   assert.ok(pjs.includes('class="pepper-send-btn"'), 'pepper.js must render arrow Send button (.pepper-send-btn)');
   assert.ok(pcss.includes('.pepper-send-btn'), 'pepper.css must style .pepper-send-btn');
+});
+
+test('23. Venmo/PayPal buttons guard onClick validation and sanitizeUserError (no raw stack traces)', () => {
+  const up = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  assert.ok(up.includes('sanitizeUserError'), 'universal-payments.js must define sanitizeUserError');
+  assert.ok(up.includes('onClick: (_data, actions)'), 'PayPal/Venmo Buttons must validate in onClick before createOrder');
+  assert.ok(!up.includes('msgEl.textContent = err?.message'), 'must never assign unsanitized err?.message to msgEl');
 });
