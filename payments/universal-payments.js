@@ -461,8 +461,9 @@ export async function mountUniversalCheckout({
                 </div>
               </div>
               <div class="up-field">
-                <label for="up-guest-phone">Mobile phone (optional for check-in updates)</label>
-                <input id="up-guest-phone" name="guestPhone" type="tel" autocomplete="tel" placeholder="(330) 555-0142">
+                <label for="up-guest-phone">Mobile phone (required for check-in updates)</label>
+                <input id="up-guest-phone" name="guestPhone" type="tel" autocomplete="tel" required placeholder="(330) 555-0142">
+                <p class="up-field-error" id="up-err-phone" hidden></p>
               </div>
             </div>
 
@@ -815,6 +816,14 @@ export async function mountUniversalCheckout({
       setFieldError(emailInput, 'up-err-email', '');
     }
 
+    const phoneDigits = state.guestPhone.replace(/\D/g, '');
+    if (phoneDigits.length < 10) {
+      setFieldError(phoneInput, 'up-err-phone', 'Enter a valid 10-digit mobile phone number for check-in updates.');
+      firstInvalid ||= phoneInput;
+    } else {
+      setFieldError(phoneInput, 'up-err-phone', '');
+    }
+
     if (!state.termsAccepted) {
       setFieldError(termsInput, 'up-err-terms', 'Please confirm you are 18+ and accept the house rules.');
       firstInvalid ||= termsInput;
@@ -934,8 +943,26 @@ export async function mountUniversalCheckout({
           if (avail) state.expressAvailable = true;
           selectPaymentMethod(state.selectedMethod || 'card');
         });
+        expressEl.on('click', (event) => {
+          if (!validateGuestInputs()) {
+            msgEl.className = 'up-form-msg is-error';
+            msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before paying.';
+            event?.reject?.();
+            return;
+          }
+          msgEl.textContent = '';
+          msgEl.className = 'up-form-msg';
+          event?.resolve?.({
+            emailRequired: true,
+            phoneNumberRequired: true
+          });
+        });
         expressEl.on('confirm', async () => {
-          if (!validateGuestInputs()) return;
+          if (!validateGuestInputs()) {
+            msgEl.className = 'up-form-msg is-error';
+            msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
+            return;
+          }
           const { error } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
@@ -944,7 +971,7 @@ export async function mountUniversalCheckout({
                 billing_details: {
                   name: state.guestName,
                   email: state.guestEmail,
-                  phone: state.guestPhone || undefined
+                  phone: state.guestPhone
                 }
               }
             }
@@ -1235,7 +1262,7 @@ export async function mountUniversalCheckout({
             billing_details: {
               name: state.guestName,
               email: state.guestEmail,
-              phone: state.guestPhone || undefined
+              phone: state.guestPhone
             }
           }
         }

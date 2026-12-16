@@ -281,7 +281,7 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   assert.ok(checkoutHtml.includes('universal-payments.css?v=20261216fix3'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261216fix3'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261216fix4'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -475,4 +475,13 @@ test('23. Venmo/PayPal buttons guard onClick validation and sanitizeUserError (n
   assert.ok(up.includes('sanitizeUserError'), 'universal-payments.js must define sanitizeUserError');
   assert.ok(up.includes('onClick: (_data, actions)'), 'PayPal/Venmo Buttons must validate in onClick before createOrder');
   assert.ok(!up.includes('msgEl.textContent = err?.message'), 'must never assign unsanitized err?.message to msgEl');
+});
+test('checkout strictly requires full name, email, and 10-digit phone before Stripe or Express Checkout', () => {
+  const up = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  assert.match(up, /id="up-guest-phone"[^>]*required/);
+  assert.match(up, /id="up-err-phone"/);
+  assert.doesNotMatch(up, /Mobile phone \(optional/);
+  assert.match(up, /phoneDigits\.length < 10/);
+  assert.match(up, /expressEl\.on\('click',[\s\S]*validateGuestInputs\(\)[\s\S]*event\?\.reject\?\.\(\)/);
+  assert.match(up, /expressEl\.on\('confirm',[\s\S]*validateGuestInputs\(\)/);
 });
