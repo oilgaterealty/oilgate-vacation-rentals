@@ -40,5 +40,6 @@
       "venmo"
     ]
   },
-  "lodgifyFallback": true
+  "lodgifyFallback": true,
+  "diditSessionEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/didit-create-session"
 }

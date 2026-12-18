@@ -411,6 +411,7 @@ export async function mountUniversalCheckout({
             <ul class="up-policy-bullets" data-up-policy-bullets>
               <li data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>${DEPOSIT_POLICY_NOTE}</li>
               <li>Check-in 3:00 PM &middot; Check-out 11:00 AM &middot; Door code sent at 2:45 PM.</li>
+              <li>Quick photo ID + selfie check required after booking before your door code activates (one-time for Oilgate ID guests).</li>
             </ul>
           </div>
         </aside>
@@ -423,6 +424,7 @@ export async function mountUniversalCheckout({
           <p class="up-lead">${escapeHtml(panelLead)}</p>
 
           <div class="up-status-banner" data-up-return-status hidden role="status" aria-live="polite"></div>
+          <div class="up-didit-card" data-up-didit-card hidden role="region" aria-live="polite" aria-label="Booking confirmation and photo ID verification"></div>
 
           <form class="up-form" data-up-form novalidate>
             <div class="up-section" data-up-guest-section>
@@ -461,7 +463,7 @@ export async function mountUniversalCheckout({
                 </div>
               </div>
               <div class="up-field">
-                <label for="up-guest-phone">Mobile phone (required for check-in updates)</label>
+                <label for="up-guest-phone">Mobile phone (required for ID verification &amp; door code texts)</label>
                 <input id="up-guest-phone" name="guestPhone" type="tel" autocomplete="tel" required placeholder="(330) 555-0142">
                 <p class="up-field-error" id="up-err-phone" hidden></p>
               </div>
@@ -514,7 +516,7 @@ export async function mountUniversalCheckout({
             <div class="up-terms-row">
               <label class="up-checkbox">
                 <input type="checkbox" id="up-terms" name="termsAccepted" required>
-                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM &ndash; 10 AM) and refundable security deposit terms.</span>
+                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM &ndash; 10 AM), refundable security deposit terms, and post-booking photo ID check.</span>
               </label>
               <p class="up-field-error" id="up-err-terms" hidden></p>
             </div>
@@ -545,6 +547,160 @@ export async function mountUniversalCheckout({
   const termsInput = root.querySelector('#up-terms');
   const msgEl = root.querySelector('[data-up-msg]');
   const returnStatusEl = root.querySelector('[data-up-return-status]');
+  const diditCardEl = root.querySelector('[data-up-didit-card]');
+  const OVR_LAST_BOOKING_KEY = 'ovr_last_booking';
+
+  function getDiditEndpoint() {
+    return resolvedConfig.diditSessionEndpoint || 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/didit-create-session';
+  }
+
+  function getCurrentOilgateUserId() {
+    try {
+      const acc = window.OilgateAccount;
+      return (acc?.getSession?.() || acc?.session)?.user?.id || acc?.user?.id || null;
+    } catch { return null; }
+  }
+
+  function savePendingBookingContext(overrideRef) {
+    try {
+      const ctx = {
+        bookingRef: overrideRef || state.activeBookingRef || state.activeDepositRef || '',
+        guestName: state.guestName || '',
+        guestEmail: state.guestEmail || '',
+        guestPhone: state.guestPhone || '',
+        oilgateUserId: getCurrentOilgateUserId() || '',
+        propertyId: state.propertyId || '',
+        arrival: state.arrival || '',
+        departure: state.departure || '',
+        isDepositOnly: Boolean(isDepositOnly),
+        savedAt: new Date().toISOString()
+      };
+      window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify(ctx));
+      return ctx;
+    } catch { return null; }
+  }
+
+  function loadPendingBookingContext() {
+    try {
+      const raw = window.sessionStorage?.getItem(OVR_LAST_BOOKING_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
+
+  function renderDiditCard(model = {}) {
+    if (!diditCardEl) return;
+    const status = String(model.status || 'pending').toLowerCase();
+    const alreadyVerified = Boolean(model.alreadyVerified);
+    const isVerified = alreadyVerified || status === 'approved';
+    const hasPhone = Boolean(String(model.guestPhone || '').trim());
+    const bookingRef = String(model.bookingRef || '').trim();
+    const verificationUrl = String(model.verificationUrl || '').trim();
+    const configured = model.configured !== false;
+    const noteText = String(model.note || '').trim();
+
+    diditCardEl.hidden = false;
+    diditCardEl.className = isVerified ? 'up-didit-card is-verified' : 'up-didit-card';
+    const refHtml = bookingRef ? '<span class="up-didit-ref">Ref: ' + escapeHtml(bookingRef) + '</span>' : '';
+    const headHtml = '<div class="up-didit-head"><span class="up-didit-confirmed">&#10003; Booking confirmed!</span>' + refHtml + '</div>';
+
+    if (isVerified) {
+      const badgeCopy = alreadyVerified
+        ? 'Photo ID already verified on your Oilgate ID &mdash; your door code will activate at 2:45 PM on check-in day.'
+        : 'Photo ID verified &mdash; your door code will activate at 2:45 PM on check-in day.';
+      diditCardEl.innerHTML = headHtml + '<div class="up-didit-verified-badge"><span>&#10003;</span><span>' + badgeCopy + '</span></div>';
+      return;
+    }
+
+    if (status === 'in_review') {
+      diditCardEl.innerHTML = headHtml +
+        '<h3 class="up-didit-title">Photo ID submitted &mdash; quick review in progress</h3>' +
+        '<p class="up-didit-copy">Thanks for completing your check! We will notify you by ' + (hasPhone ? 'text &amp; email' : 'email') + ' as soon as your door code is ready for 2:45 PM check-in.</p>' +
+        '<div class="up-didit-actions"><button type="button" class="up-didit-check-btn" data-up-didit-check>Refresh verification status</button></div>';
+    } else {
+      const deliveryPhrase = hasPhone
+        ? 'We also sent this link by text &amp; email so you can finish anytime before check-in.'
+        : 'We also sent this link to your email so you can finish anytime before check-in.';
+      const bodyCopy = !configured
+        ? 'Your door code activates once your ID check is complete. Our team will send your quick photo ID link by ' + (hasPhone ? 'text &amp; email' : 'email') + ' before check-in.'
+        : 'Your door code activates once your ID check is complete. ' + deliveryPhrase;
+      const primaryBtn = verificationUrl
+        ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(verificationUrl) + '" target="_blank" rel="noopener noreferrer">Verify Photo ID Now &rarr;</a>'
+        : '';
+      diditCardEl.innerHTML = headHtml +
+        '<h3 class="up-didit-title">1 quick step before check-in: Verify your photo ID (30 sec)</h3>' +
+        '<p class="up-didit-copy">' + bodyCopy + '</p>' +
+        '<div class="up-didit-actions">' + primaryBtn + '<button type="button" class="up-didit-check-btn" data-up-didit-check>I&#39;ve completed ID verification</button></div>' +
+        (noteText ? '<p class="up-didit-meta">' + escapeHtml(noteText) + '</p>' : '');
+    }
+
+    const checkBtn = diditCardEl.querySelector('[data-up-didit-check]');
+    if (checkBtn) {
+      checkBtn.addEventListener('click', () => {
+        checkBtn.disabled = true;
+        checkBtn.textContent = 'Checking status...';
+        pollDiditStatus(bookingRef || state.activeBookingRef || '', { autoPoll: false, fallbackModel: model });
+      });
+    }
+  }
+
+  async function pollDiditStatus(bookingRef, { autoPoll = false, attempt = 0, fallbackModel = {} } = {}) {
+    const saved = loadPendingBookingContext() || {};
+    const ref = String(bookingRef || saved.bookingRef || '').trim();
+    const guestPhone = fallbackModel.guestPhone || saved.guestPhone || state.guestPhone || '';
+    if (!ref) {
+      renderDiditCard({ bookingRef: '', guestPhone, status: 'pending', configured: true, note: 'Returned from photo ID verification. If you just finished, your door code will activate at 2:45 PM on check-in day.' });
+      return;
+    }
+    try {
+      const res = await fetch(getDiditEndpoint() + '?bookingRef=' + encodeURIComponent(ref), { method: 'GET', headers: { Accept: 'application/json' } });
+      const data = await res.json().catch(() => ({}));
+      const status = String(data.status || 'pending').toLowerCase();
+      renderDiditCard({
+        bookingRef: ref,
+        guestPhone,
+        status,
+        alreadyVerified: Boolean(data.alreadyVerified),
+        verificationUrl: data.verificationUrl || saved.diditUrl || fallbackModel.verificationUrl || '',
+        configured: status !== 'pending_setup',
+        note: (status === 'pending' || status === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I've completed ID verification" once finished.' : ''
+      });
+      if (autoPoll && (status === 'pending' || status === 'in_progress') && attempt < 4) {
+        window.setTimeout(() => pollDiditStatus(ref, { autoPoll: true, attempt: attempt + 1, fallbackModel }), 4000);
+      }
+    } catch {
+      renderDiditCard({ bookingRef: ref, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now. Your link is still active in your text & email.' });
+    }
+  }
+
+  async function triggerDiditVerification(bookingCtx = {}) {
+    const saved = loadPendingBookingContext() || {};
+    const bookingRef = String(bookingCtx.bookingRef || saved.bookingRef || state.activeBookingRef || '').trim();
+    const guestName = String(bookingCtx.guestName || saved.guestName || state.guestName || '').trim();
+    const guestEmail = String(bookingCtx.guestEmail || saved.guestEmail || state.guestEmail || '').trim();
+    const guestPhone = String(bookingCtx.guestPhone || saved.guestPhone || state.guestPhone || '').trim();
+    const oilgateUserId = String(bookingCtx.oilgateUserId || saved.oilgateUserId || getCurrentOilgateUserId() || '').trim();
+    const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
+    const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
+    renderDiditCard({ bookingRef, guestPhone, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    try {
+      const res = await fetch(getDiditEndpoint(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingRef, guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, returnUrl })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.verificationUrl) {
+        try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, diditUrl: data.verificationUrl })); } catch {}
+      }
+      renderDiditCard({
+        bookingRef, guestPhone, status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
+        verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
+        note: data.smsStatus === 'sent' ? 'Verification link sent to your phone and email.' : ''
+      });
+    } catch {
+      renderDiditCard({ bookingRef, guestPhone, status: 'pending_setup', configured: false });
+    }
+  }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
   const stripeSubmitRow = root.querySelector('[data-up-stripe-submit-row]');
   const previewBox = root.querySelector('[data-up-preview-box]');
@@ -864,6 +1020,11 @@ export async function mountUniversalCheckout({
             returnStatusEl.textContent = isDepositOnly
               ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
               : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
+            const savedCtx = loadPendingBookingContext() || {};
+            triggerDiditVerification({
+              ...savedCtx,
+              bookingRef: savedCtx.bookingRef || paymentIntent.id
+            });
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.className = 'up-status-banner is-info';
             returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly.';
@@ -963,6 +1124,7 @@ export async function mountUniversalCheckout({
             msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
             return;
           }
+          savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
           const { error } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
@@ -1058,7 +1220,15 @@ export async function mountUniversalCheckout({
             : `Payment and refundable security deposit received via PayPal/Venmo (${orderId}). Check your email for arrival details.`;
           msgEl.className = 'up-form-msg is-success';
           msgEl.textContent = 'Payment captured cleanly.';
-          returnStatusEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          savePendingBookingContext(orderId);
+          triggerDiditVerification({
+            bookingRef: orderId,
+            guestName: state.guestName,
+            guestEmail: state.guestEmail,
+            guestPhone: state.guestPhone,
+            oilgateUserId: getCurrentOilgateUserId()
+          });
+          (diditCardEl || returnStatusEl).scrollIntoView({ behavior: 'smooth', block: 'center' });
         },
         onError: (err) => {
           msgEl.className = 'up-form-msg is-error';
@@ -1253,6 +1423,7 @@ export async function mountUniversalCheckout({
     msgEl.className = 'up-form-msg';
     msgEl.textContent = 'Confirming payment\u2026';
 
+    savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
     try {
       const { error } = await state.stripeInstance.confirmPayment({
         elements: state.elements,
@@ -1282,6 +1453,10 @@ export async function mountUniversalCheckout({
 
   renderQuote();
   selectPaymentMethod(state.selectedMethod || 'card');
+  if (urlParams.get('didit_return') === '1') {
+    const returnRef = urlParams.get('booking_ref') || loadPendingBookingContext()?.bookingRef || '';
+    pollDiditStatus(returnRef, { autoPoll: true });
+  }
   if (validation.readyForStripe) {
     await initializeStripeElements();
   }

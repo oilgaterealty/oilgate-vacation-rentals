@@ -280,8 +280,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261216fix3'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261216fix4'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218didit1'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218didit1'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -484,4 +484,29 @@ test('checkout strictly requires full name, email, and 10-digit phone before Str
   assert.match(up, /phoneDigits\.length < 10/);
   assert.match(up, /expressEl\.on\('click',[\s\S]*validateGuestInputs\(\)[\s\S]*event\?\.reject\?\.\(\)/);
   assert.match(up, /expressEl\.on\('confirm',[\s\S]*validateGuestInputs\(\)/);
+});
+
+test('24. Didit post-payment photo ID verification (pre-payment disclosure, SMS label, post-payment card, Edge Functions)', () => {
+  const up = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.css'), 'utf8');
+  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
+  const migration = fs.readFileSync(path.join(ROOT, 'supabase/migrations/20261218_didit_id_verifications.sql'), 'utf8');
+  const fnCreate = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-create-session/index.ts'), 'utf8');
+  const fnWebhook = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-webhook/index.ts'), 'utf8');
+
+  assert.ok(up.includes('Quick photo ID + selfie check required after booking before your door code activates'), 'pre-payment ID bullet must be rendered');
+  assert.ok(up.includes('ID verification &amp; door code texts'), 'mobile phone label must disclose ID verification & door code texts');
+  assert.ok(up.includes('data-up-didit-card'), 'post-payment Didit card container must exist');
+  assert.ok(up.includes('1 quick step before check-in: Verify your photo ID (30 sec)'), 'post-payment Didit title must exist');
+  assert.ok(up.includes('Photo ID already verified on your Oilgate ID'), 'repeat Oilgate ID verified badge must exist');
+  assert.ok(up.includes('Verify Photo ID Now'), 'Didit CTA button must exist');
+  assert.ok(up.includes("didit_return"), 'didit_return=1 polling flow must exist');
+  assert.ok(css.includes('.up-didit-card'), 'universal-payments.css must style .up-didit-card');
+  assert.equal(cfg.diditSessionEndpoint, 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/didit-create-session');
+
+  assert.ok(migration.includes('public.guest_id_verifications'), 'migration must create guest_id_verifications');
+  assert.ok(migration.includes('id_verified'), 'migration must add id_verified to guest_payment_profiles');
+  assert.ok(migration.includes('sms_sent_at') && migration.includes('sms_status'), 'migration must track SMS delivery fields');
+  assert.ok(fnCreate.includes('verification.didit.me/v3/session/') && fnCreate.includes('sms_status'), 'didit-create-session must call Didit v3 API and track SMS');
+  assert.ok(fnWebhook.includes('x-signature-v2') && fnWebhook.includes('id_verified'), 'didit-webhook must verify X-Signature-V2 and update id_verified');
 });

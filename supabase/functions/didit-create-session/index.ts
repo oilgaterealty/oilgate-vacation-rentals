@@ -1,0 +1,287 @@
+// Supabase Edge Function: didit-create-session
+// Creates or resumes a Didit v3 Photo ID + Selfie verification session post-payment,
+// skips repeat verified Oilgate ID guests, triggers SMS + Email notifications cleanly,
+// and supports GET status checks for ?didit_return=1 polling.
+
+const ALLOWED_ORIGINS = new Set([
+  'https://vacationrentals.oilgaterealty.com',
+  'https://oilgaterealty.github.io',
+  'http://127.0.0.1:4173', 'http://localhost:4173',
+  'http://127.0.0.1:3000', 'http://localhost:3000'
+]);
+const DIDIT_SESSION_ENDPOINT = 'https://verification.didit.me/v3/session/';
+
+function corsHeaders(origin: string | null): Record<string, string> {
+  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
+  return {
+    'Access-Control-Allow-Origin': allowed,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
+    'Vary': 'Origin'
+  };
+}
+
+function jsonResponse(body: unknown, status: number, origin: string | null): Response {
+  return new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) }
+  });
+}
+
+function normalizeUsPhone(raw: string): string | null {
+  const digits = String(raw || '').replace(/\D+/g, '');
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  if (digits.length >= 11 && digits.length <= 15) return `+${digits}`;
+  return null;
+}
+
+async function sendVerificationSms(phoneE164: string, diditUrl: string) {
+  const msg = `Oilgate Vacation Rentals: Thanks for booking! Tap here to complete your 30-sec photo ID check so your door code activates at 2:45 PM: ${diditUrl}`;
+
+  const twSid = Deno.env.get('TWILIO_ACCOUNT_SID') || '';
+  const twTok = Deno.env.get('TWILIO_AUTH_TOKEN') || '';
+  const twFrom = Deno.env.get('TWILIO_FROM_NUMBER') || '';
+  if (twSid && twTok && twFrom) {
+    try {
+      const form = new URLSearchParams({ To: phoneE164, From: twFrom, Body: msg });
+      const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twSid)}/Messages.json`, {
+        method: 'POST',
+        headers: { 'Authorization': `Basic ${btoa(`${twSid}:${twTok}`)}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString()
+      });
+      return r.ok ? { sent: true, status: 'sent_twilio' } : { sent: false, status: `failed_twilio_${r.status}` };
+    } catch { return { sent: false, status: 'failed_twilio_network' }; }
+  }
+
+  const opKey = Deno.env.get('OPENPHONE_API_KEY') || Deno.env.get('QUO_API_KEY') || '';
+  const opFrom = Deno.env.get('OPENPHONE_FROM_NUMBER') || Deno.env.get('QUO_FROM_NUMBER') || '';
+  if (opKey && opFrom) {
+    try {
+      const r = await fetch('https://api.openphone.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Authorization': opKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: msg, from: opFrom, to: [phoneE164] })
+      });
+      return r.ok ? { sent: true, status: 'sent_openphone' } : { sent: false, status: `failed_openphone_${r.status}` };
+    } catch { return { sent: false, status: 'failed_openphone_network' }; }
+  }
+
+  const tlxKey = Deno.env.get('TELNYX_API_KEY') || '';
+  const tlxFrom = Deno.env.get('TELNYX_FROM_NUMBER') || '';
+  if (tlxKey && tlxFrom) {
+    try {
+      const r = await fetch('https://api.telnyx.com/v2/messages', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${tlxKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: tlxFrom, to: phoneE164, text: msg })
+      });
+      return r.ok ? { sent: true, status: 'sent_telnyx' } : { sent: false, status: `failed_telnyx_${r.status}` };
+    } catch { return { sent: false, status: 'failed_telnyx_network' }; }
+  }
+
+  const tbKey = Deno.env.get('TEXTBELT_API_KEY') || '';
+  if (tbKey) {
+    try {
+      const r = await fetch('https://textbelt.com/text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: phoneE164, message: msg, key: tbKey })
+      });
+      const d = await r.json().catch(() => ({}));
+      return r.ok && d?.success ? { sent: true, status: 'sent_textbelt' } : { sent: false, status: 'failed_textbelt' };
+    } catch { return { sent: false, status: 'failed_textbelt_network' }; }
+  }
+
+  return { sent: false, status: 'queued_pending_sms_key' };
+}
+
+async function sendVerificationEmail(guestEmail: string, guestName: string, diditUrl: string, bookingRef: string) {
+  const resendKey = Deno.env.get('RESEND_API_KEY') || '';
+  const fromEmail = Deno.env.get('OVR_FROM_EMAIL') || 'Oilgate Vacation Rentals <hello@oilgaterealty.com>';
+  if (resendKey && guestEmail) {
+    try {
+      const r = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${resendKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [guestEmail],
+          subject: `Complete your 30-sec photo ID check - Oilgate Vacation Rentals${bookingRef ? ` (${bookingRef})` : ''}`,
+          html: `<p>Hi ${guestName || 'Guest'},</p><p>Thanks for booking with Oilgate Vacation Rentals! Complete your quick 30-second photo ID + selfie check so your smart-lock door code activates at 2:45 PM on check-in day:</p><p><a href="${diditUrl}" style="display:inline-block;padding:12px 20px;background:#012342;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Verify Photo ID Now &rarr;</a></p><p>Direct link: ${diditUrl}</p>`
+        })
+      });
+      if (r.ok) return { sent: true, provider: 'resend' };
+    } catch { /* fall through */ }
+  }
+  return { sent: true, provider: 'didit_native' };
+}
+Deno.serve(async (req: Request) => {
+  const origin = req.headers.get('origin');
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
+
+  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const dbHeaders: Record<string, string> = {
+    'apikey': serviceRoleKey,
+    'Authorization': `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json',
+    'Prefer': 'return=representation'
+  };
+
+  if (req.method === 'GET') {
+    const url = new URL(req.url);
+    const sessionId = (url.searchParams.get('sessionId') || url.searchParams.get('verificationSessionId') || '').trim();
+    const bookingRef = (url.searchParams.get('bookingRef') || '').trim();
+    const email = (url.searchParams.get('email') || '').trim().toLowerCase();
+    if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ status: 'pending_setup', configured: false }, 200, origin);
+
+    const filters: string[] = [];
+    if (sessionId) filters.push(`didit_session_id=eq.${encodeURIComponent(sessionId)}`);
+    if (bookingRef) filters.push(`booking_ref=eq.${encodeURIComponent(bookingRef)}`);
+    if (email) filters.push(`guest_email=ilike.${encodeURIComponent(email)}`);
+
+    for (const filter of filters) {
+      const r = await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?${filter}&order=created_at.desc&limit=1`, { headers: dbHeaders });
+      if (r.ok) {
+        const rows = await r.json().catch(() => []);
+        if (Array.isArray(rows) && rows.length > 0) {
+          const row = rows[0];
+          return jsonResponse({
+            found: true, status: row.status, sessionId: row.didit_session_id,
+            verificationUrl: row.didit_url,
+            doorCodeEligible: Boolean(row.door_code_eligible || row.status === 'approved'),
+            verifiedAt: row.verified_at, smsStatus: row.sms_status
+          }, 200, origin);
+        }
+      }
+    }
+    if (email) {
+      const pRes = await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?email=ilike.${encodeURIComponent(email)}&id_verified=eq.true&limit=1`, { headers: dbHeaders });
+      if (pRes.ok) {
+        const profiles = await pRes.json().catch(() => []);
+        if (Array.isArray(profiles) && profiles.length > 0) {
+          return jsonResponse({ found: true, alreadyVerified: true, status: 'approved', doorCodeEligible: true, verifiedAt: profiles[0].id_verified_at }, 200, origin);
+        }
+      }
+    }
+    return jsonResponse({ found: false, status: 'pending' }, 200, origin);
+  }
+
+  if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
+  let body: Record<string, unknown> = {};
+  try { body = await req.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, origin); }
+
+  const bookingRef = String(body.bookingRef || '').trim();
+  const guestName = String(body.guestName || '').trim();
+  const guestEmail = String(body.guestEmail || '').trim().toLowerCase();
+  const guestPhone = String(body.guestPhone || '').trim();
+  const oilgateUserId = String(body.oilgateUserId || '').trim();
+  const returnUrl = String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
+
+  if (!guestEmail && !oilgateUserId) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);
+
+  if (supabaseUrl && serviceRoleKey) {
+    const pf: string[] = [];
+    if (oilgateUserId) pf.push(`ogid_user_id=eq.${encodeURIComponent(oilgateUserId)}&id_verified=eq.true`);
+    if (guestEmail) pf.push(`email=ilike.${encodeURIComponent(guestEmail)}&id_verified=eq.true`);
+    for (const f of pf) {
+      const pRes = await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?${f}&limit=1`, { headers: dbHeaders });
+      if (pRes.ok) {
+        const profiles = await pRes.json().catch(() => []);
+        if (Array.isArray(profiles) && profiles.length > 0) {
+          if (bookingRef) {
+            await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}`, {
+              method: 'PATCH', headers: dbHeaders,
+              body: JSON.stringify({ id_verification_status: 'approved', door_code_eligible: true, updated_at: new Date().toISOString() })
+            }).catch(() => {});
+          }
+          return jsonResponse({ alreadyVerified: true, status: 'approved', doorCodeEligible: true, verifiedAt: profiles[0].id_verified_at || null }, 200, origin);
+        }
+      }
+    }
+  }
+
+  const diditApiKey = (Deno.env.get('DIDIT_API_KEY') || '').trim();
+  const diditWorkflowId = (Deno.env.get('DIDIT_WORKFLOW_ID') || '').trim();
+  const phoneE164 = normalizeUsPhone(guestPhone);
+
+  if (!diditApiKey || !diditWorkflowId) {
+    if (supabaseUrl && serviceRoleKey && guestEmail) {
+      await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications`, {
+        method: 'POST', headers: dbHeaders,
+        body: JSON.stringify({
+          booking_ref: bookingRef || null, guest_email: guestEmail,
+          guest_phone: phoneE164 || guestPhone || null, guest_name: guestName || null,
+          oilgate_user_id: oilgateUserId || null, status: 'pending_setup',
+          sms_status: phoneE164 ? 'queued_pending_didit_setup' : 'not_requested'
+        })
+      }).catch(() => {});
+    }
+    return jsonResponse({ configured: false, status: 'pending_setup', smsStatus: phoneE164 ? 'queued_pending_didit_setup' : 'not_requested' }, 200, origin);
+  }
+
+  const cbUrl = returnUrl.includes('didit_return=')
+    ? returnUrl
+    : `${returnUrl}${returnUrl.includes('?') ? '&' : '?'}didit_return=1${bookingRef ? `&bookingRef=${encodeURIComponent(bookingRef)}` : ''}`;
+
+  const diditPayload: Record<string, unknown> = {
+    workflow_id: diditWorkflowId,
+    vendor_data: oilgateUserId || bookingRef || guestEmail,
+    callback: cbUrl,
+    callback_method: 'both',
+    language: 'en',
+    metadata: { booking_ref: bookingRef || null, guest_email: guestEmail || null, oilgate_user_id: oilgateUserId || null }
+  };
+  if (guestEmail || phoneE164) {
+    diditPayload.contact_details = {
+      ...(guestEmail ? { email: guestEmail, send_notification_emails: true } : {}),
+      ...(phoneE164 ? { phone: phoneE164 } : {})
+    };
+  }
+
+  let diditData: Record<string, unknown> = {};
+  try {
+    const r = await fetch(DIDIT_SESSION_ENDPOINT, {
+      method: 'POST',
+      headers: { 'x-api-key': diditApiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(diditPayload)
+    });
+    diditData = await r.json().catch(() => ({}));
+    if (!r.ok || !diditData.session_id || !diditData.url) {
+      return jsonResponse({ configured: true, error: 'Unable to start verification session right now.', status: 'pending' }, 502, origin);
+    }
+  } catch {
+    return jsonResponse({ configured: true, error: 'Verification provider temporarily unreachable.', status: 'pending' }, 502, origin);
+  }
+
+  const sessionId = String(diditData.session_id);
+  const verificationUrl = String(diditData.url);
+  const smsResult = phoneE164 ? await sendVerificationSms(phoneE164, verificationUrl) : { sent: false, status: 'not_requested' };
+  const emailResult = await sendVerificationEmail(guestEmail, guestName, verificationUrl, bookingRef);
+  const nowIso = new Date().toISOString();
+
+  if (supabaseUrl && serviceRoleKey) {
+    await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications`, {
+      method: 'POST', headers: dbHeaders,
+      body: JSON.stringify({
+        booking_ref: bookingRef || null, guest_email: guestEmail || 'unknown@oilgaterealty.com',
+        guest_phone: phoneE164 || guestPhone || null, guest_name: guestName || null,
+        oilgate_user_id: oilgateUserId || null, didit_session_id: sessionId, didit_url: verificationUrl,
+        status: 'pending', notification_sent_at: emailResult.sent ? nowIso : null,
+        sms_sent_at: smsResult.sent ? nowIso : null, sms_status: smsResult.status, updated_at: nowIso
+      })
+    }).catch(() => {});
+
+    if (bookingRef) {
+      await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}`, {
+        method: 'PATCH', headers: dbHeaders,
+        body: JSON.stringify({ didit_session_id: sessionId, id_verification_status: 'pending', updated_at: nowIso })
+      }).catch(() => {});
+    }
+  }
+
+  return jsonResponse({
+    configured: true, alreadyVerified: false, sessionId, verificationUrl, status: 'pending',
+    emailSent: emailResult.sent, smsSent: smsResult.sent, smsStatus: smsResult.status
+  }, 200, origin);
+});

@@ -620,3 +620,126 @@
 .up-method-btn[data-method="amazon-pay"] svg.up-brand-amazonpay { width: 84px; height: 24px; }
 
 .up-paypal-slot, #up-paypal-btn-slot, #up-venmo-btn-slot { max-width: 100%; overflow: hidden; }
+
+/* Post-payment Didit Photo ID Verification Card */
+.up-didit-card {
+  margin: 0 0 18px;
+  border-radius: 12px;
+  border: 1.5px solid #d97706;
+  background: linear-gradient(180deg, #fffbeb 0%, #ffffff 100%);
+  padding: 16px 18px;
+  color: #012342;
+  box-shadow: 0 4px 14px rgba(1, 35, 66, 0.08);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.up-didit-card.is-verified {
+  border-color: #059669;
+  background: linear-gradient(180deg, #ecfdf5 0%, #ffffff 100%);
+}
+
+.up-didit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.up-didit-confirmed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #065f46;
+  background: #d1fae5;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.up-didit-ref {
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.up-didit-title {
+  margin: 0 0 6px;
+  font-size: 17px;
+  line-height: 1.3;
+  font-weight: 800;
+  color: #012342;
+}
+
+.up-didit-copy {
+  margin: 0 0 14px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #1e293b;
+}
+
+.up-didit-verified-badge {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #d1fae5;
+  color: #065f46;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.up-didit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.up-didit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  padding: 11px 18px;
+  border-radius: 8px;
+  background: #012342;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  border: 0;
+  cursor: pointer;
+}
+
+.up-didit-btn:hover {
+  background: #023360;
+}
+
+.up-didit-check-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #012342;
+  border: 1px solid rgba(1, 35, 66, 0.25);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.up-didit-check-btn:hover {
+  background: #f8fafc;
+}
+
+.up-didit-meta {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #475569;
+}
