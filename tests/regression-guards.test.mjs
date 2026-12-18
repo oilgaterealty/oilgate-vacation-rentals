@@ -12,6 +12,7 @@ const LIVE_HTML_FILES = [
   'oilgate-at-parkgate.html',
   '404.html',
   'direct/checkout.html',
+  'account.html',
 ];
 
 function walkHtmlFiles(dir) {
@@ -122,6 +123,7 @@ test('8. Clean 27px Oilgate ID account circle wired (no clunky Sign-In pill) & n
     'unit-2-at-oilgate-at-oakdale.html',
     'oilgate-at-parkgate.html',
       'direct/checkout.html',
+  'account.html',
   ];
   for (const rel of LIVE_HTML_FILES) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -263,8 +265,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
   assert.equal(cfg.paypalVenmo.enabled, true, 'Live PayPal/Venmo must be enabled');
   assert.ok(typeof cfg.paypalVenmo.clientId === 'string' && cfg.paypalVenmo.clientId.trim().length > 20, 'Live PayPal Client ID must be populated');
-  assert.equal(cfg.wallets.cashapp, false, 'Stripe-ineligible Cash App Pay must be false');
-  assert.equal(cfg.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must be false');
+  assert.equal(cfg.wallets.cashapp, true, 'Stripe-approved Cash App Pay must be enabled');
+  assert.equal(cfg.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be enabled');
   assert.equal(cfg.wallets.paypal, true, 'PayPal wallet must be enabled');
   assert.equal(cfg.wallets.venmo, true, 'Venmo wallet must be enabled');
 
@@ -277,11 +279,11 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.paypal, true, 'Live PayPal button must be enabled');
   assert.equal(res.capabilities.wallets.venmo, true, 'Live Venmo button must be enabled');
   assert.equal(res.capabilities.wallets.venmoReady, true, 'Live Venmo button must be enabled');
-  assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
+  assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218didit2'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218didit2'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218acct1'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218acct1'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -292,6 +294,7 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
 test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" metadata box on checkout', () => {
   const filesToCheck48h = [
     'direct/checkout.html',
+  'account.html',
     'payments/universal-payments.js',
     'payments/payments-core.js',
     'payments/payments-config.json',
@@ -308,7 +311,8 @@ test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" meta
     upJs.includes('Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days).'),
     'universal-payments.js must include the crisp 1-line honest deposit policy note'
   );
-  for (const [label, body] of [['direct/checkout.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
+  for (const [label, body] of [['direct/checkout.html',
+  'account.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
     assert.equal(/Enter ID/i.test(body), false, `${label} must not contain "Enter ID" metadata box`);
     assert.equal(/up-reservation-meta/i.test(body), false, `${label} must not contain .up-reservation-meta box`);
     assert.equal(/Direct booking/i.test(body), false, `${label} must not contain "Direct booking" metadata row`);
@@ -349,16 +353,18 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
     'unit-2-at-oilgate-at-oakdale.html',
     'oilgate-at-parkgate.html',
       'direct/checkout.html',
+  'account.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261216fix3'), `${rel} must cache-bust og-account.css?v=20261216fix3`);
-    assert.ok(html.includes('og-account.js?v=20261216fix3'), `${rel} must cache-bust og-account.js?v=20261216fix3`);
+    assert.ok(html.includes('og-account.css?v=20261218acct1'), `${rel} must cache-bust og-account.css?v=20261218acct1`);
+    assert.ok(html.includes('og-account.js?v=20261218acct1'), `${rel} must cache-bust og-account.js?v=20261218acct1`);
   }
 });
 
 test('18. Permanent guards: zero mojibake, zero Encrypted Checkout pill, single unified Card button, 2 policy bullets, root-relative Pepper & 404', () => {
   const mojibakeFiles = [
     'direct/checkout.html',
+  'account.html',
     'payments/universal-payments.js',
     'payments/payments-core.js',
     'payments/universal-payments.css',
@@ -525,4 +531,28 @@ test('25. Post-checkout confirmed screen hides checkout form, handles status=App
   assert.ok(css.includes('.up-shell.is-confirmed-view .up-form'), 'CSS must hide checkout form in confirmed view');
   assert.ok(fnCreate.includes('Action required: Complete your 30-second photo ID check now to activate your smart-lock door code:'), 'didit-create-session SMS copy must lead with 30-second photo ID check');
   assert.ok(fnCreate.includes('$100 refundable security deposit releases after checkout inspection'), 'didit-create-session SMS copy must include $100 refundable deposit policy');
+});
+
+
+test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Function, og-account menu link, and Cash App zero-subtext', () => {
+  const acctHtml = fs.readFileSync(path.join(ROOT, 'account.html'), 'utf8');
+  const acctJs = fs.readFileSync(path.join(ROOT, 'assets/account.js'), 'utf8');
+  const acctCss = fs.readFileSync(path.join(ROOT, 'assets/account.css'), 'utf8');
+  const ogJs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.js'), 'utf8');
+  const mig = fs.readFileSync(path.join(ROOT, 'supabase/migrations/20261218_ovr_loyalty_and_account.sql'), 'utf8');
+  const fn = fs.readFileSync(path.join(ROOT, 'supabase/functions/guest-account/index.ts'), 'utf8');
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+
+  assert.ok(acctHtml.includes('data-acct-root'), 'account.html must render [data-acct-root]');
+  assert.ok(acctHtml.includes('assets/account.js?v=20261218acct1'), 'account.html must load assets/account.js');
+  assert.ok(acctJs.includes('https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account'), 'account.js must call live guest-account Edge Function');
+  assert.ok(acctJs.includes("preview_signed_in"), 'account.js must support ?preview_signed_in=1');
+  assert.ok(acctJs.includes('100 pts/$1 earned') && acctJs.includes('2,000 pts = $1 redeemed'), 'account.js must display exact loyalty rules');
+  assert.ok(acctJs.includes('$25 Welcome Bonus') && acctJs.includes('Copy Link'), 'account.js must display $25 Welcome Bonus and Copy Link');
+  assert.ok(acctCss.includes('.acct-stay-card') && acctCss.includes('.acct-loyalty-hero'), 'account.css must style stay cards and loyalty hero');
+  assert.ok(ogJs.includes('href="/account.html"') && ogJs.includes('My Account &amp; Stays'), 'og-account.js menu must link to /account.html');
+
+  assert.ok(mig.includes('public.ovr_loyalty_accounts') && mig.includes('public.ovr_loyalty_ledger') && mig.includes('public.ovr_referrals'), 'migration must create loyalty & referral tables');
+  assert.ok(fn.includes('ovr_loyalty_accounts') && fn.includes('ovr_loyalty_ledger') && fn.includes('ovr_referrals') && fn.includes('guest_id_verifications'), 'guest-account Edge Function must query loyalty, referrals, bookings, and ID verifications');
+  assert.equal(upJs.includes('Cash App selected'), false, 'universal-payments.js must not show redundant Cash App subtext');
 });

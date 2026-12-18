@@ -1,4 +1,4 @@
-﻿// Oilgate ID — Universal 27px Account Circle + Real Supabase Auth & Guest Profile
+// Oilgate ID — Universal 27px Account Circle + Real Supabase Auth & Guest Profile
 // Connects directly to canonical Oilgate ID (qapbcjvcslablonfpuyd.supabase.co)
 // and persists guest profile / Stripe customer / stays on Oilgate Realty Supabase.
 
@@ -233,6 +233,7 @@ function mountAccountUi() {
           <div class="og-acct-email">${esc(email)}</div>
         </div>
       </div>
+      <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>My Account &amp; Stays</span><span aria-hidden="true">&rarr;</span></a>
       <button type="button" class="og-acct-item" role="menuitem" data-og-action="profile"><span>Profile &amp; Phone</span></button>
       <button type="button" class="og-acct-item" role="menuitem" data-og-action="cards"><span>Saved Cards</span><span>${state.savedCards.length || ''}</span></button>
       <button type="button" class="og-acct-item" role="menuitem" data-og-action="stays"><span>My Stays</span><span>${state.stays.length || ''}</span></button>
@@ -442,7 +443,20 @@ function mountAccountUi() {
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeMenu(); closeModal(); } });
 
   listeners.add(() => { renderButton(); if (!menu.hidden) renderMenu(); });
+  const signOut = () => {
+    closeMenu();
+    const token = state.session?.access_token;
+    if (token) {
+      fetch(`${OGID_URL}/auth/v1/logout`, {
+        method: 'POST', headers: { 'apikey': OGID_ANON_KEY, 'Authorization': `Bearer ${token}` }
+      }).catch(() => undefined);
+    }
+    state.session = null; state.profile = null; state.savedCards = []; state.stays = [];
+    writeStoredSession(null);
+    notify();
+  };
   window.OilgateAccount = {
+    signOut,
     getState, getToken: refreshSessionIfNeeded, openAuthModal, refreshProfile: loadGuestProfile,
     onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); }
   };

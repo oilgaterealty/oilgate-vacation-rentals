@@ -394,3 +394,19 @@
     margin-right: 38px;
   }
 }
+
+a.og-acct-item {
+  text-decoration: none;
+  box-sizing: border-box;
+}
+.og-acct-item--primary {
+  font-weight: 700;
+  color: #012342;
+  background: #f7f4ee;
+  margin-bottom: 4px;
+}
+.og-acct-item--primary:hover,
+.og-acct-item--primary:focus-visible {
+  background: #ede6d8;
+  color: #012342;
+}

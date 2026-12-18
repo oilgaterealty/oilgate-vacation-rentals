@@ -918,7 +918,7 @@ export async function mountUniversalCheckout({
       if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
       if (expressWrapEl) expressWrapEl.hidden = true;
       if (paypalSlotEl) paypalSlotEl.hidden = true;
-      setMethodHint('Cash App selected \u2014 choose Cash App Pay below and tap Confirm & Pay.', false);
+      setMethodHint('', false);
       return;
     }
 

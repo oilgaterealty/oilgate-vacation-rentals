@@ -26,8 +26,8 @@
     "cards": true,
     "applePay": true,
     "googlePay": true,
-    "cashAppPay": false,
-    "cashapp": false,
+    "cashAppPay": true,
+    "cashapp": true,
     "paypal": true,
     "venmo": true,
     "amazonPay": true
