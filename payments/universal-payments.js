@@ -662,7 +662,7 @@ export async function mountUniversalCheckout({
         alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || saved.diditUrl || fallbackModel.verificationUrl || '',
         configured: status !== 'pending_setup',
-        note: (status === 'pending' || status === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I've completed ID verification" once finished.' : ''
+        note: (status === 'pending' || status === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I\u2019ve completed ID verification" once finished.' : ''
       });
       if (autoPoll && (status === 'pending' || status === 'in_progress') && attempt < 4) {
         window.setTimeout(() => pollDiditStatus(ref, { autoPoll: true, attempt: attempt + 1, fallbackModel }), 4000);
