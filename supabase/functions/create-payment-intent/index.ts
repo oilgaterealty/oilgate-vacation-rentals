@@ -22,8 +22,54 @@ const PROPERTIES: Record<string, { name: string; streetAddress: string; nightlyC
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
 const VALID_CHANNELS = new Set(['direct', 'airbnb', 'vrbo', 'booking_com', 'lodgify']);
-const DEPOSIT_RATE = 0.25;
 const DEPOSIT_MIN_CENTS = 10000;
+type DepositPolicyTier = {
+  tier_code: string;
+  min_nights: number;
+  max_nights: number | null;
+  deposit_cents: number;
+  label: string;
+  description: string;
+  policy_summary?: string;
+  release_window_days?: number;
+  active?: boolean;
+};
+
+const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
+  {
+    tier_code: 'short_stay',
+    min_nights: 1,
+    max_nights: 6,
+    deposit_cents: 10000,
+    label: '1–6 nights',
+    description: '$100 refundable security deposit',
+    policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
+    release_window_days: 5,
+    active: true
+  },
+  {
+    tier_code: 'weekly_stay',
+    min_nights: 7,
+    max_nights: 27,
+    deposit_cents: 50000,
+    label: '7–27 nights',
+    description: '$500 refundable security deposit',
+    policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
+    release_window_days: 5,
+    active: true
+  },
+  {
+    tier_code: 'monthly_stay',
+    min_nights: 28,
+    max_nights: null,
+    deposit_cents: 100000,
+    label: '28+ nights',
+    description: '$1,000 refundable security deposit',
+    policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
+    release_window_days: 5,
+    active: true
+  }
+];
 const MIN_DEPOSIT_CENTS = 2500;
 const MAX_DEPOSIT_CENTS = 500000;
 const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
@@ -169,7 +215,7 @@ function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
   return {
     'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
     'Vary': 'Origin'
   };
@@ -202,24 +248,89 @@ function resolveDefaultDepositCents(): number {
 }
 
 type DepositRule = {
-  rate: number;
-  minCents: number;
-  tier: 'minimum_100' | 'percent_25' | 'explicit_override';
-  stayTotalWithTaxCents: number;
+  tier: string;
+  tierCode: string;
+  label: string;
+  description: string;
+  minNights: number;
+  maxNights: number | null;
+  nights: number;
+  source: 'db' | 'fallback' | 'explicit_override';
 };
 
-function calculateSecurityDepositCents(stayTotalWithTaxCents: number): { depositAmountCents: number; depositRule: DepositRule } {
-  const minCents = resolveDefaultDepositCents();
-  const base = Number.isFinite(stayTotalWithTaxCents) && stayTotalWithTaxCents > 0 ? Math.round(stayTotalWithTaxCents) : 0;
-  const pctCents = Math.round(base * DEPOSIT_RATE);
-  const depositAmountCents = Math.max(minCents, pctCents);
+async function loadActiveDepositTiers(
+  supabaseUrl: string,
+  serviceRoleKey: string
+): Promise<{ tiers: DepositPolicyTier[]; source: 'db' | 'fallback' }> {
+  if (!supabaseUrl || !serviceRoleKey) {
+    return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
+  }
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/ovr_deposit_policy_tiers?active=eq.true&order=min_nights.asc&select=tier_code,min_nights,max_nights,deposit_cents,label,description,policy_summary,release_window_days,active`,
+      {
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          Accept: 'application/json'
+        }
+      }
+    );
+    if (!res.ok) return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
+    const rows = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
+    }
+    const valid: DepositPolicyTier[] = rows
+      .filter((r: Record<string, unknown>) =>
+        typeof r?.tier_code === 'string' &&
+        Number.isInteger(Number(r?.min_nights)) &&
+        Number.isInteger(Number(r?.deposit_cents)) &&
+        Number(r?.deposit_cents) >= 0
+      )
+      .map((r: Record<string, unknown>) => ({
+        tier_code: String(r.tier_code),
+        min_nights: Number(r.min_nights),
+        max_nights: r.max_nights == null ? null : Number(r.max_nights),
+        deposit_cents: Number(r.deposit_cents),
+        label: String(r.label || ''),
+        description: String(r.description || ''),
+        policy_summary: typeof r.policy_summary === 'string' ? r.policy_summary : undefined,
+        release_window_days: r.release_window_days == null ? 5 : Number(r.release_window_days),
+        active: true
+      }))
+      .sort((a, b) => a.min_nights - b.min_nights);
+    if (valid.length === 0) return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
+    return { tiers: valid, source: 'db' };
+  } catch {
+    return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
+  }
+}
+
+function calculateSecurityDepositCents(
+  nights: number,
+  tiers: DepositPolicyTier[] = DEFAULT_DEPOSIT_POLICY_TIERS,
+  source: 'db' | 'fallback' = 'fallback'
+): { depositAmountCents: number; depositRule: DepositRule } {
+  const safeNights = Number.isInteger(nights) && nights >= 1 ? nights : 1;
+  const activeTiers = (Array.isArray(tiers) && tiers.length > 0 ? tiers : DEFAULT_DEPOSIT_POLICY_TIERS)
+    .slice()
+    .sort((a, b) => a.min_nights - b.min_nights);
+  const matched =
+    activeTiers.find((t) => safeNights >= t.min_nights && (t.max_nights == null || safeNights <= t.max_nights)) ||
+    activeTiers[activeTiers.length - 1] ||
+    DEFAULT_DEPOSIT_POLICY_TIERS[0];
   return {
-    depositAmountCents,
+    depositAmountCents: matched.deposit_cents,
     depositRule: {
-      rate: DEPOSIT_RATE,
-      minCents,
-      tier: pctCents > minCents ? 'percent_25' : 'minimum_100',
-      stayTotalWithTaxCents: base
+      tier: matched.tier_code,
+      tierCode: matched.tier_code,
+      label: matched.label,
+      description: matched.description,
+      minNights: matched.min_nights,
+      maxNights: matched.max_nights,
+      nights: safeNights,
+      source
     }
   };
 }
@@ -250,6 +361,12 @@ Deno.serve(async (req: Request) => {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
+  }
+  if (req.method === 'GET') {
+    const supabaseUrlGet = Deno.env.get('SUPABASE_URL') || '';
+    const serviceRoleKeyGet = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+    const { tiers, source } = await loadActiveDepositTiers(supabaseUrlGet, serviceRoleKeyGet);
+    return jsonResponse({ ok: true, source, tiers }, 200, origin);
   }
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405, origin);
@@ -312,6 +429,9 @@ Deno.serve(async (req: Request) => {
   let depositAmountCents = 0;
   let depositRule: DepositRule | null = null;
   let totalCents = 0;
+  const supabaseUrlTiers = Deno.env.get('SUPABASE_URL') || '';
+  const serviceRoleKeyTiers = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const loadedTiers = await loadActiveDepositTiers(supabaseUrlTiers, serviceRoleKeyTiers);
 
   if (checkoutMode === 'security_deposit_only') {
     const endMs = parseIsoUtc(departure);
@@ -338,15 +458,22 @@ Deno.serve(async (req: Request) => {
           origin
         );
       }
-      depositRule = { rate: DEPOSIT_RATE, minCents: resolveDefaultDepositCents(), tier: 'explicit_override', stayTotalWithTaxCents: 0 };
+      depositRule = {
+        tier: 'explicit_override',
+        tierCode: 'explicit_override',
+        label: 'Custom deposit',
+        description: 'Custom refundable security deposit',
+        minNights: nights || 1,
+        maxNights: nights || null,
+        nights: nights || 1,
+        source: 'explicit_override'
+      };
     } else if (nights >= 1 && nights <= 90) {
-      const refLodging = prop.nightlyCents * nights;
-      const refTax = Math.round(refLodging * taxRate);
-      const calc = calculateSecurityDepositCents(refLodging + refTax);
+      const calc = calculateSecurityDepositCents(nights, loadedTiers.tiers, loadedTiers.source);
       depositAmountCents = calc.depositAmountCents;
       depositRule = calc.depositRule;
     } else {
-      const calc = calculateSecurityDepositCents(0);
+      const calc = calculateSecurityDepositCents(1, loadedTiers.tiers, loadedTiers.source);
       depositAmountCents = calc.depositAmountCents;
       depositRule = calc.depositRule;
     }
@@ -371,7 +498,7 @@ Deno.serve(async (req: Request) => {
     estimatedTaxCents = Math.round(lodgingSubtotalCents * taxRate);
     const stayTotalWithTaxCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
     if (checkoutMode === 'stay_with_deposit') {
-      const calc = calculateSecurityDepositCents(stayTotalWithTaxCents);
+      const calc = calculateSecurityDepositCents(nights, loadedTiers.tiers, loadedTiers.source);
       depositAmountCents = calc.depositAmountCents;
       depositRule = calc.depositRule;
     }
@@ -464,6 +591,7 @@ Deno.serve(async (req: Request) => {
   formParams.set('metadata[property_name]', prop.name);
   formParams.set('metadata[channel_source]', channelSource);
   formParams.set('metadata[deposit_amount_cents]', String(depositAmountCents));
+  if (depositRule?.tierCode) formParams.set('metadata[deposit_tier]', depositRule.tierCode);
   if (pointsRedeemed > 0) {
     formParams.set('metadata[points_redeemed]', String(pointsRedeemed));
     formParams.set('metadata[points_discount_cents]', String(pointsDiscountCents));

@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218dep1'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218dep1'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218dep2'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218dep2'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -586,7 +586,8 @@ test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-on
   assert.ok(acctJs.includes('Oilgate ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');
 });
 
-test('28. Deterministic Lodgify-backed security deposit matrix (25% of stay incl. tax, $100 min) wired end-to-end', () => {
+test('28. Canonical 3-tier security deposit matrix ($100 / $500 / $1,000) backed by ovr_deposit_policy_tiers wired end-to-end', () => {
+  const mig = fs.readFileSync(path.join(ROOT, 'supabase/migrations/20261218_ovr_deposit_policy_tiers.sql'), 'utf8');
   const core = fs.readFileSync(path.join(ROOT, 'payments/payments-core.js'), 'utf8');
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
@@ -595,12 +596,13 @@ test('28. Deterministic Lodgify-backed security deposit matrix (25% of stay incl
   const idxHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const chkHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
 
-  assert.ok(core.includes('export const DEPOSIT_RATE = 0.25') && core.includes('export function calculateSecurityDepositCents'), 'payments-core must export deterministic deposit matrix');
-  assert.equal(cfg.securityDeposit.rate, 0.25, 'payments-config.json must declare 25% deposit rate');
-  assert.equal(cfg.securityDeposit.minAmountCents, 10000, 'payments-config.json must declare $100 minimum');
-  assert.ok(upJs.includes('data-up-deposit-label') && upJs.includes('formatDepositRowLabel') && upJs.includes('formatDepositPolicyNote'), 'universal-payments.js must update deposit label and policy note dynamically');
-  assert.ok(cpi.includes('const DEPOSIT_RATE = 0.25') && cpi.includes('function calculateSecurityDepositCents') && cpi.includes('depositRule'), 'create-payment-intent must enforce server-authoritative deposit matrix');
+  assert.ok(mig.includes('ovr_deposit_policy_tiers') && mig.includes('short_stay') && mig.includes('weekly_stay') && mig.includes('monthly_stay'), 'migration must define and seed ovr_deposit_policy_tiers');
+  assert.ok(core.includes('export const DEFAULT_DEPOSIT_POLICY_TIERS') && core.includes('export function calculateSecurityDepositCents'), 'payments-core must export canonical 3-tier deposit matrix');
+  assert.equal(Array.isArray(cfg.securityDeposit.tiers) && cfg.securityDeposit.tiers.length, 3, 'payments-config.json must declare 3 deposit tiers');
+  assert.deepEqual(cfg.securityDeposit.tiers.map((t) => t.deposit_cents), [10000, 50000, 100000], 'payments-config.json tiers must be $100 / $500 / $1,000');
+  assert.ok(upJs.includes('data-up-deposit-label') && upJs.includes('formatDepositRowLabel') && upJs.includes('formatDepositPolicyNote') && upJs.includes('policyTiersEndpoint'), 'universal-payments.js must hydrate and render dynamic 3-tier deposit label and policy note');
+  assert.ok(cpi.includes('ovr_deposit_policy_tiers') && cpi.includes('loadActiveDepositTiers') && cpi.includes('calculateSecurityDepositCents'), 'create-payment-intent must read ovr_deposit_policy_tiers with 3-tier fallback');
   assert.ok(didit.includes('formatDepositAmountText') && didit.includes('select=deposit_cents,deposit_amount_cents'), 'didit-create-session must read booking deposit_cents for SMS and email');
-  assert.ok(idxHtml.includes('25% of your stay total') && idxHtml.includes('$100 minimum'), 'index.html must display the refundable deposit matrix in Rules & Terms and FAQ');
+  assert.ok(idxHtml.includes('1&ndash;6 nights: $100') && idxHtml.includes('7&ndash;27 nights: $500') && idxHtml.includes('28+ nights: $1,000'), 'index.html must display the exact 3-tier deposit schedule in Rules & Terms and FAQ');
   assert.equal(chkHtml.includes('$100 refundable deposit'), false, 'checkout.html meta tags must not hardcode flat $100 deposit');
 });

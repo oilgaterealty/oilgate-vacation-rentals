@@ -9,31 +9,56 @@
 
 export const DEFAULT_TAX_RATE = 0.1225; // Summit County + Ohio lodging/sales tax estimate
 export const MAX_NIGHTS = 90;
-export const DEPOSIT_RATE = 0.25; // Live Lodgify policy: 25% of stay total (incl. tax), $100 minimum
 export const DEPOSIT_MIN_CENTS = 10000;
 export const DEFAULT_DEPOSIT_CENTS = 10000;
 export const MIN_DEPOSIT_CENTS = 2500;
 export const MAX_DEPOSIT_CENTS = 500000;
 
-export function calculateSecurityDepositCents({
-  stayTotalCents = 0,
-  minDepositCents = DEPOSIT_MIN_CENTS,
-  rate = DEPOSIT_RATE
-} = {}) {
-  const safeStay = Math.max(0, Math.round(Number(stayTotalCents) || 0));
-  const safeMin = Math.max(0, Math.round(Number(minDepositCents) || DEPOSIT_MIN_CENTS));
-  const safeRate = Number.isFinite(Number(rate)) && Number(rate) > 0 ? Number(rate) : DEPOSIT_RATE;
-  const percentCents = Math.round(safeStay * safeRate);
-  const depositCents = Math.max(safeMin, percentCents);
-  const isPercentageTier = percentCents > safeMin;
+export const DEFAULT_DEPOSIT_POLICY_TIERS = Object.freeze([
+  Object.freeze({
+    tier_code: 'short_stay', min_nights: 1, max_nights: 6, deposit_cents: 10000,
+    label: '1\u20136 nights', description: '$100 refundable security deposit',
+    policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
+    release_window_days: 5, active: true
+  }),
+  Object.freeze({
+    tier_code: 'weekly_stay', min_nights: 7, max_nights: 27, deposit_cents: 50000,
+    label: '7\u201327 nights', description: '$500 refundable security deposit',
+    policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
+    release_window_days: 5, active: true
+  }),
+  Object.freeze({
+    tier_code: 'monthly_stay', min_nights: 28, max_nights: null, deposit_cents: 100000,
+    label: '28+ nights', description: '$1,000 refundable security deposit',
+    policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
+    release_window_days: 5, active: true
+  })
+]);
+
+export function calculateSecurityDepositCents({ nights = 1, tiers = DEFAULT_DEPOSIT_POLICY_TIERS } = {}) {
+  const safeNights = Number.isInteger(Number(nights)) && Number(nights) >= 1 ? Number(nights) : 1;
+  const activeTiers = (Array.isArray(tiers) && tiers.length > 0 ? tiers : DEFAULT_DEPOSIT_POLICY_TIERS)
+    .filter((t) => t && t.active !== false && Number.isInteger(Number(t.min_nights)) && Number.isInteger(Number(t.deposit_cents)))
+    .slice()
+    .sort((a, b) => Number(a.min_nights) - Number(b.min_nights));
+  const pool = activeTiers.length > 0 ? activeTiers : DEFAULT_DEPOSIT_POLICY_TIERS;
+  const matched =
+    pool.find((t) => safeNights >= Number(t.min_nights) && (t.max_nights == null || safeNights <= Number(t.max_nights))) ||
+    pool[pool.length - 1] ||
+    DEFAULT_DEPOSIT_POLICY_TIERS[0];
   return {
-    depositCents,
-    minDepositCents: safeMin,
-    rate: safeRate,
-    tier: isPercentageTier ? 'percent_25' : 'minimum_100',
-    ruleLabel: isPercentageTier ? '25% of stay total' : '$100 minimum'
+    depositCents: Number(matched.deposit_cents),
+    tier: String(matched.tier_code),
+    tierCode: String(matched.tier_code),
+    label: String(matched.label || ''),
+    description: String(matched.description || ''),
+    minNights: Number(matched.min_nights),
+    maxNights: matched.max_nights == null ? null : Number(matched.max_nights),
+    nights: safeNights,
+    ruleLabel: String(matched.label || '')
   };
 }
+
 export const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
 export const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h
 export const MAX_AUTO_REFUND_DELAY_HOURS = 336;
@@ -290,6 +315,7 @@ export function calculateStayQuote({
   taxRate = DEFAULT_TAX_RATE,
   includeDeposit = false,
   depositAmountCents = null,
+  depositTiers = DEFAULT_DEPOSIT_POLICY_TIERS,
   autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
@@ -330,11 +356,11 @@ export function calculateStayQuote({
   let depositRule = null;
   if (includeDeposit) {
     if (depositAmountCents == null) {
-      depositRule = calculateSecurityDepositCents({ stayTotalCents });
+      depositRule = calculateSecurityDepositCents({ nights, tiers: depositTiers });
       resolvedDepositCents = depositRule.depositCents;
     } else {
       resolvedDepositCents = Number(depositAmountCents);
-      depositRule = { depositCents: resolvedDepositCents, minDepositCents: DEPOSIT_MIN_CENTS, rate: DEPOSIT_RATE, tier: 'override', ruleLabel: 'Custom deposit' };
+      depositRule = { depositCents: resolvedDepositCents, tier: 'override', tierCode: 'override', label: 'Custom deposit', ruleLabel: 'Custom deposit', nights };
     }
     if (resolvedDepositCents !== 0 && (!Number.isInteger(resolvedDepositCents) || resolvedDepositCents < MIN_DEPOSIT_CENTS || resolvedDepositCents > MAX_DEPOSIT_CENTS)) {
       return { ok: false, error: `Refundable security deposit must be between ${formatUsd(MIN_DEPOSIT_CENTS)} and ${formatUsd(MAX_DEPOSIT_CENTS)}.` };
@@ -392,6 +418,7 @@ export function calculateStayQuote({
 export function calculateDepositQuote({
   propertyId = '603326',
   depositAmountCents = null,
+  depositTiers = DEFAULT_DEPOSIT_POLICY_TIERS,
   pricesData = null,
   taxRate = DEFAULT_TAX_RATE,
   lodgifyReservationId = '',
@@ -436,16 +463,10 @@ export function calculateDepositQuote({
   let depositRule = null;
   if (depositAmountCents != null) {
     resolvedDepositCents = Number(depositAmountCents);
-    depositRule = { depositCents: resolvedDepositCents, minDepositCents: DEPOSIT_MIN_CENTS, rate: DEPOSIT_RATE, tier: 'override', ruleLabel: 'Custom deposit' };
-  } else if (nights > 0) {
-    const nightlyRateCents = resolveNightlyRateCents(prop.id, pricesData);
-    const safeTaxRate = Number.isFinite(Number(taxRate)) && Number(taxRate) >= 0 ? Number(taxRate) : DEFAULT_TAX_RATE;
-    const stayTotalCents = nightlyRateCents * nights + Math.round(nightlyRateCents * nights * safeTaxRate);
-    depositRule = calculateSecurityDepositCents({ stayTotalCents });
-    resolvedDepositCents = depositRule.depositCents;
+    depositRule = { depositCents: resolvedDepositCents, tier: 'override', tierCode: 'override', label: 'Custom deposit', ruleLabel: 'Custom deposit', nights: nights || 1 };
   } else {
-    resolvedDepositCents = prop.securityDepositCents ?? DEFAULT_DEPOSIT_CENTS;
-    depositRule = { depositCents: resolvedDepositCents, minDepositCents: DEPOSIT_MIN_CENTS, rate: DEPOSIT_RATE, tier: 'minimum_100', ruleLabel: '$100 minimum' };
+    depositRule = calculateSecurityDepositCents({ nights: nights > 0 ? nights : 1, tiers: depositTiers });
+    resolvedDepositCents = depositRule.depositCents;
   }
   if (!Number.isInteger(resolvedDepositCents) || resolvedDepositCents < MIN_DEPOSIT_CENTS || resolvedDepositCents > MAX_DEPOSIT_CENTS) {
     return { ok: false, error: `Refundable security deposit must be between ${formatUsd(MIN_DEPOSIT_CENTS)} and ${formatUsd(MAX_DEPOSIT_CENTS)}.` };

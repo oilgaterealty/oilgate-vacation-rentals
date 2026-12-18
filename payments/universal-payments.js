@@ -10,6 +10,7 @@ import {
   PROPERTIES,
   formatUsd,
   DEFAULT_DEPOSIT_CENTS,
+  DEFAULT_DEPOSIT_POLICY_TIERS,
   DEFAULT_AUTO_REFUND_DELAY_HOURS,
   calculateStayQuote,
   calculateDepositQuote,
@@ -20,30 +21,30 @@ import {
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
   buildLodgifyFallbackUrl
-} from './payments-core.js?v=20261218dep1';
+} from './payments-core.js?v=20261218dep2';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
 
 const DEPOSIT_POLICY_FALLBACK_NOTE =
-  'Refundable security deposit (25% of stay total, $100 minimum) is released after checkout inspection (bank posting times vary, typically up to 7 days).';
+  'Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) is released after checkout inspection (bank posting times vary, typically up to 7 days).';
+
+function formatWholeOrUsd(cents) {
+  if (!Number.isInteger(cents) || cents <= 0) return '$100';
+  const dollars = cents / 100;
+  return cents % 100 === 0 ? '$' + dollars.toLocaleString('en-US') : formatUsd(cents);
+}
 
 function formatDepositPolicyNote(depositCents, depositRule) {
-  const amt = Number.isInteger(depositCents) && depositCents > 0
-    ? (depositCents % 100 === 0 ? '$' + (depositCents / 100) : formatUsd(depositCents))
-    : '$100';
-  const tier = depositRule?.tier;
-  const ruleTag = tier === 'percent_25'
-    ? ' (25% of stay total)'
-    : tier === 'minimum_100'
-      ? ' (25% of stay total, $100 minimum)'
-      : '';
-  return `Refundable ${amt} security deposit${ruleTag} is released after checkout inspection (bank posting times vary, typically up to 7 days).`;
+  const amt = formatWholeOrUsd(depositCents);
+  const label = depositRule?.label && depositRule?.tier !== 'override' ? ` (${depositRule.label})` : '';
+  return `Refundable ${amt} security deposit${label} is released after checkout inspection (bank posting times vary, typically up to 7 days).`;
 }
 
 function formatDepositRowLabel(depositRule) {
-  if (depositRule?.tier === 'percent_25') return 'Refundable security deposit (25% of stay)';
-  if (depositRule?.tier === 'minimum_100') return 'Refundable security deposit ($100 min)';
+  if (depositRule?.label && depositRule?.tier !== 'override') {
+    return `Refundable security deposit (${depositRule.label})`;
+  }
   return 'Refundable security deposit';
 }
 
@@ -360,9 +361,14 @@ export async function mountUniversalCheckout({
     if (heroTitleEl) heroTitleEl.textContent = 'Refundable security deposit';
     if (heroLeadEl) {
       heroLeadEl.textContent =
-        'Refundable security deposit (25% of stay total, $100 min) released after checkout inspection \u00b7 No cleaning fees, ever';
+        'Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) released after checkout inspection \u00b7 No cleaning fees, ever';
     }
   }
+
+  let activeDepositTiers =
+    Array.isArray(resolvedConfig?.securityDeposit?.tiers) && resolvedConfig.securityDeposit.tiers.length > 0
+      ? resolvedConfig.securityDeposit.tiers
+      : DEFAULT_DEPOSIT_POLICY_TIERS;
 
   const computeQuote = () => {
     if (typeof quoteResolver === 'function') {
@@ -377,6 +383,7 @@ export async function mountUniversalCheckout({
         arrival: state.arrival,
         departure: state.departure,
         pricesData: resolvedPrices,
+        depositTiers: activeDepositTiers,
         autoRefundDelayHours: state.autoRefundDelayHours
       });
     }
@@ -387,6 +394,7 @@ export async function mountUniversalCheckout({
       guests: state.guests,
       pricesData: resolvedPrices,
       includeDeposit,
+      depositTiers: activeDepositTiers,
       autoRefundDelayHours: state.autoRefundDelayHours
     });
   };
@@ -1114,9 +1122,7 @@ export async function mountUniversalCheckout({
       depositCard.textContent = formatDepositPolicyNote(quote.depositAmountCents, quote.depositRule);
     }
     if (isDepositOnly && heroLeadEl && showDeposit) {
-      const amtStr = quote.depositAmountCents % 100 === 0
-        ? '$' + (quote.depositAmountCents / 100)
-        : formatUsd(quote.depositAmountCents);
+      const amtStr = formatWholeOrUsd(quote.depositAmountCents);
       heroLeadEl.textContent = `Refundable ${amtStr} security deposit released after checkout inspection \u00b7 No cleaning fees, ever`;
     }
 
@@ -1743,6 +1749,20 @@ export async function mountUniversalCheckout({
   });
 
   renderQuote();
+  const policyTiersEndpoint = resolvedConfig?.securityDeposit?.policyTiersEndpoint || '';
+  if (policyTiersEndpoint && typeof fetch === 'function') {
+    fetch(policyTiersEndpoint, { headers: { Accept: 'application/json' } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (Array.isArray(payload?.tiers) && payload.tiers.length > 0) {
+          const prevSig = JSON.stringify(activeDepositTiers.map((t) => [t.tier_code, t.min_nights, t.max_nights, t.deposit_cents]));
+          const nextSig = JSON.stringify(payload.tiers.map((t) => [t.tier_code, t.min_nights, t.max_nights, t.deposit_cents]));
+          activeDepositTiers = payload.tiers;
+          if (prevSig !== nextSig) renderQuote();
+        }
+      })
+      .catch(() => {});
+  }
   selectPaymentMethod(state.selectedMethod || 'card');
   const previewConfirmed = String(urlParams.get('preview_confirmed') || '').trim().toLowerCase();
   const isDiditReturn = urlParams.get('didit_return') === '1';

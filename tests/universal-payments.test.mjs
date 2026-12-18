@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   PROPERTIES,
-  DEPOSIT_RATE,
+  DEFAULT_DEPOSIT_POLICY_TIERS,
   DEPOSIT_MIN_CENTS,
   DEFAULT_DEPOSIT_CENTS,
   calculateSecurityDepositCents,
@@ -655,48 +655,59 @@ test('repo hygiene: .nojekyll exists, zero Netlify/Vercel configs, zero secrets,
   assert.equal(Object.keys(PROPERTIES).length, 3);
 });
 
-test('deterministic security deposit matrix (25% of stay total incl. tax, $100 minimum) scales across nights & all 3 properties', () => {
-  assert.equal(DEPOSIT_RATE, 0.25);
+test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500, 28+n $1,000) across all nights & properties', () => {
+  assert.equal(DEFAULT_DEPOSIT_POLICY_TIERS.length, 3);
   assert.equal(DEPOSIT_MIN_CENTS, 10000);
-  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 25000 }).depositCents, 10000);
-  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 40000 }).tier, 'minimum_100');
-  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 40004 }).tier, 'percent_25');
-  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 40004 }).depositCents, 10001);
 
+  const cases = [
+    [1, 10000, 'short_stay', '1\u20136 nights'],
+    [2, 10000, 'short_stay', '1\u20136 nights'],
+    [6, 10000, 'short_stay', '1\u20136 nights'],
+    [7, 50000, 'weekly_stay', '7\u201327 nights'],
+    [14, 50000, 'weekly_stay', '7\u201327 nights'],
+    [27, 50000, 'weekly_stay', '7\u201327 nights'],
+    [28, 100000, 'monthly_stay', '28+ nights'],
+    [30, 100000, 'monthly_stay', '28+ nights'],
+    [45, 100000, 'monthly_stay', '28+ nights']
+  ];
+  for (const [nights, expectedCents, expectedTier, expectedLabel] of cases) {
+    const res = calculateSecurityDepositCents({ nights });
+    assert.equal(res.depositCents, expectedCents, `${nights} nights should equal ${expectedCents} cents`);
+    assert.equal(res.tier, expectedTier);
+    assert.equal(res.label, expectedLabel);
+  }
+
+  const stayCases = [
+    ['2027-02-02', 1, 10000, 'short_stay', '$100.00'],
+    ['2027-02-03', 2, 10000, 'short_stay', '$100.00'],
+    ['2027-02-07', 6, 10000, 'short_stay', '$100.00'],
+    ['2027-02-08', 7, 50000, 'weekly_stay', '$500.00'],
+    ['2027-02-15', 14, 50000, 'weekly_stay', '$500.00'],
+    ['2027-02-28', 27, 50000, 'weekly_stay', '$500.00'],
+    ['2027-03-01', 28, 100000, 'monthly_stay', '$1,000.00'],
+    ['2027-03-03', 30, 100000, 'monthly_stay', '$1,000.00']
+  ];
   for (const propId of ['603326', '603323', '728474']) {
-    // 1-3 nights on direct rates stay <= $400 incl. tax -> $100 minimum tier
-    for (const n of [1, 2, 3]) {
-      const dep = String(1 + n).padStart(2, '0');
-      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: `2027-02-${dep}`, guests: 2, includeDeposit: true });
-      assert.equal(q.ok, true);
-      assert.equal(q.depositAmountCents, 10000, `${propId} ${n}n should hit $100 minimum`);
-      assert.equal(q.depositRule.tier, 'minimum_100');
-      assert.equal(q.totalCents, q.stayTotalCents + 10000);
-    }
-
-    // 4, 5, 7, 14, 28 nights exceed $400 incl. tax -> 25% tier
-    for (const [depDate, expectedNights] of [['2027-02-05', 4], ['2027-02-06', 5], ['2027-02-08', 7], ['2027-02-15', 14], ['2027-03-01', 28]]) {
+    for (const [depDate, expectedNights, expectedCents, expectedTier, expectedFormatted] of stayCases) {
       const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, includeDeposit: true });
       assert.equal(q.ok, true);
       assert.equal(q.nights, expectedNights);
-      const expectedDep = Math.round(q.stayTotalCents * 0.25);
-      assert.equal(q.depositAmountCents, expectedDep, `${propId} ${expectedNights}n deposit must equal 25% of stay total`);
-      assert.equal(q.depositRule.tier, 'percent_25');
-      assert.equal(q.totalCents, q.stayTotalCents + expectedDep);
+      assert.equal(q.depositAmountCents, expectedCents, `${propId} ${expectedNights}n deposit must be ${expectedCents}`);
+      assert.equal(q.depositRule.tier, expectedTier);
+      assert.equal(q.formatted.securityDeposit, expectedFormatted);
+      assert.equal(q.totalCents, q.stayTotalCents + expectedCents);
     }
   }
 
-  // Exact spot checks: Oakdale Unit 1 (603326) & Parkgate (728474)
-  const u1_5n = calculateStayQuote({ propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-06', guests: 2, includeDeposit: true });
-  assert.equal(u1_5n.depositAmountCents, 15858); // 25% of $634.32
-  const pg_14n = calculateStayQuote({ propertyId: '728474', arrival: '2027-02-01', departure: '2027-02-15', guests: 2, includeDeposit: true });
-  assert.equal(pg_14n.depositAmountCents, 46116); // 25% of $1,844.63
+  const dep7 = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', arrival: '2027-02-01', departure: '2027-02-08' });
+  assert.equal(dep7.ok, true);
+  assert.equal(dep7.depositAmountCents, 50000);
+  assert.equal(dep7.depositRule.tier, 'weekly_stay');
 
-  // Standalone deposit quote: date-derived vs explicit override
-  const depFromDates = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', arrival: '2027-02-01', departure: '2027-02-15' });
-  assert.equal(depFromDates.ok, true);
-  assert.equal(depFromDates.depositAmountCents, 46116);
-  assert.equal(depFromDates.depositRule.tier, 'percent_25');
+  const dep28 = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', arrival: '2027-02-01', departure: '2027-03-01' });
+  assert.equal(dep28.ok, true);
+  assert.equal(dep28.depositAmountCents, 100000);
+  assert.equal(dep28.depositRule.tier, 'monthly_stay');
 
   const depOverride = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', departure: '2027-02-15', depositAmountCents: 25000 });
   assert.equal(depOverride.ok, true);

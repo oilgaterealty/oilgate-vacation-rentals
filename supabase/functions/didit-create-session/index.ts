@@ -38,7 +38,10 @@ function normalizeUsPhone(raw: string): string | null {
 function formatDepositAmountText(depositCents: number | null | undefined): string {
   const cents = Number(depositCents);
   if (!Number.isFinite(cents) || cents <= 0) return 'refundable security deposit';
-  const amt = cents % 100 === 0 ? `${cents / 100}` : `${(cents / 100).toFixed(2)}`;
+  const dollars = cents / 100;
+  const amt = cents % 100 === 0
+    ? `${dollars.toLocaleString('en-US')}`
+    : `${dollars.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   return `${amt} refundable security deposit`;
 }
 

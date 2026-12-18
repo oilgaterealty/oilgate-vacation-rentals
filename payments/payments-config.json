@@ -12,9 +12,35 @@
     "defaultAmountCents": 10000,
     "captureMethod": "automatic",
     "autoRefundDelayHours": 48,
-    "refundWindowNote": "Refundable security deposit (25% of stay total, $100 minimum) is released after checkout inspection (bank posting times vary, typically up to 7 days).",
-    "rate": 0.25,
-    "minAmountCents": 10000
+    "releaseWindowDays": 5,
+    "policyTiersEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent?tiers=1",
+    "refundWindowNote": "Refundable security deposit ($100 for 1–6 nights, $500 for 7–27 nights, $1,000 for 28+ nights) is released after checkout inspection as long as house rules are followed (bank posting times vary, typically up to 7 days).",
+    "tiers": [
+      {
+        "tier_code": "short_stay",
+        "min_nights": 1,
+        "max_nights": 6,
+        "deposit_cents": 10000,
+        "label": "1–6 nights",
+        "description": "$100 refundable security deposit"
+      },
+      {
+        "tier_code": "weekly_stay",
+        "min_nights": 7,
+        "max_nights": 27,
+        "deposit_cents": 50000,
+        "label": "7–27 nights",
+        "description": "$500 refundable security deposit"
+      },
+      {
+        "tier_code": "monthly_stay",
+        "min_nights": 28,
+        "max_nights": null,
+        "deposit_cents": 100000,
+        "label": "28+ nights",
+        "description": "$1,000 refundable security deposit"
+      }
+    ]
   },
   "lodgifyChannelSync": {
     "enabled": true,
