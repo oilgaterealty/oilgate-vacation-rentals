@@ -92,12 +92,39 @@ async function sendVerificationSms(phoneE164: string, diditUrl: string) {
     } catch { return { sent: false, status: 'failed_textbelt_network' }; }
   }
 
-  return { sent: false, status: 'queued_pending_sms_key' };
+  return { sent: false, status: 'queued' };
+}
+
+
+async function dispatchCloudGoogleVoiceWorker(bookingRef: string, sessionId: string) {
+  const pat = (Deno.env.get('GVOICE_DISPATCH_PAT') || '').trim();
+  const repo = (Deno.env.get('GVOICE_DISPATCH_REPO') || 'oilgaterealty/oilgate-realty-os').trim();
+  if (!pat || !repo) return { dispatched: false, status: 'queued' };
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${pat}`,
+        'Accept': 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'oilgate-ovr-didit-edge'
+      },
+      body: JSON.stringify({
+        event_type: 'ovr_didit_sms',
+        client_payload: { booking_ref: bookingRef || '', session_id: sessionId || '' }
+      })
+    });
+    return r.ok || r.status === 204
+      ? { dispatched: true, status: 'dispatched' }
+      : { dispatched: false, status: 'queued' };
+  } catch {
+    return { dispatched: false, status: 'queued' };
+  }
 }
 
 async function sendVerificationEmail(guestEmail: string, guestName: string, diditUrl: string, bookingRef: string) {
   const resendKey = Deno.env.get('RESEND_API_KEY') || '';
-  const fromEmail = Deno.env.get('OVR_FROM_EMAIL') || 'Oilgate Vacation Rentals <hello@oilgaterealty.com>';
+  const fromEmail = Deno.env.get('OVR_FROM_EMAIL') || 'Oilgate Vacation Rentals <vacationrentals@oilgaterealty.com>';
   if (resendKey && guestEmail) {
     try {
       const r = await fetch('https://api.resend.com/emails', {
@@ -256,21 +283,28 @@ Deno.serve(async (req: Request) => {
 
   const sessionId = String(diditData.session_id);
   const verificationUrl = String(diditData.url);
-  const smsResult = phoneE164 ? await sendVerificationSms(phoneE164, verificationUrl) : { sent: false, status: 'not_requested' };
+  let smsResult = phoneE164 ? await sendVerificationSms(phoneE164, verificationUrl) : { sent: false, status: 'not_requested' };
   const emailResult = await sendVerificationEmail(guestEmail, guestName, verificationUrl, bookingRef);
   const nowIso = new Date().toISOString();
 
+  let insertedId: string | null = null;
   if (supabaseUrl && serviceRoleKey) {
-    await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications`, {
+    const insRes = await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications`, {
       method: 'POST', headers: dbHeaders,
       body: JSON.stringify({
         booking_ref: bookingRef || null, guest_email: guestEmail || 'unknown@oilgaterealty.com',
         guest_phone: phoneE164 || guestPhone || null, guest_name: guestName || null,
         oilgate_user_id: oilgateUserId || null, didit_session_id: sessionId, didit_url: verificationUrl,
         status: 'pending', notification_sent_at: emailResult.sent ? nowIso : null,
-        sms_sent_at: smsResult.sent ? nowIso : null, sms_status: smsResult.status, updated_at: nowIso
+        sms_sent_at: smsResult.sent ? nowIso : null, sms_status: smsResult.status,
+        sms_provider: smsResult.sent ? smsResult.status.replace(/^sent_/, '') : (phoneE164 ? 'google_voice_cloud' : null),
+        updated_at: nowIso
       })
-    }).catch(() => {});
+    }).catch(() => null);
+    if (insRes && insRes.ok) {
+      const rows = await insRes.json().catch(() => []);
+      if (Array.isArray(rows) && rows[0]?.id) insertedId = String(rows[0].id);
+    }
 
     if (bookingRef) {
       await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}`, {
@@ -280,8 +314,22 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  if (phoneE164 && !smsResult.sent && smsResult.status === 'queued') {
+    const dispatchRes = await dispatchCloudGoogleVoiceWorker(bookingRef, sessionId);
+    if (dispatchRes.dispatched) {
+      smsResult = { sent: false, status: 'dispatched' };
+      if (supabaseUrl && serviceRoleKey && insertedId) {
+        await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?id=eq.${encodeURIComponent(insertedId)}&sms_sent_at=is.null`, {
+          method: 'PATCH', headers: dbHeaders,
+          body: JSON.stringify({ sms_status: 'dispatched', sms_provider: 'google_voice_cloud', updated_at: new Date().toISOString() })
+        }).catch(() => {});
+      }
+    }
+  }
+
   return jsonResponse({
     configured: true, alreadyVerified: false, sessionId, verificationUrl, status: 'pending',
-    emailSent: emailResult.sent, smsSent: smsResult.sent, smsStatus: smsResult.status
+    emailSent: emailResult.sent, smsSent: smsResult.sent, smsStatus: smsResult.status,
+    smsProvider: smsResult.sent ? smsResult.status.replace(/^sent_/, '') : (phoneE164 ? 'google_voice_cloud' : null)
   }, 200, origin);
 });
