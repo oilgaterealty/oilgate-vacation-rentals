@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218acct1'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218acct1'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218acct2'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218acct2'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -555,4 +555,8 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   assert.ok(mig.includes('public.ovr_loyalty_accounts') && mig.includes('public.ovr_loyalty_ledger') && mig.includes('public.ovr_referrals'), 'migration must create loyalty & referral tables');
   assert.ok(fn.includes('ovr_loyalty_accounts') && fn.includes('ovr_loyalty_ledger') && fn.includes('ovr_referrals') && fn.includes('guest_id_verifications'), 'guest-account Edge Function must query loyalty, referrals, bookings, and ID verifications');
   assert.equal(upJs.includes('Cash App selected'), false, 'universal-payments.js must not show redundant Cash App subtext');
+  assert.ok(upJs.includes("id: 'bank'"), 'universal-payments.js must render Bank / ACH selector button');
+  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
+  assert.equal(cfg.wallets.usBankAccount, true, 'ACH Direct Debit (usBankAccount) must be enabled');
+  assert.equal(cfg.wallets.bankTransfer, true, 'Bank Transfers (bankTransfer) must be enabled');
 });

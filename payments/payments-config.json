@@ -30,7 +30,9 @@
     "cashapp": true,
     "paypal": true,
     "venmo": true,
-    "amazonPay": true
+    "amazonPay": true,
+    "usBankAccount": true,
+    "bankTransfer": true
   },
   "paypalVenmo": {
     "enabled": true,

@@ -40,6 +40,7 @@ const METHOD_DISPLAY_NAMES = Object.freeze({
   'google-pay': 'Google Pay',
   'amazon-pay': 'Amazon Pay',
   cashapp: 'Cash App',
+  bank: 'Bank / ACH',
   paypal: 'PayPal',
   venmo: 'Venmo'
 });
@@ -171,6 +172,17 @@ function renderMethodButtons(wallets) {
         '<svg class="up-brand-cashapp" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">' +
         '<rect width="32" height="32" rx="7.5" fill="#00D632"/>' +
         '<path fill="#FFFFFF" d="M21.4 11.7l1.2-1.5c.2-.3.2-.7-.1-.9-.8-.6-1.8-1-2.9-1.2l.4-1.5c.1-.4-.1-.7-.5-.8l-1.5-.3c-.4-.1-.7.1-.8.5l-.4 1.5c-2.6.2-4.6 1.7-5 4-.4 2.2 1 3.7 3.6 4.6l1.3.4c1.4.4 2 .9 1.8 1.8-.2 1-1.2 1.5-2.7 1.4-1.3-.1-2.5-.6-3.4-1.4-.3-.2-.7-.2-.9.1l-1.2 1.5c-.2.3-.2.7.1.9 1 .9 2.3 1.5 3.8 1.7l-.4 1.5c-.1.4.1.7.5.8l1.5.3c.4.1.7-.1.8-.5l.4-1.5c2.9-.2 5-1.8 5.4-4.2.4-2.3-1-3.8-3.8-4.7l-1.2-.4c-1.3-.4-1.8-.9-1.7-1.6.2-.9 1.1-1.4 2.4-1.3 1.1.1 2 .5 2.7 1 .3.2.7.2.9-.1z"/>' +
+        '</svg>'
+    });
+  }
+  if (wallets.usBankAccount || wallets.bankTransfer) {
+    items.push({
+      id: 'bank',
+      ariaLabel: 'Pay with Bank or ACH Direct Debit',
+      svg:
+        '<svg class="up-brand-bank" viewBox="0 0 64 24" width="60" height="24" aria-hidden="true">' +
+        '<path fill="#012342" d="M12 4L3 8.5V10h18V8.5L12 4zm-7 7.5v6h2.2v-6H5zm4.1 0v6h2.2v-6H9.1zm4.1 0v6h2.2v-6h-2.2zm4.1 0v6H19.5v-6h-2.2zM3 19v1.8h18V19H3z"/>' +
+        '<text x="25" y="16" font-family="Inter,Arial,sans-serif" font-weight="700" font-size="11.5" fill="#012342">Bank</text>' +
         '</svg>'
     });
   }
@@ -834,6 +846,7 @@ export async function mountUniversalCheckout({
     const isCard = normalized === 'card';
     const isExpressWallet = normalized === 'google-pay' || normalized === 'amazon-pay' || normalized === 'apple-pay';
     const isCashApp = normalized === 'cashapp';
+    const isBank = normalized === 'bank';
     const isPaypalVenmo = normalized === 'paypal' || normalized === 'venmo';
     const label = METHOD_DISPLAY_NAMES[normalized] || normalized;
 
@@ -913,7 +926,7 @@ export async function mountUniversalCheckout({
       return;
     }
 
-    if (isCashApp) {
+    if (isCashApp || isBank) {
       if (paymentMountEl) paymentMountEl.hidden = false;
       if (stripeSubmitRow && !stripeArea.hidden) stripeSubmitRow.hidden = false;
       if (expressWrapEl) expressWrapEl.hidden = true;

@@ -902,7 +902,9 @@ export function validatePaymentsConfig(config = {}) {
     cashapp: cashAppEnabled,
     paypal: config?.wallets?.paypal === true || Boolean(config?.paypalVenmo?.enabled && paypalClientId),
     venmo: venmoEnabled,
-    venmoReady: venmoEnabled
+    venmoReady: venmoEnabled,
+    usBankAccount: config?.wallets?.usBankAccount === true,
+    bankTransfer: config?.wallets?.bankTransfer === true
   };
 
   const readyForStripe = errors.length === 0 && Boolean(pk) && Boolean(endpoint);
@@ -991,6 +993,8 @@ export function buildPaymentElementOptions({
   if (wallets.googlePay !== false) order.push('google_pay');
   if (wallets.cards !== false) order.push('card');
   if (wallets.cashAppPay !== false && wallets.cashapp !== false) order.push('cashapp');
+  if (wallets.usBankAccount === true) order.push('us_bank_account');
+  if (wallets.bankTransfer === true) order.push('customer_balance');
   if (wallets.paypal !== false) order.push('paypal');
   order.push('link');
 
