@@ -594,8 +594,8 @@ export async function mountUniversalCheckout({
 
   function formatStaySummaryData(model = {}) {
     const saved = loadPendingBookingContext() || {};
-    const propId = model.propertyId || saved.propertyId || state.propertyId || 'oakdale-1';
-    const prop = PROPERTY_MAP[propId] || PROPERTY_MAP['oakdale-1'] || { name: 'Oakdale / Unit 1' };
+    const propId = model.propertyId || saved.propertyId || state.propertyId || '603326';
+    const prop = PROPERTIES[propId] || PROPERTIES['603326'] || { name: 'Oakdale / Unit 1' };
     const arrival = model.arrival || saved.arrival || state.arrival || '';
     const departure = model.departure || saved.departure || state.departure || '';
     const guests = Number(model.guests || saved.guests || state.guests || 2);
@@ -609,7 +609,7 @@ export async function mountUniversalCheckout({
     if (summaryAsideEl) summaryAsideEl.hidden = true;
     if (panelHeadEl) panelHeadEl.hidden = true;
     if (panelLeadEl) panelLeadEl.hidden = true;
-    if (formEl) formEl.hidden = true;
+    if (form) form.hidden = true;
     if (returnStatusEl) returnStatusEl.hidden = true;
     const ht = document.querySelector('[data-checkout-hero-title]');
     const hl = document.querySelector('[data-checkout-hero-lead]');
