@@ -546,6 +546,10 @@
   // =========================================================================
   const paymentsConfigPath = '/payments/payments-config.json';
   const directCheckoutPath = '/direct/checkout.html';
+  try {
+    const urlRef = String(new URLSearchParams(location.search).get('ref') || new URLSearchParams(location.search).get('referral') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+    if (urlRef && window.localStorage) window.localStorage.setItem('ovr_referral_code', urlRef);
+  } catch (_) {}
   let paymentsConfigCache = null;
   let paymentsConfigPromise = null;
   const loadPaymentsConfig = () => {
@@ -645,6 +649,10 @@
         checkoutUrl.searchParams.set('arrival', arrival);
         checkoutUrl.searchParams.set('departure', departure);
         checkoutUrl.searchParams.set('guests', guests);
+        try {
+          const savedRef = String(new URLSearchParams(location.search).get('ref') || window.localStorage?.getItem('ovr_referral_code') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+          if (savedRef) checkoutUrl.searchParams.set('ref', savedRef);
+        } catch (_) {}
         location.assign(checkoutUrl.toString());
         return;
       }

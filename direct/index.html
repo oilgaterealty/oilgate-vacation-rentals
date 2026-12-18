@@ -8,6 +8,11 @@
 <meta http-equiv="refresh" content="0;url=/#availability">
 <script>
 (function () {
+  try {
+    var p = new URLSearchParams(window.location.search || '');
+    var ref = String(p.get('ref') || p.get('referral') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+    if (ref && window.localStorage) window.localStorage.setItem('ovr_referral_code', ref);
+  } catch (_) {}
   var target = '/' + (window.location.search || '') + (window.location.hash || '#availability');
   window.location.replace(target);
 })();

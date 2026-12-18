@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218acct2'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218acct2'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218ovr3'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218ovr3'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -544,7 +544,7 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
 
   assert.ok(acctHtml.includes('data-acct-root'), 'account.html must render [data-acct-root]');
-  assert.ok(acctHtml.includes('assets/account.js?v=20261218acct1'), 'account.html must load assets/account.js');
+  assert.ok(acctHtml.includes('assets/account.js?v=20261218ovr3'), 'account.html must load assets/account.js');
   assert.ok(acctJs.includes('https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account'), 'account.js must call live guest-account Edge Function');
   assert.ok(acctJs.includes("preview_signed_in"), 'account.js must support ?preview_signed_in=1');
   assert.ok(acctJs.includes('100 pts/$1 earned') && acctJs.includes('2,000 pts = $1 redeemed'), 'account.js must display exact loyalty rules');
@@ -559,4 +559,29 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
   assert.equal(cfg.wallets.usBankAccount, true, 'ACH Direct Debit (usBankAccount) must be enabled');
   assert.equal(cfg.wallets.bankTransfer, true, 'Bank Transfers (bankTransfer) must be enabled');
+});
+test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-only street addresses, dynamic deposit status & no Tier: Member', () => {
+  const mig = fs.readFileSync(path.join(ROOT, 'supabase/migrations/20261218_ovr_redemption_referral_deposit.sql'), 'utf8');
+  const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
+  const ga = fs.readFileSync(path.join(ROOT, 'supabase/functions/guest-account/index.ts'), 'utf8');
+  const core = fs.readFileSync(path.join(ROOT, 'payments/payments-core.js'), 'utf8');
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const diHtml = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
+  const v5Js = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.js'), 'utf8');
+  const acctJs = fs.readFileSync(path.join(ROOT, 'assets/account.js'), 'utf8');
+
+  for (const col of ['property_address', 'referral_code', 'points_redeemed', 'points_discount_cents', 'deposit_released_at', 'deposit_refund_id']) {
+    assert.ok(mig.includes(col), 'migration must add ' + col);
+  }
+  for (const addr of ['205 Oakdale Ave, Unit 1, Akron, OH 44302', '205 Oakdale Ave, Unit 2, Akron, OH 44302', '1535 Parkgate Ave, Akron, OH 44313']) {
+    assert.ok(core.includes(addr), 'payments-core.js must contain verified street address: ' + addr);
+    assert.ok(ga.includes(addr), 'guest-account must contain verified street address: ' + addr);
+  }
+  assert.ok(upJs.includes('data-up-verified-address') && upJs.includes('showStreetAddress: true') && upJs.includes('showStreetAddress: false'), 'street address must show ONLY on verified post-checkout screen');
+  assert.ok(upJs.includes('id="up-redeem-rewards"') && upJs.includes('id="up-referral-code"') && upJs.includes('reqHeaders.Authorization'), 'checkout must wire rewards toggle, referral input, and Bearer auth');
+  assert.ok(diHtml.includes('ovr_referral_code') && v5Js.includes('ovr_referral_code'), 'direct/index.html and v5.js must persist ?ref= into ovr_referral_code');
+  assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('ovr_loyalty_ledger') && cpi.includes('ovr_referrals'), 'create-payment-intent must redeem points and record booked referrals server-side');
+  assert.equal(acctJs.includes('Tier:'), false, 'account.js must not show unapproved Tier: Member pill');
+  assert.equal(acctJs.includes('depositCents || 10000'), false, 'account.js must not hardcode $100 deposit fallback');
+  assert.ok(acctJs.includes('Oilgate ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');
 });

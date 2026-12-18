@@ -26,12 +26,16 @@ export const CHANNEL_SOURCES = Object.freeze([
 
 export const DEPOSIT_STATUSES = Object.freeze([
   'not_applicable',
+  'none',
   'pending',
   'collected',
+  'held',
   'inspection_pending',
   'refunded_full',
   'refunded_partial',
+  'released',
   'retained',
+  'deducted',
   'failed'
 ]);
 
@@ -52,6 +56,7 @@ export const PROPERTIES = Object.freeze({
     id: '603326',
     name: 'Oakdale / Unit 1',
     slug: 'unit-1-at-oilgate-at-oakdale',
+    streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
     subtitle: '3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests',
     location: 'Akron, Ohio',
     fallbackNightlyUsd: 113.02,
@@ -68,6 +73,7 @@ export const PROPERTIES = Object.freeze({
     id: '603323',
     name: 'Oakdale / Unit 2',
     slug: 'unit-2-at-oilgate-at-oakdale',
+    streetAddress: '205 Oakdale Ave, Unit 2, Akron, OH 44302',
     subtitle: '3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests',
     location: 'Akron, Ohio',
     fallbackNightlyUsd: 116.74,
@@ -84,6 +90,7 @@ export const PROPERTIES = Object.freeze({
     id: '728474',
     name: 'Oilgate at Parkgate',
     slug: 'oilgate-at-parkgate',
+    streetAddress: '1535 Parkgate Ave, Akron, OH 44313',
     subtitle: '3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests',
     location: 'Akron, Ohio',
     fallbackNightlyUsd: 117.38,
@@ -518,6 +525,8 @@ export function parseCheckoutUrlMode(search = '') {
   const safeArrival = parseIsoDateUtc(arrivalRaw) ? arrivalRaw : '';
   const safeDeparture = parseIsoDateUtc(departureRaw) ? departureRaw : '';
 
+  const refRaw = (params.get('ref') || params.get('referral') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+
   return {
     checkoutMode,
     propertyId,
@@ -528,7 +537,8 @@ export function parseCheckoutUrlMode(search = '') {
     departure: safeDeparture,
     checkinDate: safeArrival,
     checkoutDate: safeDeparture,
-    guests
+    guests,
+    referralCode: refRaw
   };
 }
 
@@ -552,7 +562,9 @@ export function buildPaymentIntentPayload({
   depositAmountCents = DEFAULT_DEPOSIT_CENTS,
   lodgifyReservationId = '',
   channelSource = 'direct',
-  saveCard = false
+  saveCard = false,
+  referralCode = '',
+  redeemPoints = 0
 } = {}) {
   const mode = CHECKOUT_MODES.includes(checkoutMode) ? checkoutMode : 'stay_with_deposit';
   const cleanChannel = CHANNEL_SOURCES.includes(channelSource)
@@ -560,6 +572,8 @@ export function buildPaymentIntentPayload({
     : mode === 'security_deposit_only'
       ? 'lodgify'
       : 'direct';
+  const cleanReferral = String(referralCode || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+  const safeRedeemPoints = Math.max(0, Math.floor(Number(redeemPoints) || 0));
   const cleanReservation = String(lodgifyReservationId || '')
     .trim()
     .replace(/[^A-Za-z0-9._-]/g, '')
@@ -591,6 +605,8 @@ export function buildPaymentIntentPayload({
     guestPhone: String(guestPhone || '').trim(),
     termsAccepted: Boolean(termsAccepted),
     saveCard: Boolean(saveCard),
+    referralCode: cleanReferral,
+    redeemPoints: safeRedeemPoints,
     depositAmountCents: resolvedDepositCents,
     lodgifyReservationId: cleanReservation,
     channelSource: cleanChannel,
@@ -604,7 +620,9 @@ export function buildPaymentIntentPayload({
       checkin_date: resolvedCheckin,
       checkout_date: resolvedCheckout,
       auto_refund_at: autoRefundAt || '',
-      auto_refund_delay_hours: resolvedDepositCents > 0 ? String(resolvedDelayHours) : ''
+      auto_refund_delay_hours: resolvedDepositCents > 0 ? String(resolvedDelayHours) : '',
+      referral_code: cleanReferral,
+      points_redeemed: String(safeRedeemPoints)
     }
   };
 }

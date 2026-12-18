@@ -16,10 +16,10 @@ const ALLOWED_ORIGINS = new Set([
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 
-const PROP_META: Record<string, { name: string; photo: string; address: string }> = {
-  '603326': { name: 'Oakdale / Unit 1', photo: '/v4-preview/photos/u1/hero.webp', address: 'Akron, OH' },
-  '603323': { name: 'Oakdale / Unit 2', photo: '/v4-preview/photos/u2/hero.webp', address: 'Akron, OH' },
-  '728474': { name: 'Oilgate at Parkgate', photo: '/v4-preview/photos/pg/hero.webp', address: 'Akron, OH' }
+const PROP_META: Record<string, { name: string; photo: string; address: string; streetAddress: string }> = {
+  '603326': { name: 'Oakdale / Unit 1', photo: '/v4-preview/photos/u1/hero.webp', address: 'Akron, OH', streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302' },
+  '603323': { name: 'Oakdale / Unit 2', photo: '/v4-preview/photos/u2/hero.webp', address: 'Akron, OH', streetAddress: '205 Oakdale Ave, Unit 2, Akron, OH 44302' },
+  '728474': { name: 'Oilgate at Parkgate', photo: '/v4-preview/photos/pg/hero.webp', address: 'Akron, OH', streetAddress: '1535 Parkgate Ave, Akron, OH 44313' }
 };
 
 function corsHeaders(origin: string | null): Record<string, string> {
@@ -213,7 +213,7 @@ Deno.serve(async (req: Request) => {
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
     fetch(
-      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&order=arrival.desc&limit=30&select=booking_ref,property_id,unit_name,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&order=arrival.desc&limit=30&select=booking_ref,property_id,unit_name,property_address,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,deposit_released_at,deposit_refund_id,refunded_at,points_redeemed,points_discount_cents,referral_code,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
       { headers: dbHeaders }
     ),
     fetch(
@@ -267,9 +267,16 @@ Deno.serve(async (req: Request) => {
       || v?.status === 'approved'
       || accountIdVerified;
     const doorCodeEligible = Boolean(b.door_code_eligible) || Boolean(v?.door_code_eligible) || idVerified;
-    const depositCents = Number(b.deposit_cents || b.deposit_amount_cents || 10000);
-    const depositStatus = String(b.deposit_status || 'pending');
+    const rawDeposit = b.deposit_cents != null ? Number(b.deposit_cents) : (b.deposit_amount_cents != null ? Number(b.deposit_amount_cents) : 0);
+    const depositCents = Number.isFinite(rawDeposit) && rawDeposit >= 0 ? rawDeposit : 0;
+    const rawDepStatus = String(b.deposit_status || '').trim().toLowerCase();
+    const depositStatus = depositCents === 0 && (!rawDepStatus || rawDepStatus === 'not_applicable') ? 'none' : (rawDepStatus || (depositCents > 0 ? 'held' : 'none'));
+    const depositReleasedAt = (b.deposit_released_at as string | null) || (b.refunded_at as string | null) || null;
     const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'confirmed');
+    const isPaid = b.payment_status === 'paid' || stayStatus === 'confirmed' || stayStatus === 'completed';
+    const verifiedStreetAddress = idVerified && isPaid
+      ? (String(b.property_address || (meta as { streetAddress?: string }).streetAddress || '').trim() || null)
+      : null;
 
     const item = {
       booking_ref: ref,
@@ -277,6 +284,7 @@ Deno.serve(async (req: Request) => {
       unit_name: String(b.unit_name || meta.name),
       photo_url: meta.photo,
       address: meta.address,
+      property_address: verifiedStreetAddress,
       check_in: checkIn,
       check_out: checkOut,
       nights: Number(b.nights || 1),
@@ -284,6 +292,11 @@ Deno.serve(async (req: Request) => {
       total_cents: Number(b.total_cents || 0),
       deposit_cents: depositCents,
       deposit_status: depositStatus,
+      deposit_released_at: depositReleasedAt,
+      deposit_refund_id: (b.deposit_refund_id as string | null) || null,
+      points_redeemed: Number(b.points_redeemed || 0),
+      points_discount_cents: Number(b.points_discount_cents || 0),
+      referral_code: (b.referral_code as string | null) || null,
       id_verified: idVerified,
       id_verification_status: idVerified ? 'approved' : String(v?.status || b.id_verification_status || 'pending'),
       didit_url: (v?.didit_url as string | null) || null,
@@ -306,14 +319,16 @@ Deno.serve(async (req: Request) => {
   const referralCode = String(loyaltyRow?.referral_code || generateReferralCode(ogUser.fullName));
 
   const referralsList = Array.isArray(referralsRaw) ? referralsRaw : [];
-  const refStats = { total: referralsList.length, clicked: 0, booked: 0, completed: 0, awarded: 0, total_points_earned: 0 };
+  const refStats = { total: referralsList.length, clicked: 0, booked: 0, completed: 0, awarded: 0, friends_booked: 0, completed_awarded: 0, total_points_earned: 0 };
   for (const r of referralsList) {
-    const st = String(r.status || 'clicked');
+    const st = String(r.status || 'clicked').toLowerCase();
     if (st === 'clicked') refStats.clicked++;
-    else if (st === 'booked') refStats.booked++;
-    else if (st === 'completed') refStats.completed++;
+    else if (st === 'booked') { refStats.booked++; refStats.friends_booked++; }
+    else if (st === 'completed') { refStats.completed++; refStats.friends_booked++; refStats.completed_awarded++; }
     else if (st === 'awarded') {
       refStats.awarded++;
+      refStats.friends_booked++;
+      refStats.completed_awarded++;
       refStats.total_points_earned += Number(r.reward_points || 0);
     }
   }
@@ -332,7 +347,7 @@ Deno.serve(async (req: Request) => {
     },
     stays: { upcoming, past },
     loyalty: {
-      tier: String(loyaltyRow?.tier || 'Member'),
+      program_name: 'Oilgate ID Rewards',
       points_balance: pointsBalance,
       lifetime_points_earned: lifetimePoints,
       dollar_value_cents: dollarValueCents,

@@ -14,10 +14,10 @@ const ALLOWED_ORIGINS = new Set([
   'http://localhost:3000'
 ]);
 
-const PROPERTIES: Record<string, { name: string; nightlyCents: number; maxGuests: number }> = {
-  '603326': { name: 'Oakdale / Unit 1', nightlyCents: 11302, maxGuests: 6 },
-  '603323': { name: 'Oakdale / Unit 2', nightlyCents: 11674, maxGuests: 6 },
-  '728474': { name: 'Oilgate at Parkgate', nightlyCents: 11738, maxGuests: 6 }
+const PROPERTIES: Record<string, { name: string; streetAddress: string; nightlyCents: number; maxGuests: number }> = {
+  '603326': { name: 'Oakdale / Unit 1', streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302', nightlyCents: 11302, maxGuests: 6 },
+  '603323': { name: 'Oakdale / Unit 2', streetAddress: '205 Oakdale Ave, Unit 2, Akron, OH 44302', nightlyCents: 11674, maxGuests: 6 },
+  '728474': { name: 'Oilgate at Parkgate', streetAddress: '1535 Parkgate Ave, Akron, OH 44313', nightlyCents: 11738, maxGuests: 6 }
 };
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
@@ -27,6 +27,11 @@ const MAX_DEPOSIT_CENTS = 250000;
 const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
 const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h = 2 days post-checkout
 const MAX_AUTO_REFUND_DELAY_HOURS = 336;
+const POINTS_PER_DOLLAR_REDEEM = 2000;
+function normalizeReferralCode(raw: unknown): string | null {
+  const clean = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
+  return clean.length >= 3 ? clean : null;
+}
 
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
@@ -338,9 +343,39 @@ Deno.serve(async (req: Request) => {
   const guestEmail = String(body.guestEmail || '').trim().slice(0, 160);
   const guestPhone = String(body.guestPhone || '').trim().slice(0, 40);
   const saveCard = body.saveCard === true;
+  const referralCode = normalizeReferralCode(body.referralCode ?? body.referral_code);
+  const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
+  const requestedPointsRaw = Number(body.redeemPointsAmount ?? body.pointsToRedeem ?? body.redeemPoints);
   const ogUser = await verifyOilgateUser(req.headers.get('authorization'));
   const supabaseUrlPre = Deno.env.get('SUPABASE_URL') || '';
   const serviceRoleKeyPre = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+
+  let pointsRedeemed = 0;
+  let pointsDiscountCents = 0;
+  let verifiedPointsBalance = 0;
+  if (wantsRedeemPoints && ogUser && checkoutMode !== 'security_deposit_only' && supabaseUrlPre && serviceRoleKeyPre) {
+    const preHeaders = { 'apikey': serviceRoleKeyPre, 'Authorization': `Bearer ${serviceRoleKeyPre}`, 'Content-Type': 'application/json' };
+    const loyRes = await fetch(`${supabaseUrlPre}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}&select=points_balance&limit=1`, { headers: preHeaders }).catch(() => null);
+    if (loyRes?.ok) {
+      const rows = await loyRes.json().catch(() => []);
+      const bal = Array.isArray(rows) && rows[0] ? Number(rows[0].points_balance || 0) : 0;
+      verifiedPointsBalance = Number.isFinite(bal) && bal > 0 ? Math.floor(bal) : 0;
+    }
+    if (verifiedPointsBalance >= POINTS_PER_DOLLAR_REDEEM) {
+      const staySubtotalWithTaxCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
+      const availableDollars = Math.floor(verifiedPointsBalance / POINTS_PER_DOLLAR_REDEEM);
+      const requestedDollars = Number.isFinite(requestedPointsRaw) && requestedPointsRaw >= POINTS_PER_DOLLAR_REDEEM
+        ? Math.floor(requestedPointsRaw / POINTS_PER_DOLLAR_REDEEM)
+        : availableDollars;
+      const maxAllowableDiscountCents = depositAmountCents >= 50 ? staySubtotalWithTaxCents : Math.max(0, staySubtotalWithTaxCents - 50);
+      const effectiveDollars = Math.min(availableDollars, requestedDollars, Math.floor(maxAllowableDiscountCents / 100));
+      if (effectiveDollars > 0) {
+        pointsDiscountCents = effectiveDollars * 100;
+        pointsRedeemed = effectiveDollars * POINTS_PER_DOLLAR_REDEEM;
+        totalCents = Math.max(50, staySubtotalWithTaxCents - pointsDiscountCents + depositAmountCents);
+      }
+    }
+  }
   const { customerId, customerSessionClientSecret } = await resolveOrCreateStripeCustomer({
     stripeSecret,
     supabaseUrl: supabaseUrlPre,
@@ -390,6 +425,11 @@ Deno.serve(async (req: Request) => {
   formParams.set('metadata[property_name]', prop.name);
   formParams.set('metadata[channel_source]', channelSource);
   formParams.set('metadata[deposit_amount_cents]', String(depositAmountCents));
+  if (pointsRedeemed > 0) {
+    formParams.set('metadata[points_redeemed]', String(pointsRedeemed));
+    formParams.set('metadata[points_discount_cents]', String(pointsDiscountCents));
+  }
+  if (referralCode) formParams.set('metadata[referral_code]', referralCode);
   if (lodgifyReservationId) {
     formParams.set('metadata[lodgify_reservation_id]', lodgifyReservationId);
   }
@@ -416,7 +456,7 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr2-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-${saveCard ? 'save' : 'once'}-${randomSuffix}`
+  const idempotencyKey = `ovr3-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-pts${pointsRedeemed}-${saveCard ? 'save' : 'once'}-${randomSuffix}`
     .slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
@@ -457,7 +497,12 @@ Deno.serve(async (req: Request) => {
         },
         body: JSON.stringify({
           booking_ref: bookingRef,
+          oilgate_user_id: ogUser?.id || null,
           property_id: propertyId,
+          unit_name: prop.name,
+          property_address: prop.streetAddress,
+          check_in: arrival,
+          check_out: departure,
           channel_source: channelSource,
           lodgify_reservation_id: lodgifyReservationId || null,
           checkout_mode: checkoutMode,
@@ -472,8 +517,12 @@ Deno.serve(async (req: Request) => {
           lodging_subtotal_cents: lodgingSubtotalCents,
           cleaning_fee_cents: 0,
           estimated_tax_cents: estimatedTaxCents,
+          points_redeemed: pointsRedeemed,
+          points_discount_cents: pointsDiscountCents,
+          referral_code: referralCode,
           deposit_amount_cents: depositAmountCents,
-          deposit_status: depositAmountCents > 0 ? 'pending' : 'not_applicable',
+          deposit_cents: depositAmountCents,
+          deposit_status: depositAmountCents > 0 ? 'pending' : 'none',
           deposit_payment_intent_id: depositAmountCents > 0 ? stripeJson.id : null,
           auto_refund_at: autoRefundAt,
           claim_hold: false,
@@ -486,8 +535,59 @@ Deno.serve(async (req: Request) => {
       });
       if (bookingRes.ok) {
         const rows = await bookingRes.json().catch(() => []);
-        if (Array.isArray(rows) && rows[0]?.id) {
-          createdBookingId = String(rows[0].id);
+        if (Array.isArray(rows) && rows[0]?.id) createdBookingId = String(rows[0].id);
+      }
+
+      if (pointsRedeemed > 0 && ogUser) {
+        await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
+          method: 'POST',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            oilgate_user_id: ogUser.id,
+            booking_ref: bookingRef,
+            entry_type: 'redemption',
+            points_delta: -pointsRedeemed,
+            usd_value_cents: pointsDiscountCents,
+            status: 'redeemed',
+            note: `Redeemed ${pointsRedeemed.toLocaleString('en-US')} pts (${(pointsDiscountCents / 100).toFixed(2)}) toward ${prop.name}`
+          })
+        }).catch(() => undefined);
+
+        const nextBalance = Math.max(0, verifiedPointsBalance - pointsRedeemed);
+        await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}`, {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({ points_balance: nextBalance, updated_at: new Date().toISOString() })
+        }).catch(() => undefined);
+      }
+
+      if (referralCode) {
+        const refLookup = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(referralCode)}&select=oilgate_user_id,guest_email,referral_code&limit=1`,
+          { headers: dbHeaders }
+        ).catch(() => null);
+        if (refLookup?.ok) {
+          const refRows = await refLookup.json().catch(() => []);
+          const referrer = Array.isArray(refRows) && refRows[0] ? refRows[0] : null;
+          const guestEffectiveEmail = (ogUser?.email || guestEmail || '').trim().toLowerCase();
+          const isSelfReferral = Boolean(referrer) && (
+            (ogUser?.id && String(referrer.oilgate_user_id) === ogUser.id) ||
+            (guestEffectiveEmail && String(referrer.guest_email || '').trim().toLowerCase() === guestEffectiveEmail)
+          );
+          if (referrer && !isSelfReferral) {
+            await fetch(`${supabaseUrl}/rest/v1/ovr_referrals?on_conflict=booking_ref`, {
+              method: 'POST',
+              headers: { ...dbHeaders, 'Prefer': 'resolution=merge-duplicates' },
+              body: JSON.stringify({
+                referrer_user_id: String(referrer.oilgate_user_id),
+                referral_code: String(referrer.referral_code),
+                referred_email: guestEffectiveEmail || null,
+                booking_ref: bookingRef,
+                status: 'booked',
+                reward_points: 50000
+              })
+            }).catch(() => undefined);
+          }
         }
       }
     }
@@ -543,12 +643,17 @@ Deno.serve(async (req: Request) => {
     stripeCustomerId: customerId,
     customerSessionClientSecret,
     saveCardEnabled: Boolean(saveCard && customerId),
+    referralCode,
+    pointsRedeemed,
+    pointsDiscountCents,
     quote: {
       nights,
       nightlyRateCents: checkoutMode === 'security_deposit_only' ? 0 : prop.nightlyCents,
       lodgingSubtotalCents,
       cleaningFeeCents: 0,
       estimatedTaxCents,
+      pointsRedeemed,
+      pointsDiscountCents,
       depositAmountCents,
       totalCents
     }

@@ -25,14 +25,16 @@ const PREVIEW_DATA = {
         property_id: '603326',
         unit_name: 'Oakdale / Unit 1',
         photo_url: '/v4-preview/photos/u1/hero.webp',
-        address: 'Akron, OH',
+        address: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
+        street_address: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
         check_in: '2027-01-08',
         check_out: '2027-01-10',
         nights: 2,
         guests: 4,
         total_cents: 26800,
         deposit_cents: 10000,
-        deposit_status: 'collected',
+        deposit_status: 'held',
+        deposit_released_at: null,
         id_verified: true,
         id_verification_status: 'approved',
         didit_url: null,
@@ -49,14 +51,16 @@ const PREVIEW_DATA = {
         property_id: '728474',
         unit_name: 'Oilgate at Parkgate',
         photo_url: '/v4-preview/photos/pg/hero.webp',
-        address: 'Akron, OH',
+        address: '1535 Parkgate Ave, Akron, OH 44313',
+        street_address: '1535 Parkgate Ave, Akron, OH 44313',
         check_in: '2026-10-16',
         check_out: '2026-10-18',
         nights: 2,
         guests: 3,
         total_cents: 27400,
         deposit_cents: 10000,
-        deposit_status: 'refunded_full',
+        deposit_status: 'released',
+        deposit_released_at: '2026-10-20T16:00:00Z',
         id_verified: true,
         id_verification_status: 'approved',
         didit_url: null,
@@ -69,7 +73,7 @@ const PREVIEW_DATA = {
     ]
   },
   loyalty: {
-    tier: 'Member',
+    program_name: 'Oilgate ID Rewards',
     points_balance: 34500,
     lifetime_points_earned: 34500,
     dollar_value_cents: 1725,
@@ -116,7 +120,7 @@ const PREVIEW_DATA = {
     referral_url: 'https://vacationrentals.oilgaterealty.com/direct/?ref=OG-JORD4829',
     reward_points_per_referral: 50000,
     reward_usd_per_referral: 25,
-    stats: { total: 2, clicked: 1, booked: 0, completed: 0, awarded: 1, total_points_earned: 50000 },
+    stats: { total: 2, clicked: 0, booked: 1, completed: 0, awarded: 1, friends_booked: 2, completed_awarded: 1, total_points_earned: 50000 },
     items: []
   }
 };
@@ -140,19 +144,31 @@ function initialsOf(name, email) {
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return email ? String(email)[0].toUpperCase() : 'OG';
 }
-function formatDepositBadge(status, depositCents) {
-  const amt = '$' + Math.round(Number(depositCents || 10000) / 100);
-  const s = String(status || 'pending').toLowerCase();
-  if (s === 'collected' || s === 'inspection_pending') {
-    return `<span class="acct-badge acct-badge--navy">${esc(amt)} Refundable Deposit Held</span>`;
+function formatDepositBadge(status, depositCents, releasedAt) {
+  const rawCents = Number(depositCents);
+  const cents = Number.isFinite(rawCents) ? rawCents : 0;
+  const s = String(status || (cents > 0 ? 'held' : 'none')).toLowerCase();
+  if (cents <= 0 || s === 'none' || s === 'not_applicable') {
+    return '<span class="acct-badge acct-badge--muted">$0 Deposit Waived</span>';
   }
-  if (s === 'refunded_full' || s === 'refunded_partial') {
-    return `<span class="acct-badge acct-badge--verified">${esc(amt)} Deposit Refunded</span>`;
+  const amt = cents % 100 === 0 ? ('$' + (cents / 100)) : fmtUsd(cents);
+  if (s === 'inspection_pending') {
+    return `<span class="acct-badge acct-badge--navy">${esc(amt)} Deposit &middot; Inspection pending</span>`;
   }
-  if (s === 'retained') {
-    return `<span class="acct-badge acct-badge--pending">${esc(amt)} Deposit Retained</span>`;
+  if (s === 'held' || s === 'collected') {
+    return `<span class="acct-badge acct-badge--navy">${esc(amt)} Refundable Deposit &middot; Held</span>`;
   }
-  return `<span class="acct-badge acct-badge--muted">${esc(amt)} Refundable Deposit Pending</span>`;
+  if (s === 'released' || s === 'refunded_full') {
+    const relDate = releasedAt ? ' on ' + fmtDate(releasedAt) : '';
+    return `<span class="acct-badge acct-badge--verified">${esc(amt)} Deposit &middot; Released${esc(relDate)}</span>`;
+  }
+  if (s === 'refunded_partial') {
+    return `<span class="acct-badge acct-badge--verified">${esc(amt)} Deposit &middot; Partially Released</span>`;
+  }
+  if (s === 'deducted' || s === 'retained') {
+    return `<span class="acct-badge acct-badge--pending">${esc(amt)} Deposit &middot; Deducted</span>`;
+  }
+  return `<span class="acct-badge acct-badge--muted">${esc(amt)} Refundable Deposit &middot; Pending</span>`;
 }
 function renderStayCard(stay, isPast) {
   const idBadge = stay.id_verified
@@ -162,6 +178,9 @@ function renderStayCard(stay, isPast) {
     ? `<strong>Stay completed</strong> &middot; Check-in ${esc(stay.check_in_time || '3:00 PM')} / Check-out ${esc(stay.check_out_time || '11:00 AM')}`
     : `<strong>Check-in ${esc(stay.check_in_time || '3:00 PM')}</strong> &middot; Door code: ${esc(stay.door_code_status || 'Activates at 2:45 PM on check-in day')}`;
 
+  const streetAddr = stay.id_verified && stay.street_address
+    ? `<p class="acct-stay-addr" data-acct-stay-address><strong>Address:</strong> ${esc(stay.street_address)}</p>`
+    : '';
   return `
     <article class="acct-stay-card" data-stay-ref="${esc(stay.booking_ref)}">
       <img class="acct-stay-photo" src="${esc(stay.photo_url || '/v4-preview/photos/u1/hero.webp')}" alt="${esc(stay.unit_name)}" width="336" height="264" loading="lazy">
@@ -169,11 +188,12 @@ function renderStayCard(stay, isPast) {
         <div class="acct-stay-top">
           <div>
             <h3 class="acct-stay-unit">${esc(stay.unit_name)}</h3>
+            ${streetAddr}
             <p class="acct-stay-dates">${esc(fmtDate(stay.check_in))} &ndash; ${esc(fmtDate(stay.check_out))} &middot; ${esc(stay.nights)} ${Number(stay.nights) === 1 ? 'night' : 'nights'} &middot; ${esc(stay.guests)} ${Number(stay.guests) === 1 ? 'guest' : 'guests'}</p>
           </div>
           <span class="acct-stay-ref">Ref ${esc(stay.booking_ref)} &middot; ${esc(fmtUsd(stay.total_cents))}</span>
         </div>
-        <div class="acct-stay-meta">${idBadge}${formatDepositBadge(stay.deposit_status, stay.deposit_cents)}</div>
+        <div class="acct-stay-meta">${idBadge}${formatDepositBadge(stay.deposit_status, stay.deposit_cents, stay.deposit_released_at)}</div>
         <div class="acct-stay-door">${doorLine}</div>
       </div>
     </article>
@@ -183,10 +203,10 @@ function renderSignedOut(root) {
   root.innerHTML = `
     <section class="acct-gate" data-acct-signed-out>
       <h2>Sign in with Oilgate ID</h2>
-      <p>View your upcoming Akron stays, smart-lock door code status, $100 refundable deposit tracker, Oilgate Rewards points, and personal referral link in one place.</p>
+      <p>View your upcoming Akron stays, smart-lock door code status, refundable security deposit tracker, Oilgate ID Rewards points, and personal referral link in one place.</p>
       <div class="acct-gate-perks">
-        <div class="acct-perk"><strong>Stays &amp; Door Codes</strong><span>Photo ID badge, $100 deposit status, and 2:45 PM smart-lock activation.</span></div>
-        <div class="acct-perk"><strong>Oilgate Rewards</strong><span>100 pts/$1 earned, 2,000 pts = $1 redeemed, plus $25 Welcome Bonus.</span></div>
+        <div class="acct-perk"><strong>Stays &amp; Door Codes</strong><span>Photo ID badge, live refundable deposit status, and 2:45 PM smart-lock activation.</span></div>
+        <div class="acct-perk"><strong>Oilgate ID Rewards</strong><span>Included automatically with Oilgate ID &mdash; 100 pts/$1 earned, 2,000 pts = $1 redeemed, plus $25 Welcome Bonus.</span></div>
         <div class="acct-perk"><strong>Refer &amp; Earn</strong><span>Share your personal link and earn 50,000 pts ($25) per completed stay.</span></div>
       </div>
       <div class="acct-gate-actions">
@@ -221,7 +241,7 @@ function renderDashboard(root, data) {
 
   const upcomingHtml = stays.upcoming?.length
     ? stays.upcoming.map(s => renderStayCard(s, false)).join('')
-    : '<div class="acct-empty"><p>No upcoming stays yet. Book direct for $0 cleaning fees and 5% back in Oilgate Rewards.</p><a class="acct-btn acct-btn--primary" href="/#availability">Browse Akron Homes</a></div>';
+    : '<div class="acct-empty"><p>No upcoming stays yet. Book direct for $0 cleaning fees and 5% back in Oilgate ID Rewards.</p><a class="acct-btn acct-btn--primary" href="/#availability">Browse Akron Homes</a></div>';
   const pastHtml = stays.past?.length
     ? `<div style="margin-top:18px"><h3 style="margin:0 0 10px;font-size:15px;color:#535c67;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;">Past Stays</h3><div class="acct-stays-list">${stays.past.map(s => renderStayCard(s, true)).join('')}</div></div>`
     : '';
@@ -274,7 +294,7 @@ function renderDashboard(root, data) {
         <div class="acct-card-head">
           <div>
             <h2 class="acct-card-title" id="acct-stays-heading">My Stays</h2>
-            <p class="acct-card-sub">Upcoming &amp; past reservations, smart-lock door code status, and $100 refundable deposit tracker.</p>
+            <p class="acct-card-sub">Upcoming &amp; past reservations, smart-lock door code status, and live refundable security deposit status.</p>
           </div>
           <a class="acct-btn acct-btn--outline" href="/#availability">Book Another Stay</a>
         </div>
@@ -286,8 +306,8 @@ function renderDashboard(root, data) {
         <section class="acct-card" aria-labelledby="acct-rewards-heading">
           <div class="acct-card-head">
             <div>
-              <h2 class="acct-card-title" id="acct-rewards-heading">Oilgate Rewards</h2>
-              <p class="acct-card-sub">Tier: <strong>${esc(loy.tier || 'Member')}</strong></p>
+              <h2 class="acct-card-title" id="acct-rewards-heading">Oilgate ID Rewards</h2>
+              <p class="acct-card-sub">Automatically included with every Oilgate ID &mdash; no separate signup.</p>
             </div>
             <span class="acct-badge acct-badge--navy">5% Back</span>
           </div>
@@ -324,11 +344,11 @@ function renderDashboard(root, data) {
             <button type="button" class="acct-btn acct-btn--gold" data-acct-copy-ref>Copy Link</button>
           </div>
           <div class="acct-ref-stats">
-            <div class="acct-stat"><span class="acct-stat-val">${Number(refStats.total || 0)}</span><span class="acct-stat-lbl">Referred</span></div>
-            <div class="acct-stat"><span class="acct-stat-val">${Number(refStats.awarded || 0)}</span><span class="acct-stat-lbl">Completed</span></div>
-            <div class="acct-stat"><span class="acct-stat-val">${Number(refStats.total_points_earned || 0).toLocaleString('en-US')}</span><span class="acct-stat-lbl">Bonus Pts</span></div>
+            <div class="acct-stat"><span class="acct-stat-val" data-acct-ref-booked>${Number(refStats.friends_booked ?? ((refStats.booked || 0) + (refStats.completed || 0) + (refStats.awarded || 0)))}</span><span class="acct-stat-lbl">Friends Booked</span></div>
+            <div class="acct-stat"><span class="acct-stat-val" data-acct-ref-completed>${Number(refStats.completed_awarded ?? ((refStats.completed || 0) + (refStats.awarded || 0)))}</span><span class="acct-stat-lbl">Completed &amp; Awarded</span></div>
+            <div class="acct-stat"><span class="acct-stat-val" data-acct-ref-points>${Number(refStats.total_points_earned || 0).toLocaleString('en-US')}</span><span class="acct-stat-lbl">Bonus Pts</span></div>
           </div>
-          <p class="acct-policy-foot">Share your link anywhere. When your friend books direct through your link and completes their stay, 50,000 pts ($25) are added to your Oilgate Rewards balance.</p>
+          <p class="acct-policy-foot">Share your link anywhere. When your friend books direct through your link and completes their stay, 50,000 pts ($25) are added to your Oilgate ID Rewards balance.</p>
         </section>
       </div>
     </div>
