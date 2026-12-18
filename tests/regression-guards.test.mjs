@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218ovr3'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218ovr3'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218dep1'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218dep1'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -308,8 +308,8 @@ test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" meta
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   assert.ok(
-    upJs.includes('Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days).'),
-    'universal-payments.js must include the crisp 1-line honest deposit policy note'
+    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (bank posting times vary, typically up to 7 days).'),
+    'universal-payments.js must include the dynamic honest deposit policy note'
   );
   for (const [label, body] of [['direct/checkout.html',
   'account.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
@@ -530,7 +530,7 @@ test('25. Post-checkout confirmed screen hides checkout form, handles status=App
   assert.ok(up.includes('Booking confirmed &middot; Photo ID Verified'), 'verified badge must appear in State B');
   assert.ok(css.includes('.up-shell.is-confirmed-view .up-form'), 'CSS must hide checkout form in confirmed view');
   assert.ok(fnCreate.includes('Action required: Complete your 30-second photo ID check now to activate your smart-lock door code:'), 'didit-create-session SMS copy must lead with 30-second photo ID check');
-  assert.ok(fnCreate.includes('$100 refundable security deposit releases after checkout inspection'), 'didit-create-session SMS copy must include $100 refundable deposit policy');
+  assert.ok(fnCreate.includes('formatDepositAmountText') && fnCreate.includes('your ${depositPhrase} releases after checkout inspection.'), 'didit-create-session SMS copy must use dynamic deposit amount');
 });
 
 
@@ -584,4 +584,23 @@ test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-on
   assert.equal(acctJs.includes('Tier:'), false, 'account.js must not show unapproved Tier: Member pill');
   assert.equal(acctJs.includes('depositCents || 10000'), false, 'account.js must not hardcode $100 deposit fallback');
   assert.ok(acctJs.includes('Oilgate ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');
+});
+
+test('28. Deterministic Lodgify-backed security deposit matrix (25% of stay incl. tax, $100 min) wired end-to-end', () => {
+  const core = fs.readFileSync(path.join(ROOT, 'payments/payments-core.js'), 'utf8');
+  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
+  const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
+  const didit = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-create-session/index.ts'), 'utf8');
+  const idxHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const chkHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
+
+  assert.ok(core.includes('export const DEPOSIT_RATE = 0.25') && core.includes('export function calculateSecurityDepositCents'), 'payments-core must export deterministic deposit matrix');
+  assert.equal(cfg.securityDeposit.rate, 0.25, 'payments-config.json must declare 25% deposit rate');
+  assert.equal(cfg.securityDeposit.minAmountCents, 10000, 'payments-config.json must declare $100 minimum');
+  assert.ok(upJs.includes('data-up-deposit-label') && upJs.includes('formatDepositRowLabel') && upJs.includes('formatDepositPolicyNote'), 'universal-payments.js must update deposit label and policy note dynamically');
+  assert.ok(cpi.includes('const DEPOSIT_RATE = 0.25') && cpi.includes('function calculateSecurityDepositCents') && cpi.includes('depositRule'), 'create-payment-intent must enforce server-authoritative deposit matrix');
+  assert.ok(didit.includes('formatDepositAmountText') && didit.includes('select=deposit_cents,deposit_amount_cents'), 'didit-create-session must read booking deposit_cents for SMS and email');
+  assert.ok(idxHtml.includes('25% of your stay total') && idxHtml.includes('$100 minimum'), 'index.html must display the refundable deposit matrix in Rules & Terms and FAQ');
+  assert.equal(chkHtml.includes('$100 refundable deposit'), false, 'checkout.html meta tags must not hardcode flat $100 deposit');
 });

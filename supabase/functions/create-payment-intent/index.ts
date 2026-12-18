@@ -22,8 +22,10 @@ const PROPERTIES: Record<string, { name: string; streetAddress: string; nightlyC
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
 const VALID_CHANNELS = new Set(['direct', 'airbnb', 'vrbo', 'booking_com', 'lodgify']);
+const DEPOSIT_RATE = 0.25;
+const DEPOSIT_MIN_CENTS = 10000;
 const MIN_DEPOSIT_CENTS = 2500;
-const MAX_DEPOSIT_CENTS = 250000;
+const MAX_DEPOSIT_CENTS = 500000;
 const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
 const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h = 2 days post-checkout
 const MAX_AUTO_REFUND_DELAY_HOURS = 336;
@@ -192,11 +194,34 @@ function jsonResponse(body: unknown, status: number, origin: string | null): Res
 }
 
 function resolveDefaultDepositCents(): number {
-  const raw = Number(Deno.env.get('OVR_DEFAULT_DEPOSIT_CENTS') || '10000');
+  const raw = Number(Deno.env.get('OVR_DEFAULT_DEPOSIT_CENTS') || String(DEPOSIT_MIN_CENTS));
   if (Number.isInteger(raw) && raw >= MIN_DEPOSIT_CENTS && raw <= MAX_DEPOSIT_CENTS) {
     return raw;
   }
-  return 10000;
+  return DEPOSIT_MIN_CENTS;
+}
+
+type DepositRule = {
+  rate: number;
+  minCents: number;
+  tier: 'minimum_100' | 'percent_25' | 'explicit_override';
+  stayTotalWithTaxCents: number;
+};
+
+function calculateSecurityDepositCents(stayTotalWithTaxCents: number): { depositAmountCents: number; depositRule: DepositRule } {
+  const minCents = resolveDefaultDepositCents();
+  const base = Number.isFinite(stayTotalWithTaxCents) && stayTotalWithTaxCents > 0 ? Math.round(stayTotalWithTaxCents) : 0;
+  const pctCents = Math.round(base * DEPOSIT_RATE);
+  const depositAmountCents = Math.max(minCents, pctCents);
+  return {
+    depositAmountCents,
+    depositRule: {
+      rate: DEPOSIT_RATE,
+      minCents,
+      tier: pctCents > minCents ? 'percent_25' : 'minimum_100',
+      stayTotalWithTaxCents: base
+    }
+  };
 }
 
 function resolveAutoRefundDelayHours(requested: unknown): number {
@@ -274,34 +299,19 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Lodgify reservation ID is required for standalone security deposits.' }, 400, origin);
   }
 
-  let depositAmountCents = 0;
-  if (checkoutMode !== 'stay_only') {
-    depositAmountCents =
-      body.depositAmountCents == null
-        ? resolveDefaultDepositCents()
-        : Number(body.depositAmountCents);
-    if (
-      !Number.isInteger(depositAmountCents) ||
-      depositAmountCents < MIN_DEPOSIT_CENTS ||
-      depositAmountCents > MAX_DEPOSIT_CENTS
-    ) {
-      return jsonResponse(
-        { error: `Refundable security deposit must be between ${MIN_DEPOSIT_CENTS} and ${MAX_DEPOSIT_CENTS} cents.` },
-        400,
-        origin
-      );
-    }
-  }
-
   const arrival = String(body.checkinDate || body.checkin_date || body.arrival || '').trim();
   const departure = String(body.checkoutDate || body.checkout_date || body.departure || '').trim();
   const autoRefundDelayHours = resolveAutoRefundDelayHours(body.autoRefundDelayHours ?? body.auto_refund_delay_hours);
+  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
+  const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
   let nights = 0;
   let guests = Number(body.guests || 2);
   let lodgingSubtotalCents = 0;
   const cleaningFeeCents = 0;
   let estimatedTaxCents = 0;
-  let totalCents = depositAmountCents;
+  let depositAmountCents = 0;
+  let depositRule: DepositRule | null = null;
+  let totalCents = 0;
 
   if (checkoutMode === 'security_deposit_only') {
     const endMs = parseIsoUtc(departure);
@@ -315,6 +325,32 @@ Deno.serve(async (req: Request) => {
       }
       nights = Math.round((endMs - startMs) / 86400000);
     }
+    if (body.depositAmountCents != null) {
+      depositAmountCents = Number(body.depositAmountCents);
+      if (
+        !Number.isInteger(depositAmountCents) ||
+        depositAmountCents < MIN_DEPOSIT_CENTS ||
+        depositAmountCents > MAX_DEPOSIT_CENTS
+      ) {
+        return jsonResponse(
+          { error: `Refundable security deposit must be between ${MIN_DEPOSIT_CENTS} and ${MAX_DEPOSIT_CENTS} cents.` },
+          400,
+          origin
+        );
+      }
+      depositRule = { rate: DEPOSIT_RATE, minCents: resolveDefaultDepositCents(), tier: 'explicit_override', stayTotalWithTaxCents: 0 };
+    } else if (nights >= 1 && nights <= 90) {
+      const refLodging = prop.nightlyCents * nights;
+      const refTax = Math.round(refLodging * taxRate);
+      const calc = calculateSecurityDepositCents(refLodging + refTax);
+      depositAmountCents = calc.depositAmountCents;
+      depositRule = calc.depositRule;
+    } else {
+      const calc = calculateSecurityDepositCents(0);
+      depositAmountCents = calc.depositAmountCents;
+      depositRule = calc.depositRule;
+    }
+    totalCents = depositAmountCents;
   } else {
     const startMs = parseIsoUtc(arrival);
     const endMs = parseIsoUtc(departure);
@@ -331,12 +367,15 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Guest count must be between 1 and ${prop.maxGuests}.` }, 400, origin);
     }
 
-    const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
-    const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
-
     lodgingSubtotalCents = prop.nightlyCents * nights;
     estimatedTaxCents = Math.round(lodgingSubtotalCents * taxRate);
-    totalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents + depositAmountCents;
+    const stayTotalWithTaxCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
+    if (checkoutMode === 'stay_with_deposit') {
+      const calc = calculateSecurityDepositCents(stayTotalWithTaxCents);
+      depositAmountCents = calc.depositAmountCents;
+      depositRule = calc.depositRule;
+    }
+    totalCents = stayTotalWithTaxCents + depositAmountCents;
   }
 
   const guestName = String(body.guestName || '').trim().slice(0, 120);
@@ -655,6 +694,7 @@ Deno.serve(async (req: Request) => {
       pointsRedeemed,
       pointsDiscountCents,
       depositAmountCents,
+      depositRule,
       totalCents
     }
   }, 200, origin);

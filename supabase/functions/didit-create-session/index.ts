@@ -35,8 +35,16 @@ function normalizeUsPhone(raw: string): string | null {
   return null;
 }
 
-async function sendVerificationSms(phoneE164: string, diditUrl: string) {
-  const msg = `Oilgate Vacation Rentals — Action required: Complete your 30-second photo ID check now to activate your smart-lock door code: ${diditUrl} | Check-in is 3:00 PM (door code activates at 2:45 PM on check-in day once verified), check-out 11:00 AM. Free parking & Wi-Fi included; your $100 refundable security deposit releases after checkout inspection.`;
+function formatDepositAmountText(depositCents: number | null | undefined): string {
+  const cents = Number(depositCents);
+  if (!Number.isFinite(cents) || cents <= 0) return 'refundable security deposit';
+  const amt = cents % 100 === 0 ? `${cents / 100}` : `${(cents / 100).toFixed(2)}`;
+  return `${amt} refundable security deposit`;
+}
+
+async function sendVerificationSms(phoneE164: string, diditUrl: string, depositCents?: number | null) {
+  const depositPhrase = formatDepositAmountText(depositCents);
+  const msg = `Oilgate Vacation Rentals \u2014 Action required: Complete your 30-second photo ID check now to activate your smart-lock door code: ${diditUrl} | Check-in is 3:00 PM (door code activates at 2:45 PM on check-in day once verified), check-out 11:00 AM. Free parking & Wi-Fi included; your ${depositPhrase} releases after checkout inspection.`;
 
   const twSid = Deno.env.get('TWILIO_ACCOUNT_SID') || '';
   const twTok = Deno.env.get('TWILIO_AUTH_TOKEN') || '';
@@ -122,7 +130,7 @@ async function dispatchCloudGoogleVoiceWorker(bookingRef: string, sessionId: str
   }
 }
 
-async function sendVerificationEmail(guestEmail: string, guestName: string, diditUrl: string, bookingRef: string) {
+async function sendVerificationEmail(guestEmail: string, guestName: string, diditUrl: string, bookingRef: string, depositCents?: number | null) {
   const resendKey = Deno.env.get('RESEND_API_KEY') || '';
   const fromEmail = Deno.env.get('OVR_FROM_EMAIL') || 'Oilgate Vacation Rentals <vacationrentals@oilgaterealty.com>';
   if (resendKey && guestEmail) {
@@ -134,7 +142,7 @@ async function sendVerificationEmail(guestEmail: string, guestName: string, didi
           from: fromEmail,
           to: [guestEmail],
           subject: `Complete your 30-sec photo ID check - Oilgate Vacation Rentals${bookingRef ? ` (${bookingRef})` : ''}`,
-          html: `<p>Hi ${guestName || 'Guest'},</p><p>Thanks for booking with Oilgate Vacation Rentals! Complete your quick 30-second photo ID + selfie check so your smart-lock door code activates at 2:45 PM on check-in day:</p><p><a href="${diditUrl}" style="display:inline-block;padding:12px 20px;background:#012342;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Verify Photo ID Now &rarr;</a></p><p>Direct link: ${diditUrl}</p>`
+          html: `<p>Hi ${guestName || 'Guest'},</p><p>Thanks for booking with Oilgate Vacation Rentals! Complete your quick 30-second photo ID + selfie check so your smart-lock door code activates at 2:45 PM on check-in day:</p><p><a href="${diditUrl}" style="display:inline-block;padding:12px 20px;background:#012342;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Verify Photo ID Now &rarr;</a></p><p>Your ${formatDepositAmountText(depositCents)} releases after checkout inspection.</p><p>Direct link: ${diditUrl}</p>`
         })
       });
       if (r.ok) return { sent: true, provider: 'resend' };
@@ -283,8 +291,19 @@ Deno.serve(async (req: Request) => {
 
   const sessionId = String(diditData.session_id);
   const verificationUrl = String(diditData.url);
-  let smsResult = phoneE164 ? await sendVerificationSms(phoneE164, verificationUrl) : { sent: false, status: 'not_requested' };
-  const emailResult = await sendVerificationEmail(guestEmail, guestName, verificationUrl, bookingRef);
+  let resolvedDepositCents: number | null = Number(body.depositCents ?? body.depositAmountCents ?? 0) || null;
+  if (bookingRef && supabaseUrl && serviceRoleKey) {
+    try {
+      const bRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}&select=deposit_cents,deposit_amount_cents&limit=1`, { headers: dbHeaders });
+      if (bRes.ok) {
+        const bRows = await bRes.json().catch(() => []);
+        const bDep = Number(bRows?.[0]?.deposit_cents ?? bRows?.[0]?.deposit_amount_cents ?? 0);
+        if (Number.isFinite(bDep) && bDep > 0) resolvedDepositCents = bDep;
+      }
+    } catch { /* fallback to request depositCents */ }
+  }
+  let smsResult = phoneE164 ? await sendVerificationSms(phoneE164, verificationUrl, resolvedDepositCents) : { sent: false, status: 'not_requested' };
+  const emailResult = await sendVerificationEmail(guestEmail, guestName, verificationUrl, bookingRef, resolvedDepositCents);
   const nowIso = new Date().toISOString();
 
   let insertedId: string | null = null;

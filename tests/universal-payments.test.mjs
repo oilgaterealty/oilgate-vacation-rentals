@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url';
 
 import {
   PROPERTIES,
+  DEPOSIT_RATE,
+  DEPOSIT_MIN_CENTS,
   DEFAULT_DEPOSIT_CENTS,
+  calculateSecurityDepositCents,
   DEFAULT_AUTO_REFUND_DELAY_HOURS,
   computeAutoRefundAt,
   buildAutoRefundIdempotencyKey,
@@ -650,4 +653,53 @@ test('repo hygiene: .nojekyll exists, zero Netlify/Vercel configs, zero secrets,
     assert.equal(/\b(Level 2|Jev|Edge Function|Supabase|PaymentIntent|BHP)\b/.test(content), false, `Internal jargon found in ${rel}`);
   }
   assert.equal(Object.keys(PROPERTIES).length, 3);
+});
+
+test('deterministic security deposit matrix (25% of stay total incl. tax, $100 minimum) scales across nights & all 3 properties', () => {
+  assert.equal(DEPOSIT_RATE, 0.25);
+  assert.equal(DEPOSIT_MIN_CENTS, 10000);
+  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 25000 }).depositCents, 10000);
+  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 40000 }).tier, 'minimum_100');
+  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 40004 }).tier, 'percent_25');
+  assert.equal(calculateSecurityDepositCents({ stayTotalCents: 40004 }).depositCents, 10001);
+
+  for (const propId of ['603326', '603323', '728474']) {
+    // 1-3 nights on direct rates stay <= $400 incl. tax -> $100 minimum tier
+    for (const n of [1, 2, 3]) {
+      const dep = String(1 + n).padStart(2, '0');
+      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: `2027-02-${dep}`, guests: 2, includeDeposit: true });
+      assert.equal(q.ok, true);
+      assert.equal(q.depositAmountCents, 10000, `${propId} ${n}n should hit $100 minimum`);
+      assert.equal(q.depositRule.tier, 'minimum_100');
+      assert.equal(q.totalCents, q.stayTotalCents + 10000);
+    }
+
+    // 4, 5, 7, 14, 28 nights exceed $400 incl. tax -> 25% tier
+    for (const [depDate, expectedNights] of [['2027-02-05', 4], ['2027-02-06', 5], ['2027-02-08', 7], ['2027-02-15', 14], ['2027-03-01', 28]]) {
+      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, includeDeposit: true });
+      assert.equal(q.ok, true);
+      assert.equal(q.nights, expectedNights);
+      const expectedDep = Math.round(q.stayTotalCents * 0.25);
+      assert.equal(q.depositAmountCents, expectedDep, `${propId} ${expectedNights}n deposit must equal 25% of stay total`);
+      assert.equal(q.depositRule.tier, 'percent_25');
+      assert.equal(q.totalCents, q.stayTotalCents + expectedDep);
+    }
+  }
+
+  // Exact spot checks: Oakdale Unit 1 (603326) & Parkgate (728474)
+  const u1_5n = calculateStayQuote({ propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-06', guests: 2, includeDeposit: true });
+  assert.equal(u1_5n.depositAmountCents, 15858); // 25% of $634.32
+  const pg_14n = calculateStayQuote({ propertyId: '728474', arrival: '2027-02-01', departure: '2027-02-15', guests: 2, includeDeposit: true });
+  assert.equal(pg_14n.depositAmountCents, 46116); // 25% of $1,844.63
+
+  // Standalone deposit quote: date-derived vs explicit override
+  const depFromDates = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', arrival: '2027-02-01', departure: '2027-02-15' });
+  assert.equal(depFromDates.ok, true);
+  assert.equal(depFromDates.depositAmountCents, 46116);
+  assert.equal(depFromDates.depositRule.tier, 'percent_25');
+
+  const depOverride = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', departure: '2027-02-15', depositAmountCents: 25000 });
+  assert.equal(depOverride.ok, true);
+  assert.equal(depOverride.depositAmountCents, 25000);
+  assert.equal(depOverride.depositRule.tier, 'override');
 });

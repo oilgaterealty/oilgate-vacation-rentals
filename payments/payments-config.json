@@ -12,7 +12,9 @@
     "defaultAmountCents": 10000,
     "captureMethod": "automatic",
     "autoRefundDelayHours": 48,
-    "refundWindowNote": "Refundable $100 security deposit is released after checkout inspection (bank posting times vary, typically up to 7 days)."
+    "refundWindowNote": "Refundable security deposit (25% of stay total, $100 minimum) is released after checkout inspection (bank posting times vary, typically up to 7 days).",
+    "rate": 0.25,
+    "minAmountCents": 10000
   },
   "lodgifyChannelSync": {
     "enabled": true,
