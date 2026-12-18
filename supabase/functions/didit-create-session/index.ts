@@ -169,9 +169,43 @@ Deno.serve(async (req: Request) => {
   if (req.method === 'GET') {
     const url = new URL(req.url);
     const sessionId = (url.searchParams.get('sessionId') || url.searchParams.get('verificationSessionId') || '').trim();
-    const bookingRef = (url.searchParams.get('bookingRef') || '').trim();
+    const bookingRef = (url.searchParams.get('bookingRef') || url.searchParams.get('booking_ref') || '').trim();
     const email = (url.searchParams.get('email') || '').trim().toLowerCase();
     if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ status: 'pending_setup', configured: false }, 200, origin);
+
+    const fetchBookingSummary = async (ref: string) => {
+      const cleanRef = String(ref || '').trim();
+      if (!cleanRef) return null;
+      try {
+        const bRes = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(cleanRef)}&select=booking_ref,property_id,checkout_mode,arrival,departure,nights,guests,total_cents,deposit_cents,deposit_amount_cents,deposit_status,payment_status,lodgify_booking_id,lodgify_reservation_id,id_verification_status,door_code_eligible&limit=1`,
+          { headers: dbHeaders }
+        );
+        if (!bRes.ok) return null;
+        const rows = await bRes.json().catch(() => []);
+        const b = Array.isArray(rows) && rows[0] ? rows[0] : null;
+        if (!b) return null;
+        const depCents = Number(b.deposit_cents ?? b.deposit_amount_cents ?? 0);
+        return {
+          bookingRef: b.booking_ref || cleanRef,
+          propertyId: b.property_id || null,
+          checkoutMode: b.checkout_mode || null,
+          arrival: b.arrival || null,
+          departure: b.departure || null,
+          nights: Number.isFinite(Number(b.nights)) ? Number(b.nights) : null,
+          guests: Number.isFinite(Number(b.guests)) ? Number(b.guests) : null,
+          totalCents: Number.isFinite(Number(b.total_cents)) ? Number(b.total_cents) : null,
+          depositCents: Number.isFinite(depCents) ? depCents : 0,
+          depositStatus: b.deposit_status || null,
+          paymentStatus: b.payment_status || null,
+          lodgifyBookingId: b.lodgify_booking_id || b.lodgify_reservation_id || null,
+          idVerificationStatus: b.id_verification_status || null,
+          doorCodeEligible: Boolean(b.door_code_eligible || b.id_verification_status === 'approved')
+        };
+      } catch {
+        return null;
+      }
+    };
 
     const filters: string[] = [];
     if (sessionId) filters.push(`didit_session_id=eq.${encodeURIComponent(sessionId)}`);
@@ -184,13 +218,28 @@ Deno.serve(async (req: Request) => {
         const rows = await r.json().catch(() => []);
         if (Array.isArray(rows) && rows.length > 0) {
           const row = rows[0];
+          const booking = await fetchBookingSummary(bookingRef || row.booking_ref || '');
+          const isApproved = row.status === 'approved' || Boolean(row.door_code_eligible || booking?.doorCodeEligible || booking?.idVerificationStatus === 'approved');
           return jsonResponse({
-            found: true, status: row.status, sessionId: row.didit_session_id,
+            found: true, status: isApproved ? 'approved' : row.status, sessionId: row.didit_session_id,
             verificationUrl: row.didit_url,
-            doorCodeEligible: Boolean(row.door_code_eligible || row.status === 'approved'),
-            verifiedAt: row.verified_at, smsStatus: row.sms_status
+            doorCodeEligible: isApproved,
+            verifiedAt: row.verified_at, smsStatus: row.sms_status,
+            ...(booking ? { booking } : {})
           }, 200, origin);
         }
+      }
+    }
+    if (bookingRef) {
+      const booking = await fetchBookingSummary(bookingRef);
+      if (booking) {
+        const isApproved = Boolean(booking.doorCodeEligible || booking.idVerificationStatus === 'approved');
+        return jsonResponse({
+          found: true,
+          status: isApproved ? 'approved' : (booking.idVerificationStatus || 'pending'),
+          doorCodeEligible: isApproved,
+          booking
+        }, 200, origin);
       }
     }
     if (email) {

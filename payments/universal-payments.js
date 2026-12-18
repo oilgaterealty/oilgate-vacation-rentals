@@ -658,6 +658,10 @@ export async function mountUniversalCheckout({
         propertyId: state.propertyId || '',
         arrival: state.arrival || '',
         departure: state.departure || '',
+        guests: Number(state.guests || 2),
+        nights: calcNightsIso(state.arrival, state.departure),
+        totalCents: Number(computeQuote()?.totalCents || 0),
+        totalDisplay: computeQuote()?.formatted?.total || '',
         depositCents: Number(computeQuote()?.depositAmountCents || 0),
         isDepositOnly: Boolean(isDepositOnly),
         savedAt: new Date().toISOString()
@@ -697,22 +701,50 @@ export async function mountUniversalCheckout({
     if (s === 'pending') return amt + ' refundable deposit · Pending';
     return amt + ' refundable deposit · Held (releases after checkout inspection)';
   }
+  function calcNightsIso(arr, dep) {
+    if (!arr || !dep) return null;
+    const a = Date.parse(String(arr).slice(0, 10) + 'T12:00:00Z');
+    const b = Date.parse(String(dep).slice(0, 10) + 'T12:00:00Z');
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return null;
+    return Math.round((b - a) / 86400000);
+  }
   function formatStaySummaryData(model = {}) {
-    const saved = loadPendingBookingContext() || {};
-    const propId = model.propertyId || saved.propertyId || state.propertyId || '603326';
-    const prop = PROPERTIES[propId] || PROPERTIES['603326'] || { name: 'Oakdale / Unit 1' };
-    const arrival = model.arrival || saved.arrival || state.arrival || '';
-    const departure = model.departure || saved.departure || state.departure || '';
-    const guests = Number(model.guests || saved.guests || state.guests || 2);
+    const rawSaved = loadPendingBookingContext() || {};
+    const modelRef = String(model.bookingRef || '').trim();
+    const savedMatches = !modelRef || !rawSaved.bookingRef || String(rawSaved.bookingRef).trim() === modelRef;
+    const saved = savedMatches ? rawSaved : {};
+    const allowDefault = Boolean(model.allowDefaultDates);
+    const propId = String(model.propertyId || saved.propertyId || (allowDefault ? state.propertyId : '') || '');
+    const prop = (propId && PROPERTIES[propId]) ? PROPERTIES[propId] : null;
+    const arrival = String(model.arrival || saved.arrival || (allowDefault ? state.arrival : '') || '').slice(0, 10);
+    const departure = String(model.departure || saved.departure || (allowDefault ? state.departure : '') || '').slice(0, 10);
+    const rawNights = Number(model.nights ?? saved.nights);
+    const nights = Number.isFinite(rawNights) && rawNights > 0 ? Math.round(rawNights) : calcNightsIso(arrival, departure);
+    const rawGuests = Number(model.guests ?? saved.guests ?? (allowDefault ? state.guests : 0));
+    const guests = Number.isFinite(rawGuests) && rawGuests > 0 ? Math.round(rawGuests) : null;
     let q = null;
-    try { q = computeQuote(); } catch {}
+    if (allowDefault) {
+      try { q = computeQuote(); } catch {}
+    }
+    const rawTotalCents = Number(model.totalCents ?? saved.totalCents);
     let totalDisplay = model.totalDisplay || saved.totalDisplay || '';
-    if (!totalDisplay) totalDisplay = q?.formatted?.total || '';
-    const rawDep = model.depositCents ?? saved.depositCents ?? q?.depositAmountCents;
-    const depositCents = Number.isFinite(Number(rawDep)) ? Number(rawDep) : 0;
-    const depositStatus = model.depositStatus || saved.depositStatus || (depositCents > 0 ? 'held' : 'none');
+    if (!totalDisplay && Number.isFinite(rawTotalCents) && rawTotalCents > 0) totalDisplay = formatUsd(rawTotalCents);
+    if (!totalDisplay && allowDefault) totalDisplay = q?.formatted?.total || '';
+    const hasExplicitDep = (model.depositCents !== undefined && model.depositCents !== null)
+      || (saved.depositCents !== undefined && saved.depositCents !== null);
+    const rawDep = model.depositCents ?? saved.depositCents ?? (allowDefault ? q?.depositAmountCents : null);
+    const depositCents = hasExplicitDep || (allowDefault && Number.isFinite(Number(rawDep)))
+      ? (Number.isFinite(Number(rawDep)) ? Number(rawDep) : 0)
+      : null;
+    const depositStatus = model.depositStatus || saved.depositStatus || (depositCents != null && depositCents > 0 ? 'held' : 'none');
     const depositReleasedAt = model.depositReleasedAt || saved.depositReleasedAt || null;
-    return { propertyName: model.propertyName || prop.name || 'Oilgate Vacation Rentals', streetAddress: model.streetAddress || prop.streetAddress || '', arrival, departure, guests, totalDisplay, depositCents, depositStatus, depositReleasedAt, hasDates: Boolean(arrival && departure) };
+    const lodgifyBookingId = String(model.lodgifyBookingId || saved.lodgifyBookingId || '').trim();
+    return {
+      propertyName: model.propertyName || prop?.name || (propId ? 'Home #' + propId : 'Oilgate Vacation Rentals'),
+      streetAddress: model.streetAddress || prop?.streetAddress || '',
+      arrival, departure, nights, guests, totalDisplay, depositCents, depositStatus, depositReleasedAt, lodgifyBookingId,
+      hasDates: Boolean(arrival && departure)
+    };
   }
 
   function enterConfirmedView(isVerified) {
@@ -724,20 +756,23 @@ export async function mountUniversalCheckout({
     if (returnStatusEl) returnStatusEl.hidden = true;
     const ht = document.querySelector('[data-checkout-hero-title]');
     const hl = document.querySelector('[data-checkout-hero-lead]');
-    if (ht) ht.textContent = isVerified ? 'Booking confirmed — You’re all set!' : 'Booking confirmed';
+    if (ht) ht.textContent = isVerified ? 'Booking confirmed \u2014 You\u2019re all set!' : 'Booking confirmed';
     if (hl) hl.textContent = isVerified
-      ? 'Photo ID verified · Check-in 3:00 PM · Door code activates 2:45 PM · Check-out 11:00 AM'
+      ? 'Photo ID verified \u00b7 Check-in 3:00 PM \u00b7 Door code activates 2:45 PM \u00b7 Check-out 11:00 AM'
       : '1 quick step before check-in: Complete your 30-second photo ID check to activate your smart-lock door code.';
   }
 
   function renderStaySummaryBlock(stay, { showTotal = true, showStreetAddress = false } = {}) {
     if (!stay) return '';
-    const datesLine = stay.hasDates ? escapeHtml(stay.arrival + ' → ' + stay.departure) : 'Confirmed stay dates';
-    const guestsLine = escapeHtml(String(stay.guests) + (stay.guests === 1 ? ' guest' : ' guests'));
-    const depAmt = stay.depositCents > 0 ? (stay.depositCents % 100 === 0 ? '$' + (stay.depositCents / 100) : formatUsd(stay.depositCents)) : '$0';
-    const depNote = stay.depositCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)';
+    const nightsPart = stay.nights ? ' (' + stay.nights + (stay.nights === 1 ? ' night' : ' nights') + ')' : '';
+    const datesLine = stay.hasDates ? escapeHtml(stay.arrival + ' \u2192 ' + stay.departure + nightsPart) : 'Loading confirmed dates\u2026';
+    const guestsLine = stay.guests ? escapeHtml(String(stay.guests) + (stay.guests === 1 ? ' guest' : ' guests')) : '?';
+    const depCents = Number(stay.depositCents ?? 0);
+    const hasDep = stay.depositCents !== null && stay.depositCents !== undefined;
+    const depAmt = depCents > 0 ? (depCents % 100 === 0 ? '$' + (depCents / 100).toLocaleString('en-US') : formatUsd(depCents)) : '$0';
+    const depNote = hasDep ? (depCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)') : '';
     const totalLine = showTotal && stay.totalDisplay
-      ? '<div><dt>Total paid</dt><dd>' + escapeHtml(stay.totalDisplay) + ' <span class="up-conf-sub">' + escapeHtml(depNote) + '</span></dd></div>' : '';
+      ? '<div><dt>Total paid</dt><dd>' + escapeHtml(stay.totalDisplay) + (depNote ? ' <span class="up-conf-sub">' + escapeHtml(depNote) + '</span>' : '') + '</dd></div>' : '';
     const addrLine = showStreetAddress && stay.streetAddress
       ? '<div><dt>Property address</dt><dd data-up-verified-address><strong>' + escapeHtml(stay.streetAddress) + '</strong></dd></div>' : '';
     return '<div class="up-conf-stay" data-up-confirmed-stay><h4 class="up-conf-section-label">Stay summary</h4><dl class="up-conf-dl">' +
@@ -782,7 +817,7 @@ export async function mountUniversalCheckout({
         '<div class="up-didit-head"><span class="up-didit-confirmed is-verified">&#10003; Booking confirmed &middot; Photo ID Verified</span>' + refHtml + '</div>' +
         '<h2 class="up-conf-hero-title">You&#39;re all set!</h2>' +
         '<p class="up-didit-copy">' + subCopy + '</p>' + renderCheckinGrid(stay) +
-        (model.showStaySummary !== false ? renderStaySummaryBlock(stay, { showTotal: Boolean(model.totalDisplay || loadPendingBookingContext()?.totalDisplay), showStreetAddress: true }) : '') +
+        (model.showStaySummary !== false ? renderStaySummaryBlock(stay, { showTotal: Boolean(stay.totalDisplay), showStreetAddress: true }) : '') +
         '<div class="up-conf-footer-links"><a class="up-didit-check-btn" href="../index.html">Back to Oilgate Vacation Rentals</a></div>';
       return;
     }
@@ -819,13 +854,17 @@ export async function mountUniversalCheckout({
   }
 
   async function pollDiditStatus(bookingRef, { autoPoll = false, attempt = 0, sessionId = '', urlStatus = '', fallbackModel = {} } = {}) {
-    const saved = loadPendingBookingContext() || {};
-    const ref = String(bookingRef || saved.bookingRef || '').trim();
+    const rawSaved = loadPendingBookingContext() || {};
+    const ref = String(bookingRef || rawSaved.bookingRef || '').trim();
+    const savedMatches = !ref || !rawSaved.bookingRef || String(rawSaved.bookingRef).trim() === ref;
+    const saved = savedMatches ? rawSaved : {};
     const sid = String(sessionId || saved.diditSessionId || '').trim();
     const normUrlStatus = String(urlStatus || '').trim().toLowerCase();
     const guestPhone = fallbackModel.guestPhone || saved.guestPhone || state.guestPhone || '';
-    if (normUrlStatus === 'approved') {
-      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: 'approved', configured: true, showStaySummary: Boolean(saved.propertyId || ref) });
+    if (normUrlStatus === 'approved' && !ref && !sid) {
+      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: 'approved', configured: true, showStaySummary: Boolean(saved.propertyId) });
+    } else if (normUrlStatus === 'approved' && attempt === 0 && saved.arrival && saved.departure) {
+      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: 'approved', configured: true, showStaySummary: true });
     }
     if (!ref && !sid) {
       if (normUrlStatus !== 'approved') {
@@ -839,15 +878,37 @@ export async function mountUniversalCheckout({
       if (ref) qs.set('bookingRef', ref);
       const res = await fetch(getDiditEndpoint() + '?' + qs.toString(), { method: 'GET', headers: { Accept: 'application/json' } });
       const data = await res.json().catch(() => ({}));
-      const rawDbStatus = String(data.status || '').toLowerCase();
-      const effectiveStatus = (normUrlStatus === 'approved' || rawDbStatus === 'approved' || data.doorCodeEligible)
+      const b = data.booking && typeof data.booking === 'object' ? data.booking : null;
+      const hydratedModel = b ? {
+        bookingRef: b.bookingRef || ref,
+        propertyId: b.propertyId || saved.propertyId || '',
+        arrival: b.arrival || saved.arrival || '',
+        departure: b.departure || saved.departure || '',
+        nights: b.nights ?? saved.nights ?? null,
+        guests: b.guests ?? saved.guests ?? null,
+        totalCents: b.totalCents ?? saved.totalCents ?? null,
+        totalDisplay: Number.isFinite(Number(b.totalCents)) && Number(b.totalCents) > 0 ? formatUsd(Number(b.totalCents)) : (saved.totalDisplay || ''),
+        depositCents: b.depositCents ?? saved.depositCents ?? 0,
+        depositStatus: b.depositStatus || saved.depositStatus || '',
+        lodgifyBookingId: b.lodgifyBookingId || saved.lodgifyBookingId || ''
+      } : {};
+      if (b) {
+        try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, ...hydratedModel, diditSessionId: data.sessionId || sid, diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
+      }
+      const rawDbStatus = String(data.status || b?.idVerificationStatus || '').toLowerCase();
+      const effectiveStatus = (normUrlStatus === 'approved' || rawDbStatus === 'approved' || data.doorCodeEligible || b?.doorCodeEligible)
         ? 'approved' : (rawDbStatus || (normUrlStatus === 'in_review' ? 'in_review' : 'pending'));
       renderDiditCard({
-        bookingRef: ref, sessionId: data.sessionId || sid, guestPhone, status: effectiveStatus,
+        ...hydratedModel,
+        bookingRef: hydratedModel.bookingRef || ref,
+        sessionId: data.sessionId || sid,
+        guestPhone,
+        status: effectiveStatus,
         alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || saved.diditUrl || fallbackModel.verificationUrl || '',
-        configured: effectiveStatus !== 'pending_setup', showStaySummary: Boolean(saved.propertyId || ref),
-        note: (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I’ve completed ID verification" once finished.' : ''
+        configured: effectiveStatus !== 'pending_setup',
+        showStaySummary: Boolean(hydratedModel.propertyId || saved.propertyId || ref),
+        note: (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I\u2019ve completed ID verification" once finished.' : ''
       });
       if (autoPoll && (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') && attempt < 4) {
         window.setTimeout(() => pollDiditStatus(ref, { autoPoll: true, attempt: attempt + 1, sessionId: sid, urlStatus: normUrlStatus, fallbackModel }), 4000);
@@ -876,7 +937,7 @@ export async function mountUniversalCheckout({
       liveDepositCents = Number(liveQ?.depositAmountCents || 0);
     } catch {}
     const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
-    renderDiditCard({ bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    renderDiditCard({ bookingRef, guestPhone, propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId, arrival: bookingCtx.arrival || saved.arrival || state.arrival, departure: bookingCtx.departure || saved.departure || state.departure, guests: bookingCtx.guests || saved.guests || state.guests, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
     try {
       const res = await fetch(getDiditEndpoint(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1350,7 +1411,14 @@ export async function mountUniversalCheckout({
             phoneNumberRequired: true
           });
         });
-        expressEl.on('confirm', async () => {
+        expressEl.on('confirm', async (ev) => {
+          const bd = ev?.billingDetails || {};
+          const evName = String(bd.name || '').trim();
+          const evEmail = String(bd.email || '').trim();
+          const evPhone = String(bd.phone || '').trim();
+          if (evName && (!state.guestName || state.guestName === 'Guest Checkout')) state.guestName = evName;
+          if (evEmail && (!state.guestEmail || state.guestEmail === 'pending@example.invalid')) state.guestEmail = evEmail;
+          if (evPhone && !state.guestPhone) state.guestPhone = evPhone;
           if (!validateGuestInputs()) {
             msgEl.className = 'up-form-msg is-error';
             msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
@@ -1363,9 +1431,9 @@ export async function mountUniversalCheckout({
               return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
               payment_method_data: {
                 billing_details: {
-                  name: state.guestName,
-                  email: state.guestEmail,
-                  phone: state.guestPhone
+                  name: evName || state.guestName,
+                  email: evEmail || state.guestEmail,
+                  phone: evPhone || state.guestPhone
                 }
               }
             }

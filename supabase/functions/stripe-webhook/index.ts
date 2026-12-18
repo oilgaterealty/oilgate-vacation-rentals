@@ -47,6 +47,89 @@ async function verifyStripeSignature(payload: string, sigHeader: string, secret:
   return signatures.some(sig => timingSafeEqualHex(sig, expectedHex));
 }
 
+function isPlaceholderGuestName(val: unknown): boolean {
+  const s = String(val ?? '').trim().toLowerCase();
+  return !s || s === 'guest checkout' || s === 'direct booking guest' || s === 'guest';
+}
+
+function isPlaceholderGuestEmail(val: unknown): boolean {
+  const s = String(val ?? '').trim().toLowerCase();
+  return !s || s === 'pending@example.invalid' || s.endsWith('.invalid');
+}
+
+function isMissingGuestPhone(val: unknown): boolean {
+  return String(val ?? '').trim().length === 0;
+}
+
+interface StripeBillingDetails {
+  name: string | null;
+  email: string | null;
+  phone: string | null;
+}
+
+function cleanStr(val: unknown, maxLen: number): string | null {
+  const s = String(val ?? '').trim();
+  return s ? s.slice(0, maxLen) : null;
+}
+
+async function fetchStripeBillingDetails(
+  stripeSecret: string,
+  paymentIntentId: string | null,
+  chargeId: string | null,
+  eventObj: Record<string, unknown>
+): Promise<StripeBillingDetails> {
+  const out: StripeBillingDetails = { name: null, email: null, phone: null };
+
+  const applyCandidate = (name: unknown, email: unknown, phone: unknown) => {
+    if (!out.name && !isPlaceholderGuestName(name)) out.name = cleanStr(name, 120);
+    if (!out.email && !isPlaceholderGuestEmail(email)) out.email = cleanStr(String(email ?? '').toLowerCase(), 160);
+    if (!out.phone && !isMissingGuestPhone(phone)) out.phone = cleanStr(phone, 40);
+  };
+
+  const chargesData = (eventObj.charges as Record<string, unknown> | undefined)?.data;
+  const firstCharge = Array.isArray(chargesData) ? (chargesData[0] as Record<string, unknown> | undefined) : undefined;
+  const chBilling = (firstCharge?.billing_details || {}) as Record<string, unknown>;
+  const shipping = (eventObj.shipping || {}) as Record<string, unknown>;
+  applyCandidate(chBilling.name, chBilling.email, chBilling.phone);
+  applyCandidate(shipping.name, eventObj.receipt_email, shipping.phone);
+
+  if (stripeSecret && (!out.name || !out.email || !out.phone)) {
+    const authHeaders = { 'Authorization': `Bearer ${stripeSecret}` };
+    if (chargeId) {
+      try {
+        const chRes = await fetch(`https://api.stripe.com/v1/charges/${encodeURIComponent(chargeId)}`, { headers: authHeaders });
+        if (chRes.ok) {
+          const ch = await chRes.json().catch(() => null);
+          applyCandidate(ch?.billing_details?.name, ch?.billing_details?.email, ch?.billing_details?.phone);
+          applyCandidate(ch?.shipping?.name, ch?.receipt_email, ch?.shipping?.phone);
+        }
+      } catch (e) {
+        console.warn('[stripe-webhook] Charge billing lookup failed:', e instanceof Error ? e.message : String(e));
+      }
+    }
+
+    if (paymentIntentId && (!out.name || !out.email || !out.phone)) {
+      try {
+        const piRes = await fetch(
+          `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=latest_charge&expand[]=payment_method`,
+          { headers: authHeaders }
+        );
+        if (piRes.ok) {
+          const pi = await piRes.json().catch(() => null);
+          applyCandidate(pi?.latest_charge?.billing_details?.name, pi?.latest_charge?.billing_details?.email, pi?.latest_charge?.billing_details?.phone);
+          applyCandidate(pi?.payment_method?.billing_details?.name, pi?.payment_method?.billing_details?.email, pi?.payment_method?.billing_details?.phone);
+          applyCandidate(pi?.shipping?.name, pi?.receipt_email, pi?.shipping?.phone);
+          applyCandidate(pi?.latest_charge?.shipping?.name, pi?.latest_charge?.receipt_email, pi?.latest_charge?.shipping?.phone);
+        }
+      } catch (e) {
+        console.warn('[stripe-webhook] PaymentIntent billing lookup failed:', e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  return out;
+}
+
 interface DepositRecord {
   id: string;
   deposit_amount_cents: number;
@@ -214,9 +297,11 @@ Deno.serve(async (req: Request) => {
             }
           );
 
-          // Push confirmed stay booking (stay_with_deposit / stay_only) to Lodgify immediately
-          // so Airbnb, Vrbo, and Booking.com calendars block right away.
+          // Hydrate missing/placeholder guest billing details from Stripe BEFORE
+          // syncing to Lodgify so express wallet (Apple Pay / Google Pay / Link)
+          // bookings persist real name, email, and phone in ovr_bookings and Lodgify.
           try {
+            const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
             const lodgifyApiKey = Deno.env.get('LODGIFY_API_KEY') || '';
             const bookingLookup = await fetch(
               `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
@@ -225,10 +310,43 @@ Deno.serve(async (req: Request) => {
             if (bookingLookup.ok) {
               const rows = (await bookingLookup.json().catch(() => [])) as OvrBookingRow[];
               if (Array.isArray(rows) && rows[0]) {
+                const bookingRow = { ...rows[0] };
+                const needsName = isPlaceholderGuestName(bookingRow.guest_name);
+                const needsEmail = isPlaceholderGuestEmail(bookingRow.guest_email);
+                const needsPhone = isMissingGuestPhone(bookingRow.guest_phone);
+
+                if (needsName || needsEmail || needsPhone) {
+                  const billing = await fetchStripeBillingDetails(stripeSecret, paymentIntentId, chargeId, obj);
+                  const billingPatch: Record<string, unknown> = {};
+                  if (needsName && billing.name) {
+                    billingPatch.guest_name = billing.name;
+                    bookingRow.guest_name = billing.name;
+                  }
+                  if (needsEmail && billing.email) {
+                    billingPatch.guest_email = billing.email;
+                    bookingRow.guest_email = billing.email;
+                  }
+                  if (needsPhone && billing.phone) {
+                    billingPatch.guest_phone = billing.phone;
+                    bookingRow.guest_phone = billing.phone;
+                  }
+                  if (Object.keys(billingPatch).length > 0) {
+                    billingPatch.updated_at = nowIso;
+                    await fetch(
+                      `${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(bookingRow.id)}`,
+                      {
+                        method: 'PATCH',
+                        headers: dbHeaders,
+                        body: JSON.stringify(billingPatch)
+                      }
+                    );
+                  }
+                }
+
                 await syncPaidBookingToLodgify(
                   supabaseUrl,
                   dbHeaders,
-                  rows[0],
+                  bookingRow,
                   `Stripe (${methodType || 'card'})`,
                   lodgifyApiKey
                 );

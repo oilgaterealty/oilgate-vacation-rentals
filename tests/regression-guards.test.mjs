@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218dep2'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218dep2'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218fix3'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218fix3'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -605,4 +605,32 @@ test('28. Canonical 3-tier security deposit matrix ($100 / $500 / $1,000) backed
   assert.ok(didit.includes('formatDepositAmountText') && didit.includes('select=deposit_cents,deposit_amount_cents'), 'didit-create-session must read booking deposit_cents for SMS and email');
   assert.ok(idxHtml.includes('1&ndash;6 nights: $100') && idxHtml.includes('7&ndash;27 nights: $500') && idxHtml.includes('28+ nights: $1,000'), 'index.html must display the exact 3-tier deposit schedule in Rules & Terms and FAQ');
   assert.equal(chkHtml.includes('$100 refundable deposit'), false, 'checkout.html meta tags must not hardcode flat $100 deposit');
+});
+
+test('29. Real-guest Apple Pay billing hydration & backend confirmation dates hydration (never fallback to defaultDates)', () => {
+  const webhookSrc = fs.readFileSync('supabase/functions/stripe-webhook/index.ts', 'utf8');
+  const diditSrc = fs.readFileSync('supabase/functions/didit-create-session/index.ts', 'utf8');
+  const upSrc = fs.readFileSync('payments/universal-payments.js', 'utf8');
+
+  // stripe-webhook hydrates real Stripe billing details BEFORE syncPaidBookingToLodgify
+  assert.ok(webhookSrc.includes('fetchStripeBillingDetails'), 'stripe-webhook must fetch Stripe billing details');
+  assert.ok(webhookSrc.includes('isPlaceholderGuestName'), 'stripe-webhook must detect placeholder Guest Checkout name');
+  assert.ok(webhookSrc.includes('isPlaceholderGuestEmail'), 'stripe-webhook must detect placeholder pending@example.invalid email');
+  assert.ok(webhookSrc.includes('isMissingGuestPhone'), 'stripe-webhook must detect missing guest phone');
+  assert.ok(
+    webhookSrc.indexOf('fetchStripeBillingDetails(') < webhookSrc.indexOf('syncPaidBookingToLodgify('),
+    'stripe-webhook must hydrate billing details BEFORE calling syncPaidBookingToLodgify'
+  );
+
+  // didit-create-session GET returns authoritative ovr_bookings summary
+  assert.ok(diditSrc.includes('fetchBookingSummary'), 'didit-create-session GET must fetch ovr_bookings summary');
+  assert.ok(diditSrc.includes('lodgify_booking_id'), 'didit-create-session GET must include lodgify_booking_id');
+  assert.ok(diditSrc.includes('deposit_cents'), 'didit-create-session GET must include deposit_cents');
+
+  // universal-payments.js captures ev.billingDetails and never falls back to defaultDates on confirmation return
+  assert.ok(upSrc.includes("expressEl.on('confirm', async (ev) =>"), 'express checkout confirm handler must receive ev');
+  assert.ok(upSrc.includes('ev?.billingDetails'), 'express checkout confirm handler must read ev.billingDetails');
+  assert.ok(upSrc.includes('const allowDefault = Boolean(model.allowDefaultDates);'), 'formatStaySummaryData must gate default dates');
+  assert.ok(upSrc.includes("const b = data.booking && typeof data.booking === 'object' ? data.booking : null;"), 'pollDiditStatus must hydrate from data.booking');
+  assert.ok(upSrc.includes('Loading confirmed dates'), 'confirmation screen must show loading state instead of defaultDates');
 });
