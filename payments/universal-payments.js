@@ -1442,9 +1442,34 @@ export async function mountUniversalCheckout({
             }]
           });
         },
-        onApprove: async (_data, actions) => {
+        onApprove: async (data, actions) => {
           const details = await actions.order.capture();
-          const orderId = details?.id || 'confirmed';
+          const orderId = details?.id || data?.orderID || 'confirmed';
+          try {
+            const captureEndpoint = resolvedConfig.paypalCaptureEndpoint || 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-capture-order';
+            await fetch(captureEndpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                orderId,
+                propertyId: String(property.id || ''),
+                mode: state.checkoutMode || 'stay_with_deposit',
+                arrival: state.arrival || '',
+                departure: state.departure || '',
+                guests: Number(state.guests || 2),
+                guestName: state.guestName || '',
+                guestEmail: state.guestEmail || '',
+                guestPhone: state.guestPhone || '',
+                fundingSource: String(data?.paymentSource || 'paypal').toLowerCase(),
+                oilgateUserId: getCurrentOilgateUserId() || null,
+                lodgifyReservationId: state.lodgifyReservationId || null,
+                totalCents: Number(quote?.totalCents || 0),
+                depositAmountCents: Number(quote?.depositAmountCents || 0)
+              })
+            });
+          } catch (syncErr) {
+            console.warn('[OVR] PayPal Lodgify sync handoff warning:', syncErr);
+          }
           returnStatusEl.hidden = false;
           returnStatusEl.className = 'up-status-banner is-success';
           returnStatusEl.textContent = isDepositOnly

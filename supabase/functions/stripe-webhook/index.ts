@@ -1,3 +1,4 @@
+import { syncPaidBookingToLodgify, type OvrBookingRow } from '../_shared/lodgify.ts';
 // Supabase Edge Function: stripe-webhook
 // Verifies Stripe-Signature HMAC-SHA256 and updates public.ovr_bookings and
 // public.ovr_security_deposits idempotently, including charge.refunded and
@@ -212,6 +213,30 @@ Deno.serve(async (req: Request) => {
               })
             }
           );
+
+          // Push confirmed stay booking (stay_with_deposit / stay_only) to Lodgify immediately
+          // so Airbnb, Vrbo, and Booking.com calendars block right away.
+          try {
+            const lodgifyApiKey = Deno.env.get('LODGIFY_API_KEY') || '';
+            const bookingLookup = await fetch(
+              `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
+              { headers: dbHeaders }
+            );
+            if (bookingLookup.ok) {
+              const rows = (await bookingLookup.json().catch(() => [])) as OvrBookingRow[];
+              if (Array.isArray(rows) && rows[0]) {
+                await syncPaidBookingToLodgify(
+                  supabaseUrl,
+                  dbHeaders,
+                  rows[0],
+                  `Stripe (${methodType || 'card'})`,
+                  lodgifyApiKey
+                );
+              }
+            }
+          } catch (lodgifyErr) {
+            console.error('[stripe-webhook] Lodgify push-back error:', lodgifyErr instanceof Error ? lodgifyErr.message : String(lodgifyErr));
+          }
         } else if (eventType === 'payment_intent.payment_failed' || eventType === 'payment_intent.canceled') {
           await fetch(
             `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}`,

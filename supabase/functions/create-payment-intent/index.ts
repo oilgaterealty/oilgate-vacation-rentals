@@ -1,4 +1,5 @@
-﻿// Supabase Edge Function: create-payment-intent
+import { checkLodgifyAvailability } from '../_shared/lodgify.ts';
+// Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
 // Option A: Always uses capture_method=automatic (real captured charge, never an
@@ -492,6 +493,23 @@ Deno.serve(async (req: Request) => {
 
     if (!Number.isInteger(guests) || guests < 1 || guests > prop.maxGuests) {
       return jsonResponse({ error: `Guest count must be between 1 and ${prop.maxGuests}.` }, 400, origin);
+    }
+
+    const liveAvail = await checkLodgifyAvailability(
+      propertyId,
+      arrival,
+      departure,
+      Deno.env.get('LODGIFY_API_KEY') || ''
+    );
+    if (!liveAvail.available) {
+      return jsonResponse(
+        {
+          error: liveAvail.reason || 'Selected dates are no longer available. Please choose different dates.',
+          code: 'dates_unavailable'
+        },
+        409,
+        origin
+      );
     }
 
     lodgingSubtotalCents = prop.nightlyCents * nights;
