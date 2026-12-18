@@ -743,3 +743,32 @@
   font-size: 12px;
   color: #475569;
 }
+
+
+/* Dedicated Post-Checkout Booking Confirmed Screen */
+.up-shell.is-confirmed-view .up-grid { display: block; max-width: 680px; margin: 0 auto; }
+.up-shell.is-confirmed-view .up-summary,
+.up-shell.is-confirmed-view .up-panel-head,
+.up-shell.is-confirmed-view .up-lead,
+.up-shell.is-confirmed-view .up-form { display: none !important; }
+.up-shell.is-confirmed-view .up-panel { padding: 0; background: transparent; border: 0; box-shadow: none; }
+.up-confirmed-screen { margin: 0; padding: 24px 22px; border-radius: 16px; border: 1.5px solid #cbd5e1; background: #ffffff; box-shadow: 0 10px 30px rgba(1, 35, 66, 0.1); }
+.up-confirmed-screen.is-verified { border-color: #059669; background: linear-gradient(180deg, #ecfdf5 0%, #ffffff 34%); }
+.up-confirmed-screen.is-pending { border-color: #cbd5e1; background: #ffffff; }
+.up-conf-hero-title { margin: 4px 0 8px; font-family: 'Cormorant Garamond', Georgia, serif; font-size: 32px; line-height: 1.15; font-weight: 600; color: #012342; }
+.up-conf-action-box { margin: 12px 0 18px; padding: 16px 18px; border-radius: 12px; border: 1.5px solid #d97706; background: linear-gradient(180deg, #fffbeb 0%, #ffffff 100%); }
+.up-conf-stay, .up-conf-checkin { margin-top: 16px; padding: 14px 16px; border-radius: 12px; background: #f8fafc; border: 1px solid #e2e8f0; }
+.up-conf-section-label { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #475569; }
+.up-conf-dl { margin: 0; display: grid; gap: 8px; }
+.up-conf-dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 14px; color: #0f172a; }
+.up-conf-dl dt { color: #475569; font-weight: 500; }
+.up-conf-dl dd { margin: 0; font-weight: 600; text-align: right; }
+.up-conf-sub { display: block; font-size: 12px; font-weight: 500; color: #475569; }
+.up-conf-facts { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 14px; line-height: 1.45; color: #1e293b; }
+.up-conf-footer-links { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 10px; }
+@media (max-width: 640px) {
+  .up-confirmed-screen { padding: 18px 16px; }
+  .up-conf-hero-title { font-size: 28px; }
+  .up-conf-dl > div { flex-direction: column; gap: 2px; }
+  .up-conf-dl dd { text-align: left; }
+}

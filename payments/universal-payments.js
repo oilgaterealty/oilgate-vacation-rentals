@@ -587,88 +587,158 @@ export async function mountUniversalCheckout({
     } catch { return null; }
   }
 
+  const shellEl = root.querySelector('.up-shell');
+  const summaryAsideEl = root.querySelector('[data-up-stay-review]');
+  const panelHeadEl = root.querySelector('.up-panel-head');
+  const panelLeadEl = root.querySelector('.up-lead');
+
+  function formatStaySummaryData(model = {}) {
+    const saved = loadPendingBookingContext() || {};
+    const propId = model.propertyId || saved.propertyId || state.propertyId || 'oakdale-1';
+    const prop = PROPERTY_MAP[propId] || PROPERTY_MAP['oakdale-1'] || { name: 'Oakdale / Unit 1' };
+    const arrival = model.arrival || saved.arrival || state.arrival || '';
+    const departure = model.departure || saved.departure || state.departure || '';
+    const guests = Number(model.guests || saved.guests || state.guests || 2);
+    let totalDisplay = model.totalDisplay || saved.totalDisplay || '';
+    if (!totalDisplay) { try { totalDisplay = computeQuote()?.formatted?.total || ''; } catch {} }
+    return { propertyName: model.propertyName || prop.name || 'Oilgate Vacation Rentals', arrival, departure, guests, totalDisplay, hasDates: Boolean(arrival && departure) };
+  }
+
+  function enterConfirmedView(isVerified) {
+    if (shellEl) shellEl.classList.add('is-confirmed-view');
+    if (summaryAsideEl) summaryAsideEl.hidden = true;
+    if (panelHeadEl) panelHeadEl.hidden = true;
+    if (panelLeadEl) panelLeadEl.hidden = true;
+    if (formEl) formEl.hidden = true;
+    if (returnStatusEl) returnStatusEl.hidden = true;
+    const ht = document.querySelector('[data-checkout-hero-title]');
+    const hl = document.querySelector('[data-checkout-hero-lead]');
+    if (ht) ht.textContent = isVerified ? 'Booking confirmed — You’re all set!' : 'Booking confirmed';
+    if (hl) hl.textContent = isVerified
+      ? 'Photo ID verified · Check-in 3:00 PM · Door code activates 2:45 PM · Check-out 11:00 AM'
+      : '1 quick step before check-in: Complete your 30-second photo ID check to activate your smart-lock door code.';
+  }
+
+  function renderStaySummaryBlock(stay, { showTotal = true } = {}) {
+    if (!stay) return '';
+    const datesLine = stay.hasDates ? escapeHtml(stay.arrival + ' → ' + stay.departure) : 'Confirmed stay dates';
+    const guestsLine = escapeHtml(String(stay.guests) + (stay.guests === 1 ? ' guest' : ' guests'));
+    const totalLine = showTotal && stay.totalDisplay
+      ? '<div><dt>Total paid</dt><dd>' + escapeHtml(stay.totalDisplay) + ' <span class="up-conf-sub">(includes $100 refundable deposit)</span></dd></div>' : '';
+    return '<div class="up-conf-stay" data-up-confirmed-stay><h4 class="up-conf-section-label">Stay summary</h4><dl class="up-conf-dl">' +
+      '<div><dt>Home</dt><dd>' + escapeHtml(stay.propertyName) + '</dd></div>' +
+      '<div><dt>Dates</dt><dd>' + datesLine + '</dd></div>' +
+      '<div><dt>Guests</dt><dd>' + guestsLine + '</dd></div>' + totalLine + '</dl></div>';
+  }
+
+  function renderCheckinGrid() {
+    return '<div class="up-conf-checkin" data-up-checkin-card><h4 class="up-conf-section-label">Check-in &amp; stay details</h4><ul class="up-conf-facts">' +
+      '<li><strong>Check-in:</strong> 3:00 PM</li>' +
+      '<li><strong>Door code activates:</strong> 2:45 PM on check-in day</li>' +
+      '<li><strong>Check-out:</strong> 11:00 AM</li>' +
+      '<li><strong>Security deposit:</strong> $100 refundable security deposit releases after checkout inspection</li>' +
+      '<li><strong>Included:</strong> Free parking &amp; Wi-Fi</li></ul></div>';
+  }
+
   function renderDiditCard(model = {}) {
     if (!diditCardEl) return;
     const status = String(model.status || 'pending').toLowerCase();
     const alreadyVerified = Boolean(model.alreadyVerified);
     const isVerified = alreadyVerified || status === 'approved';
-    const hasPhone = Boolean(String(model.guestPhone || '').trim());
     const bookingRef = String(model.bookingRef || '').trim();
     const verificationUrl = String(model.verificationUrl || '').trim();
     const configured = model.configured !== false;
     const noteText = String(model.note || '').trim();
+    const stay = formatStaySummaryData(model);
 
+    enterConfirmedView(isVerified);
     diditCardEl.hidden = false;
-    diditCardEl.className = isVerified ? 'up-didit-card is-verified' : 'up-didit-card';
+    diditCardEl.dataset.confirmedState = isVerified ? 'verified' : (status === 'in_review' ? 'in_review' : 'pending');
+    diditCardEl.className = isVerified ? 'up-didit-card up-confirmed-screen is-verified' : 'up-didit-card up-confirmed-screen is-pending';
     const refHtml = bookingRef ? '<span class="up-didit-ref">Ref: ' + escapeHtml(bookingRef) + '</span>' : '';
-    const headHtml = '<div class="up-didit-head"><span class="up-didit-confirmed">&#10003; Booking confirmed!</span>' + refHtml + '</div>';
 
     if (isVerified) {
-      const badgeCopy = alreadyVerified
-        ? 'Photo ID already verified on your Oilgate ID &mdash; your door code will activate at 2:45 PM on check-in day.'
-        : 'Photo ID verified &mdash; your door code will activate at 2:45 PM on check-in day.';
-      diditCardEl.innerHTML = headHtml + '<div class="up-didit-verified-badge"><span>&#10003;</span><span>' + badgeCopy + '</span></div>';
+      const subCopy = alreadyVerified
+        ? 'Photo ID already verified on your Oilgate ID &mdash; no extra check needed. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.'
+        : 'Your photo ID is verified and your stay is ready. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.';
+      diditCardEl.innerHTML =
+        '<div class="up-didit-head"><span class="up-didit-confirmed is-verified">&#10003; Booking confirmed &middot; Photo ID Verified</span>' + refHtml + '</div>' +
+        '<h2 class="up-conf-hero-title">You&#39;re all set!</h2>' +
+        '<p class="up-didit-copy">' + subCopy + '</p>' + renderCheckinGrid() +
+        (model.showStaySummary !== false ? renderStaySummaryBlock(stay, { showTotal: Boolean(model.totalDisplay || loadPendingBookingContext()?.totalDisplay) }) : '') +
+        '<div class="up-conf-footer-links"><a class="up-didit-check-btn" href="../index.html">Back to Oilgate Vacation Rentals</a></div>';
       return;
     }
 
+    const headHtml = '<div class="up-didit-head"><span class="up-didit-confirmed">&#10003; Booking confirmed</span>' + refHtml + '</div>';
     if (status === 'in_review') {
       diditCardEl.innerHTML = headHtml +
-        '<h3 class="up-didit-title">Photo ID submitted &mdash; quick review in progress</h3>' +
-        '<p class="up-didit-copy">Thanks for completing your check! We will notify you by ' + (hasPhone ? 'text &amp; email' : 'email') + ' as soon as your door code is ready for 2:45 PM check-in.</p>' +
-        '<div class="up-didit-actions"><button type="button" class="up-didit-check-btn" data-up-didit-check>Refresh verification status</button></div>';
+        '<div class="up-conf-action-box"><h3 class="up-didit-title">Photo ID submitted &mdash; quick review in progress</h3>' +
+        '<p class="up-didit-copy">Thanks for completing your photo ID check! We will notify you by text and email as soon as your door code is ready for 2:45 PM activation on check-in day.</p>' +
+        '<div class="up-didit-actions"><button type="button" class="up-didit-check-btn" data-up-didit-check>Refresh verification status</button></div></div>' +
+        renderStaySummaryBlock(stay) + renderCheckinGrid();
     } else {
-      const deliveryPhrase = hasPhone
-        ? 'We also sent this link by text &amp; email so you can finish anytime before check-in.'
-        : 'We also sent this link to your email so you can finish anytime before check-in.';
       const bodyCopy = !configured
-        ? 'Your door code activates once your ID check is complete. Our team will send your quick photo ID link by ' + (hasPhone ? 'text &amp; email' : 'email') + ' before check-in.'
-        : 'Your door code activates once your ID check is complete. ' + deliveryPhrase;
+        ? 'Complete your 30-second photo ID check before check-in so your smart-lock door code activates at 2:45 PM. Check-in is at 3:00 PM; we will text and email your secure link shortly.'
+        : 'Complete your 30-second photo ID check now to unlock your stay. Check-in is at 3:00 PM and your smart-lock door code activates at 2:45 PM on check-in day once your photo ID is verified. We also texted and emailed you this link so you can finish anytime before check-in.';
       const primaryBtn = verificationUrl
-        ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(verificationUrl) + '" target="_blank" rel="noopener noreferrer">Verify Photo ID Now &rarr;</a>'
-        : '';
+        ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(verificationUrl) + '"' + (verificationUrl.startsWith('#') ? '' : ' target="_blank" rel="noopener noreferrer"') + '>Verify Photo ID Now &rarr;</a>' : '';
       diditCardEl.innerHTML = headHtml +
+        '<div class="up-conf-action-box is-amber" data-up-didit-action-box>' +
         '<h3 class="up-didit-title">1 quick step before check-in: Verify your photo ID (30 sec)</h3>' +
         '<p class="up-didit-copy">' + bodyCopy + '</p>' +
         '<div class="up-didit-actions">' + primaryBtn + '<button type="button" class="up-didit-check-btn" data-up-didit-check>I&#39;ve completed ID verification</button></div>' +
-        (noteText ? '<p class="up-didit-meta">' + escapeHtml(noteText) + '</p>' : '');
+        (noteText ? '<p class="up-didit-meta">' + escapeHtml(noteText) + '</p>' : '') +
+        '</div>' + renderStaySummaryBlock(stay) + renderCheckinGrid();
     }
 
     const checkBtn = diditCardEl.querySelector('[data-up-didit-check]');
     if (checkBtn) {
       checkBtn.addEventListener('click', () => {
-        checkBtn.disabled = true;
-        checkBtn.textContent = 'Checking status...';
-        pollDiditStatus(bookingRef || state.activeBookingRef || '', { autoPoll: false, fallbackModel: model });
+        checkBtn.disabled = true; checkBtn.textContent = 'Checking status...';
+        pollDiditStatus(bookingRef || state.activeBookingRef || '', { autoPoll: false, sessionId: model.sessionId || '', fallbackModel: model });
       });
     }
   }
 
-  async function pollDiditStatus(bookingRef, { autoPoll = false, attempt = 0, fallbackModel = {} } = {}) {
+  async function pollDiditStatus(bookingRef, { autoPoll = false, attempt = 0, sessionId = '', urlStatus = '', fallbackModel = {} } = {}) {
     const saved = loadPendingBookingContext() || {};
     const ref = String(bookingRef || saved.bookingRef || '').trim();
+    const sid = String(sessionId || saved.diditSessionId || '').trim();
+    const normUrlStatus = String(urlStatus || '').trim().toLowerCase();
     const guestPhone = fallbackModel.guestPhone || saved.guestPhone || state.guestPhone || '';
-    if (!ref) {
-      renderDiditCard({ bookingRef: '', guestPhone, status: 'pending', configured: true, note: 'Returned from photo ID verification. If you just finished, your door code will activate at 2:45 PM on check-in day.' });
+    if (normUrlStatus === 'approved') {
+      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: 'approved', configured: true, showStaySummary: Boolean(saved.propertyId || ref) });
+    }
+    if (!ref && !sid) {
+      if (normUrlStatus !== 'approved') {
+        renderDiditCard({ bookingRef: '', guestPhone, status: normUrlStatus === 'in_review' ? 'in_review' : 'pending', configured: true, note: 'Returned from photo ID verification. If you just finished, your door code will activate at 2:45 PM on check-in day.' });
+      }
       return;
     }
     try {
-      const res = await fetch(getDiditEndpoint() + '?bookingRef=' + encodeURIComponent(ref), { method: 'GET', headers: { Accept: 'application/json' } });
+      const qs = new URLSearchParams();
+      if (sid) qs.set('verificationSessionId', sid);
+      if (ref) qs.set('bookingRef', ref);
+      const res = await fetch(getDiditEndpoint() + '?' + qs.toString(), { method: 'GET', headers: { Accept: 'application/json' } });
       const data = await res.json().catch(() => ({}));
-      const status = String(data.status || 'pending').toLowerCase();
+      const rawDbStatus = String(data.status || '').toLowerCase();
+      const effectiveStatus = (normUrlStatus === 'approved' || rawDbStatus === 'approved' || data.doorCodeEligible)
+        ? 'approved' : (rawDbStatus || (normUrlStatus === 'in_review' ? 'in_review' : 'pending'));
       renderDiditCard({
-        bookingRef: ref,
-        guestPhone,
-        status,
+        bookingRef: ref, sessionId: data.sessionId || sid, guestPhone, status: effectiveStatus,
         alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || saved.diditUrl || fallbackModel.verificationUrl || '',
-        configured: status !== 'pending_setup',
-        note: (status === 'pending' || status === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I\u2019ve completed ID verification" once finished.' : ''
+        configured: effectiveStatus !== 'pending_setup', showStaySummary: Boolean(saved.propertyId || ref),
+        note: (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I’ve completed ID verification" once finished.' : ''
       });
-      if (autoPoll && (status === 'pending' || status === 'in_progress') && attempt < 4) {
-        window.setTimeout(() => pollDiditStatus(ref, { autoPoll: true, attempt: attempt + 1, fallbackModel }), 4000);
+      if (autoPoll && (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') && attempt < 4) {
+        window.setTimeout(() => pollDiditStatus(ref, { autoPoll: true, attempt: attempt + 1, sessionId: sid, urlStatus: normUrlStatus, fallbackModel }), 4000);
       }
     } catch {
-      renderDiditCard({ bookingRef: ref, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now. Your link is still active in your text & email.' });
+      if (normUrlStatus !== 'approved') {
+        renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now. Your link is still active in your text & email.' });
+      }
     }
   }
 
@@ -681,24 +751,26 @@ export async function mountUniversalCheckout({
     const oilgateUserId = String(bookingCtx.oilgateUserId || saved.oilgateUserId || getCurrentOilgateUserId() || '').trim();
     const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
     const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
-    renderDiditCard({ bookingRef, guestPhone, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    let totalDisplay = '';
+    try { totalDisplay = computeQuote()?.formatted?.total || ''; } catch {}
+    renderDiditCard({ bookingRef, guestPhone, totalDisplay, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
     try {
       const res = await fetch(getDiditEndpoint(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bookingRef, guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, returnUrl })
       });
       const data = await res.json().catch(() => ({}));
-      if (data.verificationUrl) {
-        try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, diditUrl: data.verificationUrl })); } catch {}
+      if (data.verificationUrl || data.sessionId) {
+        try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
       renderDiditCard({
-        bookingRef, guestPhone, status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
+        bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
+        status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
-        note: data.smsStatus === 'sent' ? 'Verification link sent to your phone and email.' : ''
+        note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
       });
     } catch {
-      renderDiditCard({ bookingRef, guestPhone, status: 'pending_setup', configured: false });
+      renderDiditCard({ bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
@@ -1453,11 +1525,23 @@ export async function mountUniversalCheckout({
 
   renderQuote();
   selectPaymentMethod(state.selectedMethod || 'card');
-  if (urlParams.get('didit_return') === '1') {
-    const returnRef = urlParams.get('booking_ref') || loadPendingBookingContext()?.bookingRef || '';
-    pollDiditStatus(returnRef, { autoPoll: true });
+  const previewConfirmed = String(urlParams.get('preview_confirmed') || '').trim().toLowerCase();
+  const isDiditReturn = urlParams.get('didit_return') === '1';
+  if (previewConfirmed === 'pending' || previewConfirmed === 'verified') {
+    const q = computeQuote();
+    renderDiditCard({
+      bookingRef: urlParams.get('booking_ref') || 'OVR-PREVIEW-2026', guestPhone: '(330) 555-0199',
+      propertyId: state.propertyId, arrival: state.arrival, departure: state.departure, guests: state.guests,
+      totalDisplay: q?.formatted?.total || '$424.00', status: previewConfirmed === 'verified' ? 'approved' : 'pending',
+      verificationUrl: previewConfirmed === 'pending' ? '#verify-photo-id-preview' : '', configured: true, showStaySummary: true
+    });
+  } else if (isDiditReturn) {
+    const returnRef = urlParams.get('booking_ref') || urlParams.get('bookingRef') || loadPendingBookingContext()?.bookingRef || '';
+    const returnSessionId = urlParams.get('verificationSessionId') || urlParams.get('sessionId') || '';
+    const returnStatus = urlParams.get('status') || '';
+    pollDiditStatus(returnRef, { autoPoll: true, sessionId: returnSessionId, urlStatus: returnStatus });
   }
-  if (validation.readyForStripe) {
+  if (validation.readyForStripe && !isDiditReturn && previewConfirmed !== 'pending' && previewConfirmed !== 'verified') {
     await initializeStripeElements();
   }
 

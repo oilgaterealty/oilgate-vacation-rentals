@@ -280,8 +280,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, false, 'Stripe-ineligible Cash App Pay must stay hidden');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218didit1'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218didit1'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218didit2'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218didit2'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -509,4 +509,20 @@ test('24. Didit post-payment photo ID verification (pre-payment disclosure, SMS 
   assert.ok(migration.includes('sms_sent_at') && migration.includes('sms_status'), 'migration must track SMS delivery fields');
   assert.ok(fnCreate.includes('verification.didit.me/v3/session/') && fnCreate.includes('sms_status'), 'didit-create-session must call Didit v3 API and track SMS');
   assert.ok(fnWebhook.includes('x-signature-v2') && fnWebhook.includes('id_verified'), 'didit-webhook must verify X-Signature-V2 and update id_verified');
+});
+
+
+test('25. Post-checkout confirmed screen hides checkout form, handles status=Approved + preview_confirmed, and uses lead-first SMS copy', () => {
+  const up = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.css'), 'utf8');
+  const fnCreate = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-create-session/index.ts'), 'utf8');
+  assert.ok(up.includes('is-confirmed-view'), 'universal-payments.js must toggle is-confirmed-view to hide checkout form');
+  assert.ok(up.includes('preview_confirmed'), 'universal-payments.js must support ?preview_confirmed=pending|verified');
+  assert.ok(up.includes("normUrlStatus === 'approved'"), 'didit_return=1 must immediately honor status=Approved');
+  assert.ok(up.includes('verificationSessionId'), 'didit_return=1 must forward verificationSessionId when polling');
+  assert.ok(up.includes('You&#39;re all set!'), 'verified post-checkout screen must show You are all set confirmation');
+  assert.ok(up.includes('Booking confirmed &middot; Photo ID Verified'), 'verified badge must appear in State B');
+  assert.ok(css.includes('.up-shell.is-confirmed-view .up-form'), 'CSS must hide checkout form in confirmed view');
+  assert.ok(fnCreate.includes('Action required: Complete your 30-second photo ID check now to activate your smart-lock door code:'), 'didit-create-session SMS copy must lead with 30-second photo ID check');
+  assert.ok(fnCreate.includes('$100 refundable security deposit releases after checkout inspection'), 'didit-create-session SMS copy must include $100 refundable deposit policy');
 });

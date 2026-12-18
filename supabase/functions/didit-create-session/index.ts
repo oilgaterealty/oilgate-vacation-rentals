@@ -36,7 +36,7 @@ function normalizeUsPhone(raw: string): string | null {
 }
 
 async function sendVerificationSms(phoneE164: string, diditUrl: string) {
-  const msg = `Oilgate Vacation Rentals: Thanks for booking! Tap here to complete your 30-sec photo ID check so your door code activates at 2:45 PM: ${diditUrl}`;
+  const msg = `Oilgate Vacation Rentals — Action required: Complete your 30-second photo ID check now to activate your smart-lock door code: ${diditUrl} | Check-in is 3:00 PM (door code activates at 2:45 PM on check-in day once verified), check-out 11:00 AM. Free parking & Wi-Fi included; your $100 refundable security deposit releases after checkout inspection.`;
 
   const twSid = Deno.env.get('TWILIO_ACCOUNT_SID') || '';
   const twTok = Deno.env.get('TWILIO_AUTH_TOKEN') || '';
