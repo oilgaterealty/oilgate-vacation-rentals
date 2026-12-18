@@ -95,6 +95,13 @@ interface DepositRow {
   stripe_refund_id: string | null;
 }
 
+async function assertPatchOk(res: Response, label: string): Promise<void> {
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    throw new Error(`DB PATCH failed [${label}] HTTP ${res.status}: ${t.slice(0, 200)}`);
+  }
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
@@ -207,7 +214,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -217,7 +224,7 @@ Deno.serve(async (req: Request) => {
         claim_hold_by: claimHoldBy,
         updated_at: nowIso
       })
-    });
+    }), 'ovr_security_deposits');
 
     if (row.deposit_payment_intent_id) {
       await fetch(
@@ -265,7 +272,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -274,7 +281,7 @@ Deno.serve(async (req: Request) => {
         inspection_notes: claimHoldReason || null,
         updated_at: nowIso
       })
-    });
+    }), 'ovr_security_deposits');
 
     if (row.deposit_payment_intent_id) {
       await fetch(
@@ -322,7 +329,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Damage claim notes are required when retaining a security deposit.' }, 400, origin);
     }
 
-    await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -331,7 +338,7 @@ Deno.serve(async (req: Request) => {
         inspected_at: nowIso,
         updated_at: nowIso
       })
-    });
+    }), 'ovr_security_deposits');
 
     if (row.deposit_payment_intent_id) {
       await fetch(
@@ -476,11 +483,12 @@ Deno.serve(async (req: Request) => {
   const resolvedChargeId =
     typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
 
-  await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+  await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
     method: 'PATCH',
     headers: dbHeaders,
     body: JSON.stringify({
       deposit_status: nextStatus,
+      ...(nextStatus === 'refunded_full' ? { deposit_released_at: nowIso } : {}),
       claim_hold: nextClaimHold,
       deposit_charge_id: resolvedChargeId,
       deposit_refund_id: stripeRefund.id,
@@ -491,7 +499,7 @@ Deno.serve(async (req: Request) => {
       refunded_at: nowIso,
       updated_at: nowIso
     })
-  });
+  }), 'ovr_security_deposits');
 
   if (row.deposit_payment_intent_id) {
     await fetch(
@@ -501,6 +509,7 @@ Deno.serve(async (req: Request) => {
         headers: dbHeaders,
         body: JSON.stringify({
           deposit_status: nextStatus,
+          ...(nextStatus === 'refunded_full' ? { deposit_released_at: nowIso } : {}),
           claim_hold: nextClaimHold,
           deposit_charge_id: resolvedChargeId,
           deposit_refund_id: stripeRefund.id,

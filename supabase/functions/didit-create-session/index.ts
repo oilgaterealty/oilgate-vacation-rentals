@@ -42,7 +42,7 @@ function formatDepositAmountText(depositCents: number | null | undefined): strin
   const amt = cents % 100 === 0
     ? `${dollars.toLocaleString('en-US')}`
     : `${dollars.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  return `${amt} refundable security deposit`;
+  return `$${amt} refundable security deposit`;
 }
 
 async function sendVerificationSms(phoneE164: string, diditUrl: string, depositCents?: number | null) {
@@ -149,9 +149,16 @@ async function sendVerificationEmail(guestEmail: string, guestName: string, didi
         })
       });
       if (r.ok) return { sent: true, provider: 'resend' };
-    } catch { /* fall through */ }
+      const errBody = await r.text().catch(() => '');
+      console.error('[didit-create-session] Resend failed', { status: r.status, guestEmail, bookingRef, err: errBody.slice(0, 200) });
+      return { sent: false, provider: 'resend', error: 'resend_http_' + r.status };
+    } catch (err) {
+      console.error('[didit-create-session] Resend exception', { guestEmail, bookingRef, err: err instanceof Error ? err.message : String(err) });
+      return { sent: false, provider: 'resend', error: 'resend_exception' };
+    }
   }
-  return { sent: true, provider: 'didit_native' };
+  console.warn('[didit-create-session] Resend not configured or missing email', { hasKey: Boolean(resendKey), hasEmail: Boolean(guestEmail), bookingRef });
+  return { sent: false, provider: 'unconfigured' };
 }
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('origin');
@@ -304,7 +311,8 @@ Deno.serve(async (req: Request) => {
         })
       }).catch(() => {});
     }
-    return jsonResponse({ configured: false, status: 'pending_setup', smsStatus: phoneE164 ? 'queued_pending_didit_setup' : 'not_requested' }, 200, origin);
+    console.error('[didit-create-session] DIDIT_API_KEY or DIDIT_WORKFLOW_ID missing', { bookingRef });
+    return jsonResponse({ configured: false, status: 'pending_setup', error: 'ID verification provider is not configured.', smsStatus: phoneE164 ? 'queued_pending_didit_setup' : 'not_requested' }, 503, origin);
   }
 
   const cbUrl = returnUrl.includes('didit_return=')
@@ -337,7 +345,8 @@ Deno.serve(async (req: Request) => {
     if (!r.ok || !diditData.session_id || !diditData.url) {
       return jsonResponse({ configured: true, error: 'Unable to start verification session right now.', status: 'pending' }, 502, origin);
     }
-  } catch {
+  } catch (err) {
+    console.error('[didit-create-session] Didit session request failed', { bookingRef, err: err instanceof Error ? err.message : String(err) });
     return jsonResponse({ configured: true, error: 'Verification provider temporarily unreachable.', status: 'pending' }, 502, origin);
   }
 

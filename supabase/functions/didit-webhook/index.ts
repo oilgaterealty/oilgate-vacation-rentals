@@ -167,7 +167,7 @@ Deno.serve(async (req: Request) => {
   if (bookingRef) {
     await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}`, {
       method: 'PATCH', headers: dbHeaders,
-      body: JSON.stringify({ id_verification_status: mappedStatus, door_code_eligible: isApproved, didit_session_id: sessionId, updated_at: nowIso })
+      body: JSON.stringify({ id_verification_status: mappedStatus, ...(isApproved ? { id_verified: true } : {}), door_code_eligible: isApproved, didit_session_id: sessionId, updated_at: nowIso })
     }).catch(() => {});
   }
 

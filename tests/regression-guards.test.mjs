@@ -580,7 +580,7 @@ test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-on
   assert.ok(upJs.includes('data-up-verified-address') && upJs.includes('showStreetAddress: true') && upJs.includes('showStreetAddress: false'), 'street address must show ONLY on verified post-checkout screen');
   assert.ok(upJs.includes('id="up-redeem-rewards"') && upJs.includes('id="up-referral-code"') && upJs.includes('reqHeaders.Authorization'), 'checkout must wire rewards toggle, referral input, and Bearer auth');
   assert.ok(diHtml.includes('ovr_referral_code') && v5Js.includes('ovr_referral_code'), 'direct/index.html and v5.js must persist ?ref= into ovr_referral_code');
-  assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('ovr_loyalty_ledger') && cpi.includes('ovr_referrals'), 'create-payment-intent must redeem points and record booked referrals server-side');
+  const sw = fs.readFileSync(path.join(ROOT, 'supabase/functions/stripe-webhook/index.ts'), 'utf8'); assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('points_pending_deduction') && sw.includes('ovr_loyalty_ledger') && sw.includes('ovr_referrals'), 'create-payment-intent validates balance and stripe-webhook commits redemption/referral atomically');
   assert.equal(acctJs.includes('Tier:'), false, 'account.js must not show unapproved Tier: Member pill');
   assert.equal(acctJs.includes('depositCents || 10000'), false, 'account.js must not hardcode $100 deposit fallback');
   assert.ok(acctJs.includes('Oilgate ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');

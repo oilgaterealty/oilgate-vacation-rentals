@@ -117,7 +117,7 @@
       "policies": {
         "Payment Schedule": "100% of the total amount is due at time of reservation.Remaining balance: Due later",
         "Cancellation Policy": "All paid prepayments are non-refundable.",
-        "Security deposit": "A pre-authorization of 25% / €89 is held on 1 day(s) before arrival and voided on 5 day(s) after departure"
+        "Security deposit": "Refundable security deposit: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights), released after checkout inspection (bank posting times vary, typically up to 5-7 days)."
       },
       "photos": [
         {
@@ -336,7 +336,7 @@
         },
         {
           "question": "Is a security deposit required?",
-          "answer": "A pre-authorization of 25% / USD 100.00 is held on 1 day(s) before arrival and voided on 5 day(s) after departure"
+          "answer": "Refundable security deposit: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights), released after checkout inspection (bank posting times vary, typically up to 5-7 days)."
         }
       ],
       "missing": []
@@ -425,7 +425,7 @@
       "policies": {
         "Payment Schedule": "100% of the total amount is due at time of reservation.Remaining balance: Due later",
         "Cancellation Policy": "All paid prepayments are non-refundable.",
-        "Security deposit": "A pre-authorization of 25% / €89 is held on 1 day(s) before arrival and voided on 5 day(s) after departure"
+        "Security deposit": "Refundable security deposit: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights), released after checkout inspection (bank posting times vary, typically up to 5-7 days)."
       },
       "photos": [
         {
@@ -604,7 +604,7 @@
         },
         {
           "question": "Is a security deposit required?",
-          "answer": "A pre-authorization of 25% / USD 100.00 is held on 1 day(s) before arrival and voided on 5 day(s) after departure"
+          "answer": "Refundable security deposit: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights), released after checkout inspection (bank posting times vary, typically up to 5-7 days)."
         }
       ],
       "missing": []
@@ -615,7 +615,7 @@
       "sourceName": "Oilgate at Parkgate | 75-inch TV & Free Parking",
       "page": "oilgate-at-parkgate.html",
       "publicUrl": "https://oilgaterealty.com/en/oilgate-at-parkgate",
-      "description": "Completely renovated 3BR home in one of Akron’s best neighborhoods. Enjoy brand-new appliances, luxury bedding, blackout curtains, 75\" TV w/ free cable & PPV, fast Wi-Fi, smart lock entry, & peaceful vibes. Minutes from Akron's famous Swensons, Highland Square, downtown, Sand Run Metro Park and LeBron’s I Promise School. Features plush comforters, hotel-style linens, fans in every room, a luxe showerhead, deck, big yard, washer/dryer, on-site parking, and outdoor security cams for peace of mind.\n\nFor Vrbo reservations, a $100 security deposit is required to help cover damage to the property or theft of its contents. It is handled as a temporary authorization on the card used for booking, scheduled one day before check-in and subject to approval by your card issuer. The remaining authorization is scheduled for release five days after checkout. Your card issuer determines when released funds become available.",
+      "description": "Completely renovated 3BR home in one of Akron’s best neighborhoods. Enjoy brand-new appliances, luxury bedding, blackout curtains, 75\" TV w/ free cable & PPV, fast Wi-Fi, smart lock entry, & peaceful vibes. Minutes from Akron's famous Swensons, Highland Square, downtown, Sand Run Metro Park and LeBron’s I Promise School. Features plush comforters, hotel-style linens, fans in every room, a luxe showerhead, deck, big yard, washer/dryer, on-site parking, and outdoor security cams for peace of mind.\n\nFor direct and partner reservations, a refundable security deposit applies by stay length: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights). It is released after checkout inspection; bank posting times vary (typically up to 5-7 days).",
       "bedrooms": 3,
       "bathrooms": 1,
       "beds": 3,
@@ -694,7 +694,7 @@
       "policies": {
         "Payment Schedule": "100% of the total amount is due at time of reservation.Remaining balance: Due later",
         "Cancellation Policy": "All paid prepayments are non-refundable.",
-        "Security deposit": "A pre-authorization of 25% / €89 is held on 1 day(s) before arrival and voided on 5 day(s) after departure"
+        "Security deposit": "Refundable security deposit: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights), released after checkout inspection (bank posting times vary, typically up to 5-7 days)."
       },
       "photos": [
         {
@@ -841,7 +841,7 @@
         },
         {
           "question": "Is a security deposit required?",
-          "answer": "A pre-authorization of 25% / USD 100.00 is held on 1 day(s) before arrival and voided on 5 day(s) after departure"
+          "answer": "Refundable security deposit: $100 (1-6 nights), $500 (7-27 nights), or $1,000 (28+ nights), released after checkout inspection (bank posting times vary, typically up to 5-7 days)."
         }
       ],
       "missing": [],

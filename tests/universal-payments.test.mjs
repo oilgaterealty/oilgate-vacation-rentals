@@ -613,7 +613,7 @@ test('Option A schema, stay-tied auto-refund migration, Edge Functions, and cron
   assert.match(cronWf, /workflow_dispatch:/);
   assert.match(cronWf, /auto-refund-deposits/);
   assert.match(cronWf, /OVR_CRON_SECRET/);
-  assert.match(cronWf, /exit 0/);
+  assert.match(cronWf, /exit 1/);
 
   const refundFn = fs.readFileSync(path.join(ROOT, 'supabase/functions/refund-security-deposit/index.ts'), 'utf8');
   assert.match(refundFn, /OVR_ADMIN_REFUND_TOKEN/);

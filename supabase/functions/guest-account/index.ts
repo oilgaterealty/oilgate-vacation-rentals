@@ -208,8 +208,22 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  const bookingsFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(ogUser.email)})`;
-  const idVerifFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(ogUser.email)})`;
+  const escapedEmail = ogUser.email.replace(/([\\%_])/g, '\\$1');
+  const bookingsFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`;
+  const idVerifFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`;
+  // Backfill oilgate_user_id onto authenticated email-matched rows missing it
+  await Promise.all([
+    fetch(`${supabaseUrl}/rest/v1/ovr_bookings?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
+      method: 'PATCH',
+      headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+      body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
+    }).catch((e) => console.warn('[guest-account] booking user backfill failed:', e)),
+    fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
+      method: 'PATCH',
+      headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+      body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
+    }).catch((e) => console.warn('[guest-account] verif user backfill failed:', e))
+  ]);
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
     fetch(
@@ -324,7 +338,7 @@ Deno.serve(async (req: Request) => {
     const st = String(r.status || 'clicked').toLowerCase();
     if (st === 'clicked') refStats.clicked++;
     else if (st === 'booked') { refStats.booked++; refStats.friends_booked++; }
-    else if (st === 'completed') { refStats.completed++; refStats.friends_booked++; refStats.completed_awarded++; }
+    else if (st === 'completed') { refStats.completed++; refStats.friends_booked++; refStats.completed_awarded++; refStats.total_points_earned += Number(r.reward_points || 0); }
     else if (st === 'awarded') {
       refStats.awarded++;
       refStats.friends_booked++;

@@ -26,6 +26,7 @@ const PREVIEW_DATA = {
         unit_name: 'Oakdale / Unit 1',
         photo_url: '/v4-preview/photos/u1/hero.webp',
         address: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
+        property_address: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
         street_address: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
         check_in: '2027-01-08',
         check_out: '2027-01-10',
@@ -52,6 +53,7 @@ const PREVIEW_DATA = {
         unit_name: 'Oilgate at Parkgate',
         photo_url: '/v4-preview/photos/pg/hero.webp',
         address: '1535 Parkgate Ave, Akron, OH 44313',
+        property_address: '1535 Parkgate Ave, Akron, OH 44313',
         street_address: '1535 Parkgate Ave, Akron, OH 44313',
         check_in: '2026-10-16',
         check_out: '2026-10-18',
@@ -178,8 +180,9 @@ function renderStayCard(stay, isPast) {
     ? `<strong>Stay completed</strong> &middot; Check-in ${esc(stay.check_in_time || '3:00 PM')} / Check-out ${esc(stay.check_out_time || '11:00 AM')}`
     : `<strong>Check-in ${esc(stay.check_in_time || '3:00 PM')}</strong> &middot; Door code: ${esc(stay.door_code_status || 'Activates at 2:45 PM on check-in day')}`;
 
-  const streetAddr = stay.id_verified && stay.street_address
-    ? `<p class="acct-stay-addr" data-acct-stay-address><strong>Address:</strong> ${esc(stay.street_address)}</p>`
+  const resolvedStreetAddr = stay.property_address || stay.street_address || '';
+  const streetAddr = stay.id_verified && resolvedStreetAddr
+    ? `<p class="acct-stay-addr" data-acct-stay-address><strong>Address:</strong> ${esc(resolvedStreetAddr)}</p>`
     : '';
   return `
     <article class="acct-stay-card" data-stay-ref="${esc(stay.booking_ref)}">

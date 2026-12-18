@@ -24,8 +24,8 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           if [ -z "${SUPABASE_URL:-}" ] || [ -z "${OVR_CRON_SECRET:-}" ]; then
-            echo "Skipping auto-refund-deposits sweep: SUPABASE_URL and/or OVR_CRON_SECRET secrets are not configured yet."
-            exit 0
+            echo "ERROR: SUPABASE_URL and/or OVR_CRON_SECRET secrets are not configured."
+            exit 1
           fi
 
           ENDPOINT="${SUPABASE_URL%/}/functions/v1/auto-refund-deposits"

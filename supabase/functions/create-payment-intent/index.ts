@@ -1,4 +1,4 @@
-import { checkLodgifyAvailability } from '../_shared/lodgify.ts';
+import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -42,7 +42,7 @@ const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
     min_nights: 1,
     max_nights: 6,
     deposit_cents: 10000,
-    label: '1–6 nights',
+    label: '1-6 nights',
     description: '$100 refundable security deposit',
     policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
     release_window_days: 5,
@@ -53,7 +53,7 @@ const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
     min_nights: 7,
     max_nights: 27,
     deposit_cents: 50000,
-    label: '7–27 nights',
+    label: '7-27 nights',
     description: '$500 refundable security deposit',
     policy_summary: 'Refundable after checkout inspection as long as house rules are followed.',
     release_window_days: 5,
@@ -277,9 +277,10 @@ async function loadActiveDepositTiers(
         }
       }
     );
-    if (!res.ok) return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
+    if (!res.ok) { console.warn(`[create-payment-intent] deposit policy DB HTTP ${res.status}; using canonical fallback tiers`); return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' }; }
     const rows = await res.json().catch(() => []);
     if (!Array.isArray(rows) || rows.length === 0) {
+      console.warn('[create-payment-intent] deposit policy DB empty; using canonical fallback tiers');
       return { tiers: DEFAULT_DEPOSIT_POLICY_TIERS, source: 'fallback' };
     }
     const valid: DepositPolicyTier[] = rows
@@ -446,30 +447,9 @@ Deno.serve(async (req: Request) => {
       }
       nights = Math.round((endMs - startMs) / 86400000);
     }
-    if (body.depositAmountCents != null) {
-      depositAmountCents = Number(body.depositAmountCents);
-      if (
-        !Number.isInteger(depositAmountCents) ||
-        depositAmountCents < MIN_DEPOSIT_CENTS ||
-        depositAmountCents > MAX_DEPOSIT_CENTS
-      ) {
-        return jsonResponse(
-          { error: `Refundable security deposit must be between ${MIN_DEPOSIT_CENTS} and ${MAX_DEPOSIT_CENTS} cents.` },
-          400,
-          origin
-        );
-      }
-      depositRule = {
-        tier: 'explicit_override',
-        tierCode: 'explicit_override',
-        label: 'Custom deposit',
-        description: 'Custom refundable security deposit',
-        minNights: nights || 1,
-        maxNights: nights || null,
-        nights: nights || 1,
-        source: 'explicit_override'
-      };
-    } else if (nights >= 1 && nights <= 90) {
+    // SECURITY: Never accept arbitrary client depositAmountCents override;
+    // always derive refundable security deposit strictly from server DB tiers.
+    if (nights >= 1 && nights <= 90) {
       const calc = calculateSecurityDepositCents(nights, loadedTiers.tiers, loadedTiers.source);
       depositAmountCents = calc.depositAmountCents;
       depositRule = calc.depositRule;
@@ -502,6 +482,16 @@ Deno.serve(async (req: Request) => {
       Deno.env.get('LODGIFY_API_KEY') || ''
     );
     if (!liveAvail.available) {
+      if (liveAvail.degraded) {
+        return jsonResponse(
+          {
+            error: liveAvail.reason || 'Live calendar verification is temporarily unavailable. Please try again shortly.',
+            code: 'availability_unavailable'
+          },
+          503,
+          origin
+        );
+      }
       return jsonResponse(
         {
           error: liveAvail.reason || 'Selected dates are no longer available. Please choose different dates.',
@@ -523,9 +513,9 @@ Deno.serve(async (req: Request) => {
     totalCents = stayTotalWithTaxCents + depositAmountCents;
   }
 
-  const guestName = String(body.guestName || '').trim().slice(0, 120);
-  const guestEmail = String(body.guestEmail || '').trim().slice(0, 160);
-  const guestPhone = String(body.guestPhone || '').trim().slice(0, 40);
+  const guestName = normalizeGuestName(body.guestName);
+  const guestEmail = normalizeGuestEmail(body.guestEmail);
+  const guestPhone = cleanGuestPhone(body.guestPhone) || '';
   const saveCard = body.saveCard === true;
   const referralCode = normalizeReferralCode(body.referralCode ?? body.referral_code);
   const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
@@ -610,9 +600,13 @@ Deno.serve(async (req: Request) => {
   formParams.set('metadata[channel_source]', channelSource);
   formParams.set('metadata[deposit_amount_cents]', String(depositAmountCents));
   if (depositRule?.tierCode) formParams.set('metadata[deposit_tier]', depositRule.tierCode);
+  if (ogUser?.id) {
+    formParams.set('metadata[oilgate_user_id]', ogUser.id);
+  }
   if (pointsRedeemed > 0) {
     formParams.set('metadata[points_redeemed]', String(pointsRedeemed));
     formParams.set('metadata[points_discount_cents]', String(pointsDiscountCents));
+    formParams.set('metadata[points_pending_deduction]', 'true');
   }
   if (referralCode) formParams.set('metadata[referral_code]', referralCode);
   if (lodgifyReservationId) {
@@ -641,7 +635,7 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr3-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${depositAmountCents}-pts${pointsRedeemed}-${saveCard ? 'save' : 'once'}-${randomSuffix}`
+  const idempotencyKey = `ovr4-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}-${saveCard ? 'save' : 'once'}-${ogUser?.id ? ogUser.id.slice(0, 12) : (guestEmail ? guestEmail.replace(/[^a-z0-9]/g, '').slice(0, 12) : 'anon')}`
     .slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
@@ -723,57 +717,10 @@ Deno.serve(async (req: Request) => {
         if (Array.isArray(rows) && rows[0]?.id) createdBookingId = String(rows[0].id);
       }
 
+      // Loyalty point deduction & referral confirmation are committed atomically
+      // in stripe-webhook on payment_intent.succeeded (never before payment clears).
       if (pointsRedeemed > 0 && ogUser) {
-        await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
-          method: 'POST',
-          headers: dbHeaders,
-          body: JSON.stringify({
-            oilgate_user_id: ogUser.id,
-            booking_ref: bookingRef,
-            entry_type: 'redemption',
-            points_delta: -pointsRedeemed,
-            usd_value_cents: pointsDiscountCents,
-            status: 'redeemed',
-            note: `Redeemed ${pointsRedeemed.toLocaleString('en-US')} pts (${(pointsDiscountCents / 100).toFixed(2)}) toward ${prop.name}`
-          })
-        }).catch(() => undefined);
-
-        const nextBalance = Math.max(0, verifiedPointsBalance - pointsRedeemed);
-        await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}`, {
-          method: 'PATCH',
-          headers: dbHeaders,
-          body: JSON.stringify({ points_balance: nextBalance, updated_at: new Date().toISOString() })
-        }).catch(() => undefined);
-      }
-
-      if (referralCode) {
-        const refLookup = await fetch(
-          `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(referralCode)}&select=oilgate_user_id,guest_email,referral_code&limit=1`,
-          { headers: dbHeaders }
-        ).catch(() => null);
-        if (refLookup?.ok) {
-          const refRows = await refLookup.json().catch(() => []);
-          const referrer = Array.isArray(refRows) && refRows[0] ? refRows[0] : null;
-          const guestEffectiveEmail = (ogUser?.email || guestEmail || '').trim().toLowerCase();
-          const isSelfReferral = Boolean(referrer) && (
-            (ogUser?.id && String(referrer.oilgate_user_id) === ogUser.id) ||
-            (guestEffectiveEmail && String(referrer.guest_email || '').trim().toLowerCase() === guestEffectiveEmail)
-          );
-          if (referrer && !isSelfReferral) {
-            await fetch(`${supabaseUrl}/rest/v1/ovr_referrals?on_conflict=booking_ref`, {
-              method: 'POST',
-              headers: { ...dbHeaders, 'Prefer': 'resolution=merge-duplicates' },
-              body: JSON.stringify({
-                referrer_user_id: String(referrer.oilgate_user_id),
-                referral_code: String(referrer.referral_code),
-                referred_email: guestEffectiveEmail || null,
-                booking_ref: bookingRef,
-                status: 'booked',
-                reward_points: 50000
-              })
-            }).catch(() => undefined);
-          }
-        }
+        console.log(`[create-payment-intent] reserved ${pointsRedeemed} pts ($${(pointsDiscountCents / 100).toFixed(2)}) for ${bookingRef}; awaiting payment_intent.succeeded`);
       }
     }
 
