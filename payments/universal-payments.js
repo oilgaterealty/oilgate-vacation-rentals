@@ -8,6 +8,7 @@
 
 import {
   PROPERTIES,
+  formatUsd,
   DEFAULT_DEPOSIT_CENTS,
   DEFAULT_AUTO_REFUND_DELAY_HOURS,
   calculateStayQuote,
