@@ -1,0 +1,21 @@
+# Oilgate Stitch Loop Plug-and-Play PR Boundary Guardrails
+# Default ownership and protected sensitive paths route to LaVante Lewis (@oilgaterealty)
+
+* @oilgaterealty
+
+# Protected control plane, admin, auth, finance, payments, secrets, migrations, and CI paths
+/oilgate-admin/ @oilgaterealty
+**/oilgate-admin/** @oilgaterealty
+**/admin/** @oilgaterealty
+**/auth/** @oilgaterealty
+**/sso/** @oilgaterealty
+**/finance/** @oilgaterealty
+**/billing/** @oilgaterealty
+**/stripe/** @oilgaterealty
+**/payment*/** @oilgaterealty
+**/payout*/** @oilgaterealty
+**/checkout/** @oilgaterealty
+**/tax*/** @oilgaterealty
+**/secrets/** @oilgaterealty
+**/supabase/migrations/** @oilgaterealty
+/.github/** @oilgaterealty
