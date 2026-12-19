@@ -635,7 +635,7 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr4-${checkoutMode}-${propertyId}-${lodgifyReservationId || `${arrival}-${departure}-${guests}`}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}-${saveCard ? 'save' : 'once'}-${ogUser?.id ? ogUser.id.slice(0, 12) : (guestEmail ? guestEmail.replace(/[^a-z0-9]/g, '').slice(0, 12) : 'anon')}`
+  const idempotencyKey = `ovr4-${bookingRef}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`;
     .slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {

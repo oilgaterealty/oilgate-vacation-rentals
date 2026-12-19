@@ -35,6 +35,12 @@ function formatWholeOrUsd(cents) {
   return cents % 100 === 0 ? '$' + dollars.toLocaleString('en-US') : formatUsd(cents);
 }
 
+function sanitizeUserError(err, fallback = 'Something went wrong. Please try again.') {
+  const raw = String((err && (err.message || err)) || '').trim();
+  if (!raw || /stack|TypeError|ReferenceError|SyntaxError|fetch failed|NetworkError/i.test(raw)) return fallback;
+  return raw.slice(0, 220);
+}
+
 function normalizeGuestName(raw) {
   const collapsed = String(raw || '').trim().replace(/\s+/g, ' ');
   if (!collapsed) return '';
@@ -782,6 +788,7 @@ export async function mountUniversalCheckout({
     const hasDep = stay.depositCents !== null && stay.depositCents !== undefined;
     const depAmt = depCents > 0 ? (depCents % 100 === 0 ? '$' + (depCents / 100).toLocaleString('en-US') : formatUsd(depCents)) : '$0';
     const depNote = hasDep ? (depCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)') : '';
+    const guestLine = model.guestName ? '<div><dt>Guest</dt><dd>' + escapeHtml(normalizeGuestName(model.guestName)) + '</dd></div>' : '';
     const totalLine = showTotal && stay.totalDisplay
       ? '<div><dt>Total paid</dt><dd>' + escapeHtml(stay.totalDisplay) + (depNote ? ' <span class="up-conf-sub">' + escapeHtml(depNote) + '</span>' : '') + '</dd></div>' : '';
     const addrLine = showStreetAddress && stay.streetAddress
@@ -790,7 +797,7 @@ export async function mountUniversalCheckout({
       '<div><dt>Home</dt><dd>' + escapeHtml(stay.propertyName) + '</dd></div>' +
       addrLine +
       '<div><dt>Dates</dt><dd>' + datesLine + '</dd></div>' +
-      '<div><dt>Guests</dt><dd>' + guestsLine + '</dd></div>' + totalLine + '</dl></div>';
+      '<div><dt>Guests</dt><dd>' + guestsLine + '</dd></div>' + guestLine + totalLine + '</dl></div>';
   }
 
   function renderCheckinGrid(stay = null) {
@@ -900,7 +907,8 @@ export async function mountUniversalCheckout({
         totalCents: b.totalCents ?? saved.totalCents ?? null,
         totalDisplay: Number.isFinite(Number(b.totalCents)) && Number(b.totalCents) > 0 ? formatUsd(Number(b.totalCents)) : (saved.totalDisplay || ''),
         depositCents: b.depositCents ?? saved.depositCents ?? 0,
-        depositStatus: b.depositStatus || saved.depositStatus || '',
+        guestName: normalizeGuestName(b.guestName || saved.guestName || ''),
+          depositStatus: b.depositStatus || saved.depositStatus || '',
         lodgifyBookingId: b.lodgifyBookingId || saved.lodgifyBookingId || ''
       } : {};
       if (b) {
