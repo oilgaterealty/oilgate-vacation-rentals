@@ -14,7 +14,7 @@
     "autoRefundDelayHours": 48,
     "releaseWindowDays": 5,
     "policyTiersEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent?tiers=1",
-    "refundWindowNote": "Refundable security deposit ($100 for 1–6 nights, $500 for 7–27 nights, $1,000 for 28+ nights) is released after checkout inspection as long as house rules are followed (bank posting times vary, typically up to 7 days).",
+    "refundWindowNote": "Refundable security deposit ($100 for 1–6 nights, $500 for 7–27 nights, $1,000 for 28+ nights) is released after checkout inspection as long as house rules are followed (typically 7–10 business days depending on your bank).",
     "tiers": [
       {
         "tier_code": "short_stay",

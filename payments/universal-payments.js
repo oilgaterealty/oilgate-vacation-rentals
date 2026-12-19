@@ -27,7 +27,7 @@ let stripeScriptPromise = null;
 let paypalScriptPromise = null;
 
 const DEPOSIT_POLICY_FALLBACK_NOTE =
-  'Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) is released after checkout inspection (bank posting times vary, typically up to 7 days).';
+  'Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) is released after checkout inspection (typically 7–10 business days depending on your bank).';
 
 function formatWholeOrUsd(cents) {
   if (!Number.isInteger(cents) || cents <= 0) return '$0';
@@ -55,7 +55,7 @@ function normalizeGuestName(raw) {
 function formatDepositPolicyNote(depositCents, depositRule) {
   const amt = formatWholeOrUsd(depositCents);
   const label = depositRule?.label && depositRule?.tier !== 'override' ? ` (${depositRule.label})` : '';
-  return `Refundable ${amt} security deposit${label} is released after checkout inspection (bank posting times vary, typically up to 7 days).`;
+  return `Refundable ${amt} security deposit${label} is released after checkout inspection (typically 7–10 business days depending on your bank).`;
 }
 
 function formatDepositRowLabel(depositRule) {

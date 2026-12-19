@@ -308,7 +308,7 @@ test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" meta
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   assert.ok(
-    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (bank posting times vary, typically up to 7 days).'),
+    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (typically 7–10 business days depending on your bank).'),
     'universal-payments.js must include the dynamic honest deposit policy note'
   );
   for (const [label, body] of [['direct/checkout.html',
