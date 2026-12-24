@@ -1,0 +1,36 @@
+name: Oilgate Security Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Weekly Monday 6:00 AM Arizona (MST, UTC-7 = 13:00 UTC)
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run static security checks
+        run: node .github/scripts/oilgate-security-gate-check.mjs
+      - name: Run payments, money-hardening & path-guard unit tests
+        run: node --test tests/money-hardening.test.mjs tests/universal-payments.test.mjs .github/scripts/stitch-loop-path-guard.test.mjs
+      - name: Secret scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

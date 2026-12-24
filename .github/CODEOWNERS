@@ -1,21 +1,140 @@
-# Oilgate Stitch Loop Plug-and-Play PR Boundary Guardrails
-# Default ownership and protected sensitive paths route to LaVante Lewis (@oilgaterealty)
+# Oilgate Stitch Loop Protected Path Boundary Guardrails
+# Default ownership and all protected sensitive paths route to LaVante Lewis (@oilgaterealty).
+# Mirrors .github/scripts/stitch-loop-path-guard.mjs (enforced via pull_request_target).
 
 * @oilgaterealty
 
-# Protected control plane, admin, auth, finance, payments, secrets, migrations, and CI paths
+# CI, workflow, security config, and governance files
+/.github/** @oilgaterealty
+/STITCH_CONTEXT.md @oilgaterealty
+/DESIGN.md @oilgaterealty
+/AGENTS.md @oilgaterealty
+/CLAUDE.md @oilgaterealty
+/factory.yaml @oilgaterealty
+**/.gitleaksignore @oilgaterealty
+**/.gitleaks.toml @oilgaterealty
+
+# Admin, Ops, and HomeLab control planes
 /oilgate-admin/ @oilgaterealty
 **/oilgate-admin/** @oilgaterealty
+**/_admin* @oilgaterealty
 **/admin/** @oilgaterealty
+**/ops/** @oilgaterealty
+**/homelab/** @oilgaterealty
+**/Ops*.ts @oilgaterealty
+**/Ops*.tsx @oilgaterealty
+**/Ops*.js @oilgaterealty
+**/Ops*.mjs @oilgaterealty
+
+# Auth, login, sign-in, session, SSO, OAuth, Oilgate ID, account, and Didit identity
 **/auth/** @oilgaterealty
+**/login/** @oilgaterealty
+**/sign-in/** @oilgaterealty
+**/signin/** @oilgaterealty
+**/sign-up/** @oilgaterealty
+**/logout/** @oilgaterealty
+**/session/** @oilgaterealty
 **/sso/** @oilgaterealty
+**/oauth/** @oilgaterealty
+**/og-id/** @oilgaterealty
+**/oilgate-id/** @oilgaterealty
+**/*login* @oilgaterealty
+**/*signin* @oilgaterealty
+**/*sign-in* @oilgaterealty
+**/*session* @oilgaterealty
+**/*oilgate-id* @oilgaterealty
+**/*og-id* @oilgaterealty
+**/*account* @oilgaterealty
+**/didit* @oilgaterealty
+
+# Money, finance, payments, payouts, checkout, booking, deposits, refunds, tax, and reconciliation
 **/finance/** @oilgaterealty
+**/financing/** @oilgaterealty
 **/billing/** @oilgaterealty
 **/stripe/** @oilgaterealty
+**/paypal/** @oilgaterealty
+**/venmo/** @oilgaterealty
+**/plaid/** @oilgaterealty
 **/payment*/** @oilgaterealty
 **/payout*/** @oilgaterealty
 **/checkout/** @oilgaterealty
+**/booking*/** @oilgaterealty
+**/direct/** @oilgaterealty
+**/deposit*/** @oilgaterealty
+**/refund*/** @oilgaterealty
+**/invoice*/** @oilgaterealty
+**/ledger*/** @oilgaterealty
+**/reconciliation/** @oilgaterealty
 **/tax*/** @oilgaterealty
+**/*lodgify* @oilgaterealty
+**/data/prices.json @oilgaterealty
+**/v5-preview/assets/pepper-booking.js @oilgaterealty
+
+# Secrets, env files, keys, security, RLS, webhooks, and health
+**/.env* @oilgaterealty
+**/.dev.vars* @oilgaterealty
 **/secrets/** @oilgaterealty
-**/supabase/migrations/** @oilgaterealty
-/.github/** @oilgaterealty
+**/security/** @oilgaterealty
+**/rls/** @oilgaterealty
+**/keys/** @oilgaterealty
+**/health/** @oilgaterealty
+**/*oilgate-keys* @oilgaterealty
+**/*rls* @oilgaterealty
+**/*webhook* @oilgaterealty
+
+# Database, Supabase, Drizzle, and SQL migrations
+**/supabase/** @oilgaterealty
+**/drizzle/** @oilgaterealty
+/drizzle.config.* @oilgaterealty
+**/*.sql @oilgaterealty
+**/*supabase* @oilgaterealty
+
+# Server, API, workers, backend functions, and telemetry
+**/api/** @oilgaterealty
+**/server/** @oilgaterealty
+**/workers/** @oilgaterealty
+**/worker/** @oilgaterealty
+/src/server.ts @oilgaterealty
+/node-server.mjs @oilgaterealty
+**/*.server.* @oilgaterealty
+**/*-server.* @oilgaterealty
+**/*.functions.* @oilgaterealty
+**/*Api.ts @oilgaterealty
+**/*Api.tsx @oilgaterealty
+**/*Api.js @oilgaterealty
+**/*Api.mjs @oilgaterealty
+**/oilgate-telemetry.js @oilgaterealty
+
+# Build, deploy, dependencies, lockfiles, configs, and root app shell
+**/package.json @oilgaterealty
+**/package-lock.json @oilgaterealty
+**/npm-shrinkwrap.json @oilgaterealty
+**/yarn.lock @oilgaterealty
+**/pnpm-lock.yaml @oilgaterealty
+**/bun.lock* @oilgaterealty
+**/bunfig.toml @oilgaterealty
+**/deno.json* @oilgaterealty
+**/deno.lock @oilgaterealty
+**/wrangler.* @oilgaterealty
+**/Dockerfile* @oilgaterealty
+**/.dockerignore @oilgaterealty
+**/docker/** @oilgaterealty
+**/docker-compose*.yml @oilgaterealty
+**/docker-compose*.yaml @oilgaterealty
+**/CNAME @oilgaterealty
+**/_headers @oilgaterealty
+**/_redirects @oilgaterealty
+**/sw.js @oilgaterealty
+**/netlify.toml @oilgaterealty
+**/vercel.json @oilgaterealty
+**/vite*.config.* @oilgaterealty
+**/vitest.config.* @oilgaterealty
+**/tsconfig*.json @oilgaterealty
+**/eslint.config.* @oilgaterealty
+**/.oxlintrc.json @oilgaterealty
+**/playwright*.config.* @oilgaterealty
+/index.html @oilgaterealty
+/src/routes/__root.tsx @oilgaterealty
+/src/main.tsx @oilgaterealty
+/src/router.tsx @oilgaterealty
+/scripts/** @oilgaterealty
