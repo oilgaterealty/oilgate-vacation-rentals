@@ -20,7 +20,7 @@ import {
   cleanGuestPhone,
   type OvrBookingRow
 } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
 import { readOp, transitionOp } from '../_shared/op-journal.ts';
 import { finalizePointsRedemption, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
@@ -264,13 +264,14 @@ async function upsertDepositRow(opts: {
   dbStripeMode: 'test' | 'live';
   orderId: string;
   captureId: string | null;
+  autoRefundDelayHours?: number;
   nowIso: string;
   fetchImpl: typeof fetch;
 }): Promise<boolean> {
   const {
     supabaseUrl, dbHeaders, depositRef, bookingId, bookingRef, propertyId, channelSource,
     lodgifyReservationId, arrival, departure, guestName, guestEmail, guestPhone,
-    depositAmountCents, dbStripeMode, orderId, captureId, nowIso, fetchImpl
+    depositAmountCents, dbStripeMode, orderId, captureId, autoRefundDelayHours = 48, nowIso, fetchImpl
   } = opts;
   const orderKey = `paypal-order:${orderId}`;
   const checkRes = await fetchImpl(
@@ -321,7 +322,7 @@ async function upsertDepositRow(opts: {
       departure,
       checkin_date: arrival || null,
       checkout_date: departure,
-      auto_refund_at: computeAutoRefundAt(departure),
+      auto_refund_at: computeAutoRefundAt(departure, autoRefundDelayHours),
       claim_hold: false,
       guest_name: guestName,
       guest_email: guestEmail || 'pending@example.invalid',
@@ -404,6 +405,7 @@ export async function handlePaypalCaptureOrder(
   const paypalClientSecret = getEnv('PAYPAL_CLIENT_SECRET') || '';
   const paypalApiBase = getEnv('PAYPAL_API_BASE') || 'https://api-m.paypal.com';
   const signingSecret = getEnv('OVR_ORDER_SIGNING_SECRET') || paypalClientSecret;
+  const autoRefundDelayHours = resolveServerAutoRefundDelayHours(getEnv('OVR_AUTO_REFUND_DELAY_HOURS'));
   const paypalMode = paypalApiBase.toLowerCase().includes('sandbox') ? 'sandbox' : 'live';
   const dbStripeMode: 'test' | 'live' = paypalMode === 'live' ? 'live' : 'test';
 
@@ -484,6 +486,7 @@ export async function handlePaypalCaptureOrder(
               dbStripeMode,
               orderId,
               captureId: existingCap,
+              autoRefundDelayHours,
               nowIso,
               fetchImpl
             });
@@ -656,7 +659,13 @@ export async function handlePaypalCaptureOrder(
     }
   } else {
     // Full pre-capture validation (past date, guests, deposit tiers, HMAC, availability, live Lodgify price)
-    if (checkoutMode !== 'security_deposit_only') {
+    if (checkoutMode === 'security_deposit_only') {
+      const depDates = validateDepositOnlyDates({ arrival, departure, now });
+      if (!depDates.ok) {
+        return jsonResponse({ error: depDates.error, code: depDates.code }, depDates.status, origin);
+      }
+      if (depDates.nights !== null) nights = depDates.nights;
+    } else {
       const valid = validateStayParams({ propertyId, arrival, departure, guests, now });
       if (!valid.ok) {
         return jsonResponse({ error: valid.error, code: valid.code }, valid.status, origin);
@@ -942,6 +951,7 @@ export async function handlePaypalCaptureOrder(
           dbStripeMode,
           orderId,
           captureId,
+          autoRefundDelayHours,
           nowIso,
           fetchImpl
         });
@@ -1044,7 +1054,7 @@ export async function handlePaypalCaptureOrder(
         deposit_cents: expectedDepositCents,
         deposit_status: expectedDepositCents > 0 ? 'collected' : 'none',
         deposit_charge_id: `paypal:${captureId}`,
-        auto_refund_at: expectedDepositCents > 0 ? computeAutoRefundAt(departure) : null,
+        auto_refund_at: expectedDepositCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null,
         total_cents: capturedCents,
         currency: 'usd',
         stripe_mode: dbStripeMode,
@@ -1112,6 +1122,7 @@ export async function handlePaypalCaptureOrder(
         dbStripeMode,
         orderId,
         captureId,
+        autoRefundDelayHours,
         nowIso,
         fetchImpl
       });

@@ -263,14 +263,18 @@ test('Matrix edge cases: past, taken, >6 guests, >30 nights, >90 nights, Lodgify
   assert.equal(j45.depositAmountCents, 100000);
   assert.equal(j45.totalCents, 428331);
 
-  // >90 nights explicit: stay refused (400), deposit-only 95n gets $1,000 monthly_stay tier
+  // >90 nights explicit: stay and deposit-only refused (400 invalid_nights, Round 5A Item 13);
+  // 30n deposit-only gets $1,000 monthly_stay tier
   const dep95 = addDaysIso('2027-02-01', 95);
   const r95Stay = await handleStayQuote(new Request(`https://fake.local/sq?propertyId=603326&arrival=2027-02-01&departure=${dep95}&guests=2`), { env, now, fetchImpl: okFetch });
   assert.equal(r95Stay.status, 400);
   const r95Dep = await handleStayQuote(new Request(`https://fake.local/sq?mode=security_deposit_only&propertyId=603326&arrival=2027-02-01&departure=${dep95}`), { env, now, fetchImpl: okFetch });
-  assert.equal(r95Dep.status, 200);
-  const j95Dep = await r95Dep.json();
-  assert.equal(j95Dep.depositAmountCents, 100000);
+  assert.equal(r95Dep.status, 400);
+  assert.equal((await r95Dep.json()).code, 'invalid_nights');
+  const dep30 = addDaysIso('2027-02-01', 30);
+  const r30Dep = await handleStayQuote(new Request(`https://fake.local/sq?mode=security_deposit_only&propertyId=603326&arrival=2027-02-01&departure=${dep30}`), { env, now, fetchImpl: okFetch });
+  assert.equal(r30Dep.status, 200);
+  assert.equal((await r30Dep.json()).depositAmountCents, 100000);
 
   // Lodgify unreachable -> fails closed (5xx), zero price returned
   const rDown = await handleStayQuote(new Request('https://fake.local/sq?propertyId=603326&arrival=2027-02-01&departure=2027-02-04&guests=2'), { env, now, fetchImpl: downFetch });

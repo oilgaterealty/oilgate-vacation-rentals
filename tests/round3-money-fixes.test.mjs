@@ -723,15 +723,21 @@ test('Finding 7a: stay-quote serves security_deposit_only with missing arrival, 
   assert.equal(r10.status, 200);
   assert.equal((await r10.json()).depositAmountCents, 50000);
 
-  // 95 nights (>90) -> monthly_stay ($1,000), NOT collapsed to 1 night ($100)
+  // >90 nights (95 nights) -> refused under Round 5A Item 13 (400 invalid_nights); 30 nights -> monthly_stay ($1,000)
   const r95 = await handleStayQuote(
     new Request('https://fake.local/stay-quote?mode=security_deposit_only&propertyId=603326&arrival=2027-02-01&departure=2027-05-07'),
     { env, now, fetchImpl, bypassRateLimit: true }
   );
-  assert.equal(r95.status, 200);
-  const j95 = await r95.json();
-  assert.equal(j95.nights, 95);
-  assert.equal(j95.depositAmountCents, 100000);
+  assert.equal(r95.status, 400);
+  assert.equal((await r95.json()).code, 'invalid_nights');
+  const r30 = await handleStayQuote(
+    new Request('https://fake.local/stay-quote?mode=security_deposit_only&propertyId=603326&arrival=2027-02-01&departure=2027-03-03'),
+    { env, now, fetchImpl, bypassRateLimit: true }
+  );
+  assert.equal(r30.status, 200);
+  const j30 = await r30.json();
+  assert.equal(j30.nights, 30);
+  assert.equal(j30.depositAmountCents, 100000);
 });
 
 test('Finding 7b: deposit-only refuses missing or 1-cent-off expectedTotalCents on card and PayPal, and handles >90 nights explicitly', async () => {
@@ -785,7 +791,8 @@ test('Finding 7b: deposit-only refuses missing or 1-cent-off expectedTotalCents 
   assert.equal(stripeCreates, 0);
   assert.equal(paypalCreates, 0);
 
-  // >90 nights deposit-only (95 nights) charges $1,000, NOT $100
+  // >90 nights deposit-only (95 nights) refused under Round 5A Item 13 (400 invalid_nights);
+  // 30 nights deposit-only rejects $100 with 409 (real tier is $1,000)
   const rCard95 = await handleCreatePaymentIntent(
     new Request('https://fake.local/cpi', {
       method: 'POST',
@@ -804,7 +811,26 @@ test('Finding 7b: deposit-only refuses missing or 1-cent-off expectedTotalCents 
     }),
     { env, now, fetchImpl }
   );
-  assert.equal(rCard95.status, 409, '95-night deposit-only must reject $100 (real tier is $1,000)');
+  assert.equal(rCard95.status, 400, '95-night deposit-only must be refused (max 90 nights)');
+  const rCard30 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'security_deposit_only',
+        propertyId: '603326',
+        channelSource: 'airbnb',
+        lodgifyReservationId: 'RES-30',
+        arrival: '2027-02-01',
+        departure: '2027-03-03',
+        expectedTotalCents: 10000,
+        guestName: 'Pat Guest',
+        guestEmail: 'pat@example.invalid'
+      })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rCard30.status, 409, '30-night deposit-only must reject $100 (real tier is $1,000)');
 });
 
 // ============================================================

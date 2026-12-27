@@ -10,7 +10,66 @@ export const MIN_NIGHTS = 1;
 export const MAX_NIGHTS = 90;
 export const MIN_GUESTS = 1;
 export const MAX_GUESTS = 6;
+export const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
+export const MAX_AUTO_REFUND_DELAY_HOURS = 336;
 export const PRICE_UNAVAILABLE_MESSAGE = "We can't load your price right now. Please try again.";
+
+export function resolveServerAutoRefundDelayHours(envRaw: string | undefined): number {
+  const parsed = Number(envRaw || String(DEFAULT_AUTO_REFUND_DELAY_HOURS));
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_AUTO_REFUND_DELAY_HOURS) {
+    return parsed;
+  }
+  return DEFAULT_AUTO_REFUND_DELAY_HOURS;
+}
+
+export function validateDepositOnlyDates(params: {
+  arrival: unknown;
+  departure: unknown;
+  now?: Date;
+}): { ok: true; arrival: string; departure: string; nights: number | null } | StayParamsValidationErr {
+  const arrival = String(params.arrival ?? '').trim().slice(0, 10);
+  const departure = String(params.departure ?? '').trim().slice(0, 10);
+  const endMs = parseIsoUtc(departure);
+  if (endMs === null) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_dates',
+      error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.'
+    };
+  }
+  const todayAkron = getAkronTodayIso(params.now);
+  if (departure < todayAkron) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'past_checkout_date',
+      error: 'Check-out date cannot be in the past.'
+    };
+  }
+  if (!arrival) {
+    return { ok: true, arrival: '', departure, nights: null };
+  }
+  const startMs = parseIsoUtc(arrival);
+  if (startMs === null || endMs <= startMs) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_dates',
+      error: 'If provided, check-out date must be after check-in date.'
+    };
+  }
+  const nights = Math.round((endMs - startMs) / 86400000);
+  if (nights > MAX_NIGHTS) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_nights',
+      error: `Stay length must be between ${MIN_NIGHTS} and ${MAX_NIGHTS} nights.`
+    };
+  }
+  return { ok: true, arrival, departure, nights };
+}
 
 export function getAkronTodayIso(now: Date = new Date()): string {
   const safeNow = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();

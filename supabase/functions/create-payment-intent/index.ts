@@ -1,5 +1,5 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
@@ -319,21 +319,6 @@ function calculateSecurityDepositCents(
   };
 }
 
-function resolveAutoRefundDelayHours(requested: unknown, envRaw: string | undefined): number {
-  const envDefaultRaw = Number(envRaw || String(DEFAULT_AUTO_REFUND_DELAY_HOURS));
-  const envDefault =
-    Number.isInteger(envDefaultRaw) && envDefaultRaw >= 1 && envDefaultRaw <= MAX_AUTO_REFUND_DELAY_HOURS
-      ? envDefaultRaw
-      : DEFAULT_AUTO_REFUND_DELAY_HOURS;
-
-  if (requested == null || requested === '') return envDefault;
-  const parsed = Number(requested);
-  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_AUTO_REFUND_DELAY_HOURS) {
-    return parsed;
-  }
-  return envDefault;
-}
-
 function computeAutoRefundAt(checkoutDate: string, delayHours: number): string | null {
   const checkoutMs = parseIsoUtc(checkoutDate);
   if (checkoutMs === null) return null;
@@ -423,8 +408,8 @@ export async function handleCreatePaymentIntent(
 
   const arrival = String(body.checkinDate || body.checkin_date || body.arrival || '').trim();
   const departure = String(body.checkoutDate || body.checkout_date || body.departure || '').trim();
-  const autoRefundDelayHours = resolveAutoRefundDelayHours(
-    body.autoRefundDelayHours ?? body.auto_refund_delay_hours,
+  // Server-only auto-refund delay; browser autoRefundDelayHours is always ignored (Item 13).
+  const autoRefundDelayHours = resolveServerAutoRefundDelayHours(
     getEnv('OVR_AUTO_REFUND_DELAY_HOURS')
   );
   const supabaseUrl = getEnv('SUPABASE_URL') || '';
@@ -447,24 +432,15 @@ export async function handleCreatePaymentIntent(
   let totalCents = 0;
 
   if (checkoutMode === 'security_deposit_only') {
-    const endMs = parseIsoUtc(departure);
-    if (!endMs) {
-      return jsonResponse({ error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.' }, 400, origin);
+    const depDates = validateDepositOnlyDates({ arrival, departure, now });
+    if (!depDates.ok) {
+      return jsonResponse({ error: depDates.error, code: depDates.code }, depDates.status, origin);
     }
-    if (arrival) {
-      const startMs = parseIsoUtc(arrival);
-      if (!startMs || endMs <= startMs) {
-        return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
-      }
-      nights = Math.round((endMs - startMs) / 86400000);
-      if (nights > 3650) {
-        return jsonResponse({ error: 'Stay length is out of supported range.' }, 400, origin);
-      }
-    }
+    if (depDates.nights !== null) nights = depDates.nights;
     // SECURITY: Never accept arbitrary client depositAmountCents override;
     // always derive refundable security deposit strictly from server DB tiers.
-    // Missing arrival maps to the first tier; supplied >90 nights maps to the real 28+ monthly tier.
-    const tierNights = arrival ? nights : 1;
+    // Missing arrival maps to the first tier; supplied 28-90 nights maps to the monthly tier.
+    const tierNights = depDates.arrival ? nights : 1;
     const calc = calculateSecurityDepositCents(tierNights, loadedTiers.tiers, loadedTiers.source);
     depositAmountCents = calc.depositAmountCents;
     depositRule = calc.depositRule;

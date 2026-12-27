@@ -3,7 +3,7 @@
 // Zero secrets in responses; light per-IP rate limit and NO success cache (Cache-Control: no-store).
 
 import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -187,21 +187,11 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     if (!LODGIFY_ROOM_TYPES[cleanProp]) {
       return jsonResponse({ ok: false, code: 'invalid_property', error: 'Unsupported property ID.' }, 400, origin);
     }
-    const endMs = parseIsoUtc(departure);
-    if (!endMs) {
-      return jsonResponse({ ok: false, code: 'invalid_dates', error: 'A valid check-out date (YYYY-MM-DD) is required.' }, 400, origin);
+    const depDates = validateDepositOnlyDates({ arrival, departure, now });
+    if (!depDates.ok) {
+      return jsonResponse({ ok: false, code: depDates.code, error: depDates.error }, depDates.status, origin);
     }
-    let depNights: number | null = null;
-    if (arrival) {
-      const startMs = parseIsoUtc(arrival);
-      if (!startMs || endMs <= startMs) {
-        return jsonResponse({ ok: false, code: 'invalid_dates', error: 'Check-out date must be after check-in date.' }, 400, origin);
-      }
-      depNights = Math.round((endMs - startMs) / 86400000);
-      if (depNights > 3650) {
-        return jsonResponse({ ok: false, code: 'invalid_dates', error: 'Stay length is out of supported range.' }, 400, origin);
-      }
-    }
+    const depNights = depDates.nights;
     const loaded = await loadDepositTiers(getEnv('SUPABASE_URL') || '', getEnv('SUPABASE_SERVICE_ROLE_KEY') || '', fetchImpl);
     const tierNights = depNights === null ? 1 : depNights;
     const dep = calcDeposit(tierNights, loaded.tiers, loaded.source);

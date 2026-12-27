@@ -5,7 +5,7 @@
 // into a signed HMAC custom_id verified before capture in paypal-capture-order.
 
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
 import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
@@ -224,22 +224,14 @@ export async function handlePaypalCreateOrder(
   let depositRule = null;
   let totalCents = 0;
 
+  const autoRefundDelayHours = resolveServerAutoRefundDelayHours(getEnv('OVR_AUTO_REFUND_DELAY_HOURS'));
   if (checkoutMode === 'security_deposit_only') {
-    const endMs = parseIsoUtc(departure);
-    if (!endMs) {
-      return jsonResponse({ error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.' }, 400, origin);
+    const depDates = validateDepositOnlyDates({ arrival, departure, now });
+    if (!depDates.ok) {
+      return jsonResponse({ error: depDates.error, code: depDates.code }, depDates.status, origin);
     }
-    if (arrival) {
-      const startMs = parseIsoUtc(arrival);
-      if (!startMs || endMs <= startMs) {
-        return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
-      }
-      nights = Math.round((endMs - startMs) / 86400000);
-      if (nights > 3650) {
-        return jsonResponse({ error: 'Stay length is out of supported range.' }, 400, origin);
-      }
-    }
-    const tierNights = arrival ? nights : 1;
+    if (depDates.nights !== null) nights = depDates.nights;
+    const tierNights = depDates.arrival ? nights : 1;
     const dep = calcDeposit(tierNights, loadedTiers.tiers, loadedTiers.source);
     depositAmountCents = dep.depositAmountCents;
     depositRule = dep.depositRule;
@@ -618,7 +610,7 @@ export async function handlePaypalCreateOrder(
   let createdBookingId: string | null = null;
   if (checkoutMode !== 'security_deposit_only') {
     const depAutoRefundAt = depositAmountCents > 0
-      ? new Date(Date.parse(`${departure}T16:00:00Z`) + 48 * 3600000).toISOString()
+      ? new Date(Date.parse(`${departure}T16:00:00Z`) + autoRefundDelayHours * 3600000).toISOString()
       : null;
     const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
       method: 'POST',
@@ -701,7 +693,7 @@ export async function handlePaypalCreateOrder(
   }
 
   if (depositAmountCents > 0) {
-    const depAutoRefundAt = new Date(Date.parse(`${departure}T16:00:00Z`) + 48 * 3600000).toISOString();
+    const depAutoRefundAt = new Date(Date.parse(`${departure}T16:00:00Z`) + autoRefundDelayHours * 3600000).toISOString();
     const dRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
       method: 'POST',
       headers: { ...dbHeaders, Prefer: 'return=representation,resolution=ignore-duplicates' },
