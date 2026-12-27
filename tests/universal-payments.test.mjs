@@ -91,10 +91,12 @@ test('calculateDepositQuote validates standalone Lodgify/OTA deposit stays and b
   assert.equal(ok.captureMethod, 'automatic');
   assert.equal(ok.nights, 36);
   assert.equal(ok.cleaningFeeCents, 0);
-  assert.equal(ok.depositAmountCents, 15000);
-  assert.equal(ok.totalCents, 15000);
-  assert.equal(ok.formatted.securityDeposit, '$150.00');
-  assert.equal(ok.formatted.total, '$150.00');
+  // Explicit depositAmountCents override is ignored; 36 nights maps to $1,000 monthly tier
+  assert.equal(ok.depositAmountCents, 100000);
+  assert.equal(ok.depositRule.tier, 'monthly_stay');
+  assert.equal(ok.totalCents, 100000);
+  assert.equal(ok.formatted.securityDeposit, '$1,000.00');
+  assert.equal(ok.formatted.total, '$1,000.00');
   assert.equal(ok.checkinDate, '2026-12-20');
   assert.equal(ok.checkoutDate, '2027-01-25');
   assert.equal(ok.autoRefundAt, '2027-01-27T16:00:00.000Z');
@@ -109,6 +111,26 @@ test('calculateDepositQuote validates standalone Lodgify/OTA deposit stays and b
   assert.equal(missingCheckout.ok, false);
   assert.match(missingCheckout.error, /check-out date/i);
 
+  const missingCheckin = calculateDepositQuote({
+    propertyId: '603326',
+    lodgifyReservationId: 'LDG-111',
+    channelSource: 'lodgify',
+    arrival: '',
+    departure: '2026-12-25'
+  });
+  assert.equal(missingCheckin.ok, false);
+  assert.match(missingCheckin.error, /check-in date/i);
+
+  const over90Nights = calculateDepositQuote({
+    propertyId: '603326',
+    lodgifyReservationId: 'LDG-111',
+    channelSource: 'lodgify',
+    arrival: '2026-12-01',
+    departure: '2027-03-10'
+  });
+  assert.equal(over90Nights.ok, false);
+  assert.match(over90Nights.error, /1 and 90 nights/i);
+
   const missingRes = calculateDepositQuote({
     propertyId: '603326',
     lodgifyReservationId: '',
@@ -122,22 +144,15 @@ test('calculateDepositQuote validates standalone Lodgify/OTA deposit stays and b
     channelSource: 'unknown_ota'
   });
   assert.equal(badChannel.ok, false);
-
-  const tooLow = calculateDepositQuote({
-    propertyId: '603326',
-    lodgifyReservationId: 'LDG-111',
-    depositAmountCents: 500
-  });
-  assert.equal(tooLow.ok, false);
 });
 
-test('parseCheckoutUrlMode parses standalone deposit query params and checkin/checkout aliases cleanly', () => {
-  const parsed = parseCheckoutUrlMode('?mode=deposit&reservation=LDG-90210&stay=728474&channel=vrbo&amount=125&checkin=2026-12-20&checkout=2026-12-24');
+test('parseCheckoutUrlMode parses standalone deposit query params and ignores URL amount overrides', () => {
+  const parsed = parseCheckoutUrlMode('?mode=deposit&reservation=LDG-90210&stay=728474&channel=vrbo&amount=125&amountCents=10000&checkin=2026-12-20&checkout=2026-12-24');
   assert.equal(parsed.checkoutMode, 'security_deposit_only');
   assert.equal(parsed.lodgifyReservationId, 'LDG-90210');
   assert.equal(parsed.propertyId, '728474');
   assert.equal(parsed.channelSource, 'vrbo');
-  assert.equal(parsed.depositAmountCents, 12500);
+  assert.equal(parsed.depositAmountCents, null);
   assert.equal(parsed.checkinDate, '2026-12-20');
   assert.equal(parsed.checkoutDate, '2026-12-24');
 
@@ -709,8 +724,8 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(dep28.depositAmountCents, 100000);
   assert.equal(dep28.depositRule.tier, 'monthly_stay');
 
-  const depOverride = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', departure: '2027-02-15', depositAmountCents: 25000 });
-  assert.equal(depOverride.ok, true);
-  assert.equal(depOverride.depositAmountCents, 25000);
-  assert.equal(depOverride.depositRule.tier, 'override');
+  const depIgnoredOverride = calculateDepositQuote({ propertyId: '728474', lodgifyReservationId: 'LDG-999', arrival: '2027-02-01', departure: '2027-03-03', depositAmountCents: 10000 });
+  assert.equal(depIgnoredOverride.ok, true);
+  assert.equal(depIgnoredOverride.depositAmountCents, 100000);
+  assert.equal(depIgnoredOverride.depositRule.tier, 'monthly_stay');
 });

@@ -337,19 +337,11 @@ function calculateSecurityDepositCents(
   };
 }
 
-function resolveAutoRefundDelayHours(requested: unknown): number {
+function resolveAutoRefundDelayHours(): number {
   const envDefaultRaw = Number(Deno.env.get('OVR_AUTO_REFUND_DELAY_HOURS') || String(DEFAULT_AUTO_REFUND_DELAY_HOURS));
-  const envDefault =
-    Number.isInteger(envDefaultRaw) && envDefaultRaw >= 1 && envDefaultRaw <= MAX_AUTO_REFUND_DELAY_HOURS
-      ? envDefaultRaw
-      : DEFAULT_AUTO_REFUND_DELAY_HOURS;
-
-  if (requested == null || requested === '') return envDefault;
-  const parsed = Number(requested);
-  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_AUTO_REFUND_DELAY_HOURS) {
-    return parsed;
-  }
-  return envDefault;
+  return Number.isInteger(envDefaultRaw) && envDefaultRaw >= 1 && envDefaultRaw <= MAX_AUTO_REFUND_DELAY_HOURS
+    ? envDefaultRaw
+    : DEFAULT_AUTO_REFUND_DELAY_HOURS;
 }
 
 function computeAutoRefundAt(checkoutDate: string, delayHours: number): string | null {
@@ -420,7 +412,8 @@ Deno.serve(async (req: Request) => {
 
   const arrival = String(body.checkinDate || body.checkin_date || body.arrival || '').trim();
   const departure = String(body.checkoutDate || body.checkout_date || body.departure || '').trim();
-  const autoRefundDelayHours = resolveAutoRefundDelayHours(body.autoRefundDelayHours ?? body.auto_refund_delay_hours);
+  // SECURITY: Always derive auto-refund delay from server config, never client payload.
+  const autoRefundDelayHours = resolveAutoRefundDelayHours();
   const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
   const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
   let nights = 0;
@@ -436,28 +429,26 @@ Deno.serve(async (req: Request) => {
   const loadedTiers = await loadActiveDepositTiers(supabaseUrlTiers, serviceRoleKeyTiers);
 
   if (checkoutMode === 'security_deposit_only') {
+    const startMs = parseIsoUtc(arrival);
     const endMs = parseIsoUtc(departure);
     if (!endMs) {
       return jsonResponse({ error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.' }, 400, origin);
     }
-    if (arrival) {
-      const startMs = parseIsoUtc(arrival);
-      if (!startMs || endMs <= startMs) {
-        return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
-      }
-      nights = Math.round((endMs - startMs) / 86400000);
+    if (!startMs) {
+      return jsonResponse({ error: 'A valid check-in date (YYYY-MM-DD) is required to determine the security deposit tier.' }, 400, origin);
+    }
+    if (endMs <= startMs) {
+      return jsonResponse({ error: 'Check-out date must be after check-in date.' }, 400, origin);
+    }
+    nights = Math.round((endMs - startMs) / 86400000);
+    if (nights < 1 || nights > 90) {
+      return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
     }
     // SECURITY: Never accept arbitrary client depositAmountCents override;
     // always derive refundable security deposit strictly from server DB tiers.
-    if (nights >= 1 && nights <= 90) {
-      const calc = calculateSecurityDepositCents(nights, loadedTiers.tiers, loadedTiers.source);
-      depositAmountCents = calc.depositAmountCents;
-      depositRule = calc.depositRule;
-    } else {
-      const calc = calculateSecurityDepositCents(1, loadedTiers.tiers, loadedTiers.source);
-      depositAmountCents = calc.depositAmountCents;
-      depositRule = calc.depositRule;
-    }
+    const calc = calculateSecurityDepositCents(nights, loadedTiers.tiers, loadedTiers.source);
+    depositAmountCents = calc.depositAmountCents;
+    depositRule = calc.depositRule;
     totalCents = depositAmountCents;
   } else {
     const startMs = parseIsoUtc(arrival);
@@ -635,7 +626,8 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr4-${bookingRef}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
+  const primaryRef = bookingRef || depositRef;
+  const idempotencyKey = `ovr4-${primaryRef}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
 
   const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
     method: 'POST',

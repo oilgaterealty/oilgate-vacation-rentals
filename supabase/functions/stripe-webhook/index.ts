@@ -108,7 +108,8 @@ async function fetchStripeBillingDetails(
 }
 
 interface DepositRecord {
-  id: string; deposit_amount_cents: number; refunded_amount_cents: number;
+  id: string; deposit_ref?: string | null; deposit_amount_cents: number; refunded_amount_cents: number;
+  currency?: string | null; guest_name?: string | null; guest_email?: string | null; guest_phone?: string | null;
   deposit_status: string; deposit_payment_intent_id: string | null; deposit_charge_id: string | null;
 }
 
@@ -379,9 +380,67 @@ Deno.serve(async (req: Request) => {
 
         const mergedBooking = { ...booking, ...bookingPatch } as OvrBookingRow;
         await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', Deno.env.get('LODGIFY_API_KEY') || '');
+      } else {
+        const depositRefMeta = cleanStr(meta.deposit_ref, 80);
+        let deposit: (DepositRecord & Record<string, unknown>) | null = null;
+        if (piId) {
+          const dRes = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(piId)}&limit=1`, { headers: dbHeaders });
+          await assertDbOk(dRes, 'lookup_deposit_by_pi');
+          const rows = (await dRes.json().catch(() => [])) as Array<DepositRecord & Record<string, unknown>>;
+          if (rows[0]) deposit = rows[0];
+        }
+        if (!deposit && depositRefMeta) {
+          const dRes = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_ref=eq.${encodeURIComponent(depositRefMeta)}&limit=1`, { headers: dbHeaders });
+          await assertDbOk(dRes, 'lookup_deposit_by_ref');
+          const rows = (await dRes.json().catch(() => [])) as Array<DepositRecord & Record<string, unknown>>;
+          if (rows[0]) deposit = rows[0];
+        }
+
+        if (deposit) {
+          const expectedDeposit = Number(deposit.deposit_amount_cents || 0);
+          const expectedCurrency = String(deposit.currency || 'usd').toLowerCase();
+          if (currency && currency !== expectedCurrency) {
+            throw new Error(`Currency mismatch for ${deposit.deposit_ref || deposit.id}: got ${currency}, expected ${expectedCurrency}`);
+          }
+          if (expectedDeposit > 0 && amountReceived < expectedDeposit) {
+            throw new Error(`Underpayment for ${deposit.deposit_ref || deposit.id}: received ${amountReceived}, expected ${expectedDeposit}`);
+          }
+
+          const chargeId = cleanStr(obj.latest_charge, 120);
+          const billing = await fetchStripeBillingDetails(stripeSecret, piId, chargeId, obj);
+          const hydratedName = !isPlaceholderGuestName(deposit.guest_name)
+            ? normalizeGuestName(String(deposit.guest_name))
+            : (billing.name || normalizeGuestName(String(meta.guest_name || '')) || String(deposit.guest_name || 'Guest Checkout'));
+          const hydratedEmail = !isPlaceholderGuestEmail(deposit.guest_email)
+            ? normalizeGuestEmail(deposit.guest_email)
+            : (billing.email || normalizeGuestEmail(meta.guest_email) || String(deposit.guest_email || ''));
+          const hydratedPhone = !isMissingGuestPhone(deposit.guest_phone)
+            ? cleanGuestPhone(deposit.guest_phone)
+            : (billing.phone || cleanGuestPhone(meta.guest_phone) || '');
+
+          const standaloneDepPatch: Record<string, unknown> = {
+            guest_name: hydratedName,
+            guest_email: hydratedEmail,
+            guest_phone: hydratedPhone,
+            deposit_status: 'collected',
+            deposit_charge_id: chargeId || deposit.deposit_charge_id || null,
+            deposit_payment_intent_id: deposit.deposit_payment_intent_id || piId || null,
+            updated_at: nowIso,
+          };
+          const patchStandaloneDepRes = await fetch(
+            `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(deposit.id))}`,
+            {
+              method: 'PATCH',
+              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+              body: JSON.stringify(standaloneDepPatch),
+            }
+          );
+          await assertDbOk(patchStandaloneDepRes, 'patch_ovr_security_deposits_standalone_collected');
+        }
       }
     } else if (eventType === 'payment_intent.payment_failed') {
       const piId = String(obj.id || '');
+      const depositRefMeta = cleanStr(meta.deposit_ref, 80);
       if (piId) {
         const failRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
           method: 'PATCH',
@@ -389,6 +448,26 @@ Deno.serve(async (req: Request) => {
           body: JSON.stringify({ payment_status: 'failed', updated_at: nowIso }),
         });
         await assertDbOk(failRes, 'patch_ovr_bookings_failed');
+
+        const failDepRes = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(piId)}&deposit_status=eq.pending`,
+          {
+            method: 'PATCH',
+            headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+            body: JSON.stringify({ deposit_status: 'failed', updated_at: nowIso }),
+          }
+        );
+        await assertDbOk(failDepRes, 'patch_ovr_security_deposits_failed');
+      } else if (depositRefMeta) {
+        const failDepRefRes = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_ref=eq.${encodeURIComponent(depositRefMeta)}&deposit_status=eq.pending`,
+          {
+            method: 'PATCH',
+            headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+            body: JSON.stringify({ deposit_status: 'failed', updated_at: nowIso }),
+          }
+        );
+        await assertDbOk(failDepRefRes, 'patch_ovr_security_deposits_failed_by_ref');
       }
     } else if (eventType === 'charge.refunded' || eventType === 'charge.refund.updated') {
       const isRefundObj = eventType === 'charge.refund.updated';

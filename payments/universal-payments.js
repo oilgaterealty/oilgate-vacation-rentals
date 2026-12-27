@@ -315,14 +315,7 @@ export async function mountUniversalCheckout({
       urlMode.channelSource ||
       initialSelection?.channelSource ||
       (isDepositOnly ? 'lodgify' : 'direct'),
-    explicitDepositAmountCents:
-      urlMode.depositAmountCents ||
-      initialSelection?.depositAmountCents ||
-      null,
-    depositAmountCents:
-      urlMode.depositAmountCents ||
-      initialSelection?.depositAmountCents ||
-      defaultDepositCents,
+    depositAmountCents: defaultDepositCents,
     autoRefundDelayHours,
     guestName: '',
     guestEmail: '',
@@ -394,7 +387,6 @@ export async function mountUniversalCheckout({
     if (isDepositOnly) {
       return calculateDepositQuote({
         propertyId: state.propertyId,
-        depositAmountCents: state.explicitDepositAmountCents || undefined,
         lodgifyReservationId: state.lodgifyReservationId,
         channelSource: state.channelSource,
         arrival: state.arrival,
@@ -1872,6 +1864,7 @@ export async function mountUniversalCheckout({
     reservationInput.addEventListener('input', () => {
       state.lodgifyReservationId = reservationInput.value.trim();
       renderQuote();
+      scheduleStripeRefresh(300);
     });
   }
 
@@ -1879,6 +1872,7 @@ export async function mountUniversalCheckout({
     channelSelect.addEventListener('change', () => {
       state.channelSource = channelSelect.value;
       renderQuote();
+      scheduleStripeRefresh(300);
     });
   }
 

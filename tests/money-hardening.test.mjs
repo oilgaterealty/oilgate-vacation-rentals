@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
@@ -82,3 +82,34 @@ test('properties.json uses 3-tier deposit matrix without stale 25% copy', () => 
   assert.match(props, /\$500/);
   assert.match(props, /\$1,000/);
 });
+
+test('standalone deposit unlocks Stripe/PayPal on reservation & channel changes and rejects URL amount overrides', () => {
+  const up = read('payments/universal-payments.js');
+  assert.match(up, /reservationInput\.addEventListener\('input'[\s\S]{0,180}scheduleStripeRefresh\(300\)/);
+  assert.match(up, /channelSelect\.addEventListener\('change'[\s\S]{0,180}scheduleStripeRefresh\(300\)/);
+  assert.doesNotMatch(up, /explicitDepositAmountCents/);
+
+  const core = read('payments/payments-core.js');
+  assert.doesNotMatch(core, /params\.get\('amountCents'\)/);
+  assert.doesNotMatch(core, /params\.get\('amount'\)/);
+});
+
+test('create-payment-intent enforces server auto-refund delay, strict 1-90 night deposit validation, and non-null idempotency key', () => {
+  const src = read('supabase/functions/create-payment-intent/index.ts');
+  assert.match(src, /function resolveAutoRefundDelayHours\(\): number/);
+  assert.doesNotMatch(src, /resolveAutoRefundDelayHours\(body\./);
+  assert.match(src, /if \(!startMs\)[\s\S]{0,180}400, origin/);
+  assert.match(src, /if \(nights < 1 \|\| nights > 90\)[\s\S]{0,140}400, origin/);
+  assert.match(src, /const primaryRef = bookingRef \|\| depositRef;/);
+  assert.match(src, /ovr4-\$\{primaryRef\}-/);
+});
+
+test('stripe-webhook settles standalone deposits on payment_intent.succeeded and marks pending deposits failed on payment_failed', () => {
+  const src = read('supabase/functions/stripe-webhook/index.ts');
+  assert.match(src, /lookup_deposit_by_pi/);
+  assert.match(src, /lookup_deposit_by_ref/);
+  assert.match(src, /patch_ovr_security_deposits_standalone_collected/);
+  assert.match(src, /patch_ovr_security_deposits_failed/);
+  assert.match(src, /deposit_status=eq\.pending/);
+});
+

@@ -447,27 +447,27 @@ export function calculateDepositQuote({
     return { ok: false, error: 'Enter your reservation confirmation ID.' };
   }
 
-  let nights = 0;
   const cleanArrival = String(checkinDate || arrival || '').trim();
   const cleanDeparture = String(checkoutDate || departure || '').trim();
+  const startMs = parseIsoDateUtc(cleanArrival);
   const endMs = parseIsoDateUtc(cleanDeparture);
   if (!endMs) {
     return { ok: false, error: 'Enter your stay check-out date so your deposit refund can be scheduled automatically.' };
   }
-  if (cleanArrival) {
-    const startMs = parseIsoDateUtc(cleanArrival);
-    if (!startMs || endMs <= startMs) return { ok: false, error: 'Check-out date must be after check-in date.' };
-    nights = Math.round((endMs - startMs) / 86400000);
+  if (!startMs) {
+    return { ok: false, error: 'Enter your stay check-in date so your deposit tier can be calculated.' };
   }
-  let resolvedDepositCents;
-  let depositRule = null;
-  if (depositAmountCents != null) {
-    resolvedDepositCents = Number(depositAmountCents);
-    depositRule = { depositCents: resolvedDepositCents, tier: 'override', tierCode: 'override', label: 'Custom deposit', ruleLabel: 'Custom deposit', nights: nights || 1 };
-  } else {
-    depositRule = calculateSecurityDepositCents({ nights: nights > 0 ? nights : 1, tiers: depositTiers });
-    resolvedDepositCents = depositRule.depositCents;
+  if (endMs <= startMs) {
+    return { ok: false, error: 'Check-out date must be after check-in date.' };
   }
+  const nights = Math.round((endMs - startMs) / 86400000);
+  if (nights < 1 || nights > 90) {
+    return { ok: false, error: 'Stay length must be between 1 and 90 nights.' };
+  }
+  // SECURITY: Never accept client/URL depositAmountCents overrides;
+  // always derive standalone deposit strictly from stay length and policy tiers.
+  const depositRule = calculateSecurityDepositCents({ nights, tiers: depositTiers });
+  const resolvedDepositCents = depositRule.depositCents;
   if (!Number.isInteger(resolvedDepositCents) || resolvedDepositCents < MIN_DEPOSIT_CENTS || resolvedDepositCents > MAX_DEPOSIT_CENTS) {
     return { ok: false, error: `Refundable security deposit must be between ${formatUsd(MIN_DEPOSIT_CENTS)} and ${formatUsd(MAX_DEPOSIT_CENTS)}.` };
   }
@@ -542,20 +542,9 @@ export function parseCheckoutUrlMode(search = '') {
       ? 'lodgify'
       : 'direct';
 
-  let depositAmountCents = null;
-  const amountCentsParam = params.get('amountCents');
-  const amountDollarsParam = params.get('amount');
-  if (amountCentsParam !== null && amountCentsParam !== '') {
-    const parsed = Number(amountCentsParam);
-    if (Number.isInteger(parsed) && parsed >= MIN_DEPOSIT_CENTS && parsed <= MAX_DEPOSIT_CENTS) {
-      depositAmountCents = parsed;
-    }
-  } else if (amountDollarsParam !== null && amountDollarsParam !== '') {
-    const parsedCents = Math.round(Number(amountDollarsParam) * 100);
-    if (Number.isInteger(parsedCents) && parsedCents >= MIN_DEPOSIT_CENTS && parsedCents <= MAX_DEPOSIT_CENTS) {
-      depositAmountCents = parsedCents;
-    }
-  }
+  // SECURITY: Ignore URL ?amount= and ?amountCents= deposit overrides;
+  // deposit tiers are always calculated from stay dates and server policy.
+  const depositAmountCents = null;
 
   const guestsRaw = Number(params.get('guests'));
   const guests = Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6 ? guestsRaw : null;
