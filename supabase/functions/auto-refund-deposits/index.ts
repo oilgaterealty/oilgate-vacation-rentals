@@ -525,6 +525,23 @@ async function runSafetySweep(opts: {
         const ordRes = await sb.fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
         }).catch(() => null);
+        if (opRow?.event_type === 'op_paypal:watch' && ordRes?.status === 404 &&
+            !opRow.refund_id && !opRow.payload_summary?.capture_id &&
+            opRow.payload_summary?.reason_code !== 'watch_capture_seen') {
+          // Measure from the first 404, not from the order date. A successful lookup resets the window.
+          const missing = opRow.payload_summary?.reason_code === 'watch_missing';
+          const expired = missing && nowMs - Date.parse(String(opRow.received_at)) >= TWENTY_FOUR_HOURS_MS;
+          if (!missing || expired) {
+            const change = await transitionOp(sb, {
+              key: opRow.stripe_event_id, fromStates: ['op_paypal:watch'],
+              extraFilters: { received_at: 'eq.' + encodeURIComponent(String(opRow.received_at)) },
+              toState: expired ? 'op_paypal:closed' : 'op_paypal:watch', receivedAt: nowIso, nowIso,
+              summary: { ...opRow.payload_summary, reason_code: expired ? 'paypal_expired' : 'watch_missing' }
+            });
+            if (expired && change.ok) sweep.paypalClosed += 1;
+          }
+          continue;
+        }
         const staleMissing = isPendingOnly && ordRes?.status === 404 &&
           nowMs - Date.parse(String(opRow?.received_at || '')) > 24 * 60 * 60 * 1000;
         if (!ordRes || (!ordRes.ok && !staleMissing)) {
@@ -559,7 +576,9 @@ async function runSafetySweep(opts: {
 
         if (opRow?.event_type === 'op_paypal:watch') {
           const summary = opRow.payload_summary || {};
-          let done = isClosed && !hasOpenOrPaidCap;
+          const seen = captures.length > 0 || ordStatus === 'COMPLETED' || summary.capture_id ||
+            opRow.refund_id || summary.reason_code === 'watch_capture_seen';
+          let done = isClosed && !hasOpenOrPaidCap && (!seen || Boolean(capId));
           let refundId = opRow.refund_id;
           if (ordJson?.id === orderId && pus.length === 1 && captures.length === 1 && capId &&
               capCurrency === 'USD' && capCents === Number(summary.total_cents) && capCents > 0) {
@@ -575,6 +594,10 @@ async function runSafetySweep(opts: {
                 });
                 if (!claim.claimed) {
                   addCandidate('paypal_late_refund_unconfirmed', ref);
+                  await transitionOp(sb, {
+                    key: opRow.stripe_event_id, fromStates: ['op_paypal:watch'], toState: 'op_paypal:watch',
+                    receivedAt: nowIso, summary: { ...summary, capture_id: capId }, nowIso
+                  });
                   continue;
                 }
               }
@@ -602,7 +625,8 @@ async function runSafetySweep(opts: {
           await transitionOp(sb, {
             key: opRow.stripe_event_id, fromStates: ['op_paypal:watch'],
             toState: done ? 'op_paypal:returned' : 'op_paypal:watch', refundId,
-            receivedAt: nowIso, summary: { ...summary, capture_id: capId || null }, nowIso
+            receivedAt: nowIso, summary: { ...summary, capture_id: capId || summary.capture_id || null,
+              reason_code: seen ? 'watch_capture_seen' : 'uncaptured' }, nowIso
           });
           continue;
         }
@@ -863,14 +887,22 @@ async function runSafetySweep(opts: {
           const piId = String(bk.stripe_payment_intent_id || op.payment_intent_id || sum.payment_intent_id || '').trim();
           if (!piId || piId.startsWith('paypal-order:')) continue;
 
-          // If this points reservation belongs to a shared cart attempt, skip when a peer PayPal checkout is paid/processing.
+          // Keep points reserved through PayPal capture and booking finalization.
           const claimKey = String(sum.claim_key || '').trim();
           if (claimKey) {
             const peerOps = await listOpsByChargeId(sb, `att:${claimKey}`);
             if (!peerOps.ok) continue;
-            const peerActive = peerOps.rows.some((r) =>
-              ['op_paypal:paid', 'op_paypal:processing'].includes(String(r.event_type || ''))
-            );
+            let peerActive = false;
+            for (const peer of peerOps.rows) {
+              // The attempt key normally belongs to the checkout row, not the capture row.
+              const order = peer.stripe_event_id.startsWith('op:checkout:paypal:') && peer.payload_summary?.order_id;
+              const current = order ? await readOp(sb, 'op:paypal:' + order) : { ok: true, row: peer };
+              if (!current.ok || ['op_paypal:paid', 'op_paypal:processing', 'op_paypal:finalizing']
+                  .includes(String(current.row?.event_type || ''))) {
+                peerActive = true;
+                break;
+              }
+            }
             if (peerActive) continue;
           }
 

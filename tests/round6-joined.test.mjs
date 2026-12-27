@@ -165,10 +165,10 @@ test('R7-B9 no delayed payment options at checkout or on Stripe', async () => {
   assert.deepEqual(methods.getAll('payment_method_types[]'), ['card', 'link', 'cashapp', 'amazon_pay']);
 });
 
-async function r7Sweep(h, data = {}) {
+async function r7Sweep(h, data = {}, expectedStatus = 200) {
   const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
   const res = await r7Post(handleAutoRefundDeposits, h, data, { Authorization: 'Bearer ' + CRON_SECRET });
-  assert.equal(res.status, 200);
+  assert.equal(res.status, expectedStatus);
   return res.json();
 }
 
@@ -489,6 +489,47 @@ for (const propertyId of ['603326', '603323', '728474']) {
     assert.equal(h.lodgify.bookingsCreated, 0);
   });
 }
+
+test('R8B-4 finalizing PayPal peer protects abandoned card points', async () => {
+  const h = createJoinedHarness();
+  const { orderId } = await r7Paypal(h);
+  const events = h.db.tables.ovr_payment_events;
+  const op = events.find(r => r.stripe_event_id === 'op:paypal:' + orderId);
+  op.event_type = 'op_paypal:finalizing';
+  h.db.tables.ovr_bookings.push({ booking_ref: 'held', payment_status: 'pending', points_redeemed: 20,
+    stripe_payment_intent_id: 'pi_held' });
+  events.push({ stripe_event_id: 'op:points:held', event_type: 'op_points:reserved', received_at: h.now().toISOString(),
+    payload_summary: { points_redeemed: 20, claim_key: op.payload_summary.claim_key, booking_ref: 'held' } });
+  h.advanceMs(25 * 3600000);
+  const result = await r7Sweep(h, {}, 409);
+  assert.equal(result.sweep.abandonedPointsChecked, 0);
+  assert.equal(events.find(r => r.stripe_event_id === 'op:points:held').event_type, 'op_points:reserved');
+});
+
+test('R8B-5 only close watched orders after 24 hours missing without capture evidence', async () => {
+  for (const captured of [false, true]) {
+    const h = createJoinedHarness();
+    const { orderId } = await r7Paypal(h);
+    const op = () => h.db.tables.ovr_payment_events.find(r => r.stripe_event_id === 'op:paypal:' + orderId);
+    op().event_type = 'op_paypal:watch';
+    if (captured) {
+      const caps = h.paypal.orders.get(orderId).purchase_units[0].payments.captures;
+      caps.push({ id: 'seen', status: 'PENDING' });
+      await r7Sweep(h, {}, 409);
+      caps.pop();
+      h.advanceMs(3600000);
+      await r7Sweep(h);
+    }
+    h.paypal.orders.delete(orderId);
+    for (const hours of [1, 23, 1]) {
+      h.advanceMs(hours * 3600000);
+      const result = await r7Sweep(h, {}, captured && hours === 23 ? 409 : 200);
+      if (!captured) assert.doesNotMatch(JSON.stringify(result), /paypal_lookup_unavailable/);
+      if (hours === 23) assert.equal(op().event_type, 'op_paypal:watch');
+    }
+    assert.equal(op().event_type, captured ? 'op_paypal:watch' : 'op_paypal:closed');
+  }
+});
 
 test('R8-1 PayPal outage retry races card, never re-captures, refunds a late settlement once', async () => {
   const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
