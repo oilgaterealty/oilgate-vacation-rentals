@@ -1,4 +1,4 @@
-﻿// Shared Lodgify v1/v2 availability guard & idempotent booking push-back helper
+// Shared Lodgify v1/v2 availability guard & idempotent booking push-back helper
 export interface LodgifyRoomMapping {
   propertyId: number;
   roomTypeId: number;
@@ -193,7 +193,8 @@ export async function createLodgifyBooking(params: CreateLodgifyBookingParams): 
   const guestsCount = Math.max(1, Math.min(20, Math.round(Number(params.guests) || 1)));
   const totalCents = Math.max(0, Math.round(Number(params.totalAmountCents ?? 0)));
   const depositCents = Math.max(0, Math.round(Number(params.depositAmountCents ?? 0)));
-  const totalAmount = totalCents > 0 ? Number((totalCents / 100).toFixed(2)) : undefined;
+  const stayOnlyCents = Math.max(0, totalCents - depositCents);
+  const totalAmount = stayOnlyCents > 0 ? Number((stayOnlyCents / 100).toFixed(2)) : undefined;
 
   const guestPayload: Record<string, string> = {
     name: normalizedName,
@@ -308,10 +309,60 @@ export async function syncPaidBookingToLodgify(
   if (mode !== 'stay_with_deposit' && mode !== 'stay_only') {
     return { action: 'skipped_deposit_only' };
   }
-  if (booking.lodgify_booking_id && String(booking.lodgify_booking_id).trim() && booking.lodgify_sync_status === 'synced') {
-    return { action: 'skipped_already_synced', lodgifyBookingId: String(booking.lodgify_booking_id).trim() };
+  const existingLodgifyId = String(booking.lodgify_booking_id || '').trim();
+  if (existingLodgifyId && booking.lodgify_sync_status === 'synced') {
+    return { action: 'skipped_already_synced', lodgifyBookingId: existingLodgifyId };
   }
   const nowIso = new Date().toISOString();
+  if (existingLodgifyId && booking.lodgify_sync_status === 'partial') {
+    if (!apiKey) {
+      const errMsg = 'LODGIFY_API_KEY is not configured in Supabase secrets.';
+      return { action: 'failed', lodgifyBookingId: existingLodgifyId, error: errMsg };
+    }
+    let bookedConfirmed = false;
+    let bookError: string | undefined;
+    try {
+      const bookRes = await fetch(`https://api.lodgify.com/v1/reservation/booking/${encodeURIComponent(existingLodgifyId)}/book`, {
+        method: 'PUT',
+        headers: { 'X-ApiKey': apiKey, 'Accept': 'application/json' }
+      });
+      if (bookRes.ok || bookRes.status === 204) {
+        bookedConfirmed = true;
+      } else {
+        const bookBody = await bookRes.text().catch(() => '');
+        bookError = `PUT /book HTTP ${bookRes.status}: ${bookBody.slice(0, 300)}`;
+        console.error(`[lodgify] /book retry confirm failed for ${existingLodgifyId}: ${bookError}`);
+      }
+    } catch (bookEx) {
+      bookError = `PUT /book exception: ${bookEx instanceof Error ? bookEx.message : String(bookEx)}`;
+      console.error(`[lodgify] /book retry confirm exception for ${existingLodgifyId}: ${bookError}`);
+    }
+    const syncStatus = bookedConfirmed ? 'synced' : 'partial';
+    const syncError = bookedConfirmed ? null : (bookError || 'PUT /book did not confirm booking status').slice(0, 500);
+    const patchRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
+      method: 'PATCH',
+      headers: dbHeaders,
+      body: JSON.stringify({
+        lodgify_booking_id: existingLodgifyId,
+        lodgify_reservation_id: booking.lodgify_reservation_id || existingLodgifyId,
+        lodgify_sync_status: syncStatus,
+        lodgify_sync_error: syncError,
+        lodgify_synced_at: bookedConfirmed ? nowIso : null,
+        updated_at: nowIso
+      })
+    }).catch((e) => {
+      console.error('[lodgify] failed to persist partial retry status:', e);
+      return null;
+    });
+    if (!patchRes || !patchRes.ok) {
+      console.error(`[lodgify] failed to persist ${syncStatus} status HTTP ${patchRes?.status}`);
+    }
+    return {
+      action: syncStatus,
+      lodgifyBookingId: existingLodgifyId,
+      ...(syncError ? { error: syncError } : {})
+    };
+  }
   const paymentRef = booking.stripe_payment_intent_id || booking.paypal_order_id || null;
   const result = await createLodgifyBooking({
     propertyId: booking.property_id,

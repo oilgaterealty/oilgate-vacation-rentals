@@ -93,6 +93,7 @@ interface DepositRow {
   deposit_charge_id: string | null;
   deposit_refund_id: string | null;
   stripe_refund_id: string | null;
+  updated_at?: string | null;
 }
 
 async function assertPatchOk(res: Response, label: string): Promise<void> {
@@ -102,7 +103,7 @@ async function assertPatchOk(res: Response, label: string): Promise<void> {
   }
 }
 
-Deno.serve(async (req: Request) => {
+export async function handleRequest(req: Request): Promise<Response> {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -457,20 +458,76 @@ Deno.serve(async (req: Request) => {
   const idempotencyKey =
     customIdemp || `ovr-claim-resolve-${row.id}-${alreadyRefunded + refundAmountCents}`.slice(0, 120);
 
-  const stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${stripeSecret}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Idempotency-Key': idempotencyKey
-    },
-    body: formParams.toString()
-  });
+  let claimUrl =
+    `${supabaseUrl}/rest/v1/ovr_security_deposits` +
+    `?id=eq.${encodeURIComponent(row.id)}` +
+    `&deposit_status=eq.${encodeURIComponent(row.deposit_status)}` +
+    `&refunded_amount_cents=eq.${alreadyRefunded}`;
+  if (row.updated_at) {
+    claimUrl += `&updated_at=eq.${encodeURIComponent(row.updated_at)}`;
+  }
 
-  const stripeRefund = await stripeRes.json();
-  if (!stripeRes.ok || !stripeRefund?.id) {
+  const claimRes = await fetch(claimUrl, {
+    method: 'PATCH',
+    headers: { ...dbHeaders, 'Prefer': 'return=representation' },
+    body: JSON.stringify({
+      deposit_status: 'refund_processing',
+      updated_at: nowIso
+    })
+  });
+  if (!claimRes.ok) {
+    return jsonResponse({ error: 'Unable to lock security deposit for refund processing.' }, 502, origin);
+  }
+  const claimedRows = (await claimRes.json().catch(() => [])) as DepositRow[];
+  if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
     return jsonResponse(
-      { error: stripeRefund?.error?.message || 'Stripe refund execution failed.' },
+      { error: 'Security deposit was modified concurrently or is already being processed. Please refresh and retry.' },
+      409,
+      origin
+    );
+  }
+
+  const revertClaim = async () => {
+    await fetch(
+      `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}&deposit_status=eq.refund_processing`,
+      {
+        method: 'PATCH',
+        headers: dbHeaders,
+        body: JSON.stringify({
+          deposit_status: row.deposit_status,
+          updated_at: new Date().toISOString()
+        })
+      }
+    ).catch(() => {});
+  };
+
+  let stripeRes: Response;
+  let stripeRefund: Record<string, unknown>;
+  try {
+    stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${stripeSecret}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Idempotency-Key': idempotencyKey
+      },
+      body: formParams.toString()
+    });
+    stripeRefund = (await stripeRes.json().catch(() => ({}))) as Record<string, unknown>;
+  } catch (err) {
+    await revertClaim();
+    return jsonResponse(
+      { error: err instanceof Error ? err.message : 'Stripe refund request failed.' },
+      502,
+      origin
+    );
+  }
+
+  if (!stripeRes.ok || !stripeRefund?.id) {
+    await revertClaim();
+    const stripeErrObj = stripeRefund?.error as Record<string, unknown> | undefined;
+    return jsonResponse(
+      { error: String(stripeErrObj?.message || 'Stripe refund execution failed.') },
       stripeRes.status >= 400 ? stripeRes.status : 502,
       origin
     );
@@ -544,4 +601,8 @@ Deno.serve(async (req: Request) => {
     idempotencyKey,
     mode: stripeMode
   }, 200, origin);
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve(handleRequest);
+}

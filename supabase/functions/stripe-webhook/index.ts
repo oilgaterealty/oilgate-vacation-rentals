@@ -142,12 +142,27 @@ async function commitDeferredLoyaltyAndReferral(
   guestEmail: string | null
 ): Promise<void> {
   const bookingRef = String(booking.booking_ref || meta.booking_ref || '').trim();
-  const pendingPts = Math.max(0, Math.floor(Number(meta.points_pending_deduction || 0)));
+  const pendingFlag = String(meta.points_pending_deduction ?? '').trim().toLowerCase();
+  let pendingPts = 0;
+  if (pendingFlag === 'true') {
+    const metaPts = Number(meta.points_redeemed ?? 0);
+    const bookingPts = Number(booking.points_redeemed ?? 0);
+    const resolvedPts =
+      Number.isFinite(metaPts) && metaPts > 0
+        ? metaPts
+        : (Number.isFinite(bookingPts) && bookingPts > 0 ? bookingPts : 0);
+    pendingPts = Math.floor(resolvedPts);
+  } else if (pendingFlag && pendingFlag !== 'false' && pendingFlag !== '0') {
+    const numericPts = Number(pendingFlag);
+    if (Number.isFinite(numericPts) && numericPts > 0) {
+      pendingPts = Math.floor(numericPts);
+    }
+  }
   const oilgateUserId = String(meta.oilgate_user_id || booking.oilgate_user_id || '').trim() || null;
 
   if (pendingPts > 0 && bookingRef) {
     const existingRes = await fetch(
-      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&reason=eq.redemption&limit=1`,
+      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&entry_type=eq.redemption&limit=1`,
       { headers: dbHeaders }
     );
     await assertDbOk(existingRes, 'check_existing_redemption');
@@ -164,18 +179,20 @@ async function commitDeferredLoyaltyAndReferral(
         if (acct && acct.id) {
           const curBal = Number(acct.points_balance || 0);
           const actualDeduct = Math.min(curBal, pendingPts);
-          if (actualDeduct > 0) {
+          const resolvedUserId = String(oilgateUserId || acct.oilgate_user_id || '').trim();
+          if (actualDeduct > 0 && resolvedUserId) {
             const dollarVal = (actualDeduct / 2000).toFixed(2);
+            const usdValueCents = Math.round((actualDeduct / 2000) * 100);
             const ledgerRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
               method: 'POST',
               headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
               body: JSON.stringify({
-                account_id: acct.id,
-                oilgate_user_id: oilgateUserId || acct.oilgate_user_id || null,
-                guest_email: guestEmail || acct.guest_email || null,
+                oilgate_user_id: resolvedUserId,
                 booking_ref: bookingRef,
+                entry_type: 'redemption',
                 points_delta: -actualDeduct,
-                reason: 'redemption',
+                usd_value_cents: usdValueCents,
+                status: 'redeemed',
                 note: `Redeemed ${actualDeduct} pts (-$${dollarVal}) on booking ${bookingRef}`,
               }),
             });
@@ -208,7 +225,7 @@ async function commitDeferredLoyaltyAndReferral(
         {
           method: 'PATCH',
           headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-          body: JSON.stringify({ status: 'booked', updated_at: new Date().toISOString() }),
+          body: JSON.stringify({ status: 'booked' }),
         }
       );
       await assertDbOk(patchRefRes, 'confirm_referral_booked');
@@ -220,18 +237,17 @@ async function commitDeferredLoyaltyAndReferral(
       if (ownerAcctRes.ok) {
         const owners = (await ownerAcctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
         const owner = owners[0];
-        if (owner) {
+        if (owner && owner.oilgate_user_id) {
           const insRefRes = await fetch(`${supabaseUrl}/rest/v1/ovr_referrals`, {
             method: 'POST',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
             body: JSON.stringify({
               referral_code: referralCode,
-              referrer_email: owner.guest_email || null,
-              referrer_user_id: owner.oilgate_user_id || null,
+              referrer_user_id: owner.oilgate_user_id,
               referred_email: guestEmail || null,
               booking_ref: bookingRef,
               status: 'booked',
-              points_awarded: 2500,
+              reward_points: 50000,
             }),
           });
           await assertDbOk(insRefRes, 'insert_referral_booked');
@@ -241,7 +257,7 @@ async function commitDeferredLoyaltyAndReferral(
   }
 }
 
-Deno.serve(async (req: Request) => {
+export async function handleRequest(req: Request): Promise<Response> {
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
   const webhookSecret = Deno.env.get('STRIPE_WEBHOOK_SECRET') || '';
   const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
@@ -276,16 +292,40 @@ Deno.serve(async (req: Request) => {
 
   try {
     if (eventId) {
+      const refundsList = ((obj.refunds as Record<string, unknown> | undefined)?.data) as Array<Record<string, unknown>> | undefined;
+      const firstChargeRefundId = Array.isArray(refundsList) ? cleanStr(refundsList[0]?.id, 120) : null;
+      const eventPaymentIntentId = eventType.startsWith('payment_intent.')
+        ? cleanStr(obj.id, 120)
+        : cleanStr(obj.payment_intent, 120);
+      const eventChargeId = eventType.startsWith('payment_intent.')
+        ? cleanStr(obj.latest_charge, 120)
+        : (eventType === 'charge.refund.updated'
+          ? cleanStr(obj.charge, 120)
+          : (eventType.startsWith('charge.') ? cleanStr(obj.id, 120) : cleanStr(obj.charge, 120)));
+      const eventRefundId = eventType === 'charge.refund.updated'
+        ? cleanStr(obj.id, 120)
+        : (eventType.startsWith('charge.') ? firstChargeRefundId : cleanStr(obj.refund, 120));
+
       const evRes = await fetch(`${supabaseUrl}/rest/v1/ovr_payment_events?on_conflict=stripe_event_id`, {
         method: 'POST',
         headers: { ...dbHeaders, 'Prefer': 'return=representation,resolution=ignore-duplicates' },
         body: JSON.stringify({
           stripe_event_id: eventId,
           event_type: eventType,
-          booking_ref: cleanStr(meta.booking_ref, 80),
-          payment_intent_id: eventType.startsWith('payment_intent.') ? cleanStr(obj.id, 120) : cleanStr(obj.payment_intent, 120),
-          payload: event,
-          processed_at: new Date().toISOString(),
+          payment_intent_id: eventPaymentIntentId,
+          charge_id: eventChargeId,
+          refund_id: eventRefundId,
+          payload_summary: {
+            booking_ref: cleanStr(meta.booking_ref, 80),
+            object_id: cleanStr(obj.id, 120),
+            status: cleanStr(obj.status, 60),
+            amount: typeof obj.amount === 'number' ? obj.amount : null,
+            amount_received: typeof obj.amount_received === 'number' ? obj.amount_received : null,
+            amount_refunded: typeof obj.amount_refunded === 'number' ? obj.amount_refunded : null,
+            currency: cleanStr(obj.currency, 16),
+            livemode: Boolean(event.livemode),
+          },
+          received_at: new Date().toISOString(),
         }),
       });
       await assertDbOk(evRes, 'insert_ovr_payment_events');
@@ -347,7 +387,7 @@ Deno.serve(async (req: Request) => {
           guest_name: hydratedName,
           guest_email: hydratedEmail,
           guest_phone: hydratedPhone,
-          stripe_charge_id: chargeId || booking.stripe_charge_id || null,
+          deposit_charge_id: chargeId || booking.deposit_charge_id || null,
           updated_at: nowIso,
         };
         const patchBookingRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`, {
@@ -392,23 +432,33 @@ Deno.serve(async (req: Request) => {
       }
     } else if (eventType === 'charge.refunded' || eventType === 'charge.refund.updated') {
       const isRefundObj = eventType === 'charge.refund.updated';
-      const refundId = isRefundObj ? cleanStr(obj.id, 120) : null;
+      const chargeRefunds = ((obj.refunds as Record<string, unknown> | undefined)?.data) as Array<Record<string, unknown>> | undefined;
+      const refundId = isRefundObj
+        ? cleanStr(obj.id, 120)
+        : (Array.isArray(chargeRefunds) ? cleanStr(chargeRefunds[0]?.id, 120) : null);
       const chargeId = isRefundObj ? cleanStr(obj.charge, 120) : cleanStr(obj.id, 120);
       const piId = cleanStr(obj.payment_intent, 120);
       const dep = await findDepositRecord(supabaseUrl, dbHeaders, { paymentIntentId: piId, chargeId, refundId });
       if (dep) {
-        const refundedCents = isRefundObj
+        const depositAmountCents = Math.max(0, Math.floor(Number(dep.deposit_amount_cents || 0)));
+        const rawRefundedCents = isRefundObj
           ? (String(obj.status || '') === 'succeeded' ? Number(obj.amount || dep.refunded_amount_cents || 0) : Number(dep.refunded_amount_cents || 0))
           : Number(obj.amount_refunded || dep.refunded_amount_cents || 0);
-        const fullRefund = refundedCents >= Number(dep.deposit_amount_cents || 0) && Number(dep.deposit_amount_cents || 0) > 0;
-        const newStatus = fullRefund ? 'refunded' : (refundedCents > 0 ? 'partially_refunded' : dep.deposit_status);
+        const safeRawRefunded = Number.isFinite(rawRefundedCents) ? Math.max(0, Math.floor(rawRefundedCents)) : 0;
+        const refundedCents = depositAmountCents > 0 ? Math.min(safeRawRefunded, depositAmountCents) : safeRawRefunded;
+        const fullRefund = depositAmountCents > 0 && refundedCents >= depositAmountCents;
+        const newStatus = fullRefund ? 'refunded_full' : (refundedCents > 0 ? 'refunded_partial' : dep.deposit_status);
         const patchBody: Record<string, unknown> = {
           deposit_status: newStatus,
           refunded_amount_cents: refundedCents,
           updated_at: nowIso,
         };
+        if (refundedCents > 0) patchBody.refunded_at = nowIso;
         if (fullRefund) patchBody.deposit_released_at = nowIso;
-        if (refundId) patchBody.stripe_refund_id = refundId;
+        if (refundId) {
+          patchBody.stripe_refund_id = refundId;
+          patchBody.deposit_refund_id = refundId;
+        }
 
         const patchDepRes = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(dep.id))}`, {
           method: 'PATCH',
@@ -418,8 +468,17 @@ Deno.serve(async (req: Request) => {
         await assertDbOk(patchDepRes, 'patch_deposit_refund_state');
 
         if (piId) {
-          const bkPatch: Record<string, unknown> = { deposit_status: newStatus, updated_at: nowIso };
+          const bkPatch: Record<string, unknown> = {
+            deposit_status: newStatus,
+            refunded_amount_cents: refundedCents,
+            updated_at: nowIso,
+          };
+          if (refundedCents > 0) bkPatch.refunded_at = nowIso;
           if (fullRefund) bkPatch.deposit_released_at = nowIso;
+          if (refundId) {
+            bkPatch.stripe_refund_id = refundId;
+            bkPatch.deposit_refund_id = refundId;
+          }
           const patchBkRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
             method: 'PATCH',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
@@ -441,4 +500,8 @@ Deno.serve(async (req: Request) => {
       headers: { 'Content-Type': 'application/json' },
     });
   }
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve(handleRequest);
+}

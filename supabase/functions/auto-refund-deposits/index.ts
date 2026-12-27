@@ -72,7 +72,7 @@ async function assertPatchOk(res: Response, label: string): Promise<void> {
   }
 }
 
-Deno.serve(async (req: Request) => {
+export async function handleRequest(req: Request): Promise<Response> {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -144,9 +144,8 @@ Deno.serve(async (req: Request) => {
 
   const queryUrl =
     `${supabaseUrl}/rest/v1/ovr_security_deposits` +
-    `?deposit_status=eq.collected` +
-    `&stripe_refund_id=is.null` +
-    `&deposit_refund_id=is.null` +
+    `?deposit_status=in.(collected,refunded_partial)` +
+    `&claim_hold=eq.false` +
     `&auto_refund_at=not.is.null` +
     `&auto_refund_at=lte.${encodeURIComponent(nowIso)}` +
     `&order=auto_refund_at.asc` +
@@ -181,7 +180,7 @@ Deno.serve(async (req: Request) => {
       continue;
     }
 
-    if (row.deposit_status !== 'collected' || row.stripe_refund_id || row.deposit_refund_id) {
+    if (row.deposit_status !== 'collected' && row.deposit_status !== 'refunded_partial') {
       continue;
     }
 
@@ -196,7 +195,7 @@ Deno.serve(async (req: Request) => {
       continue;
     }
 
-    const idempotencyKey = `ovr-auto-refund-${row.id}`.slice(0, 120);
+    const idempotencyKey = `ovr-auto-refund-${row.id}-${alreadyRefunded}`.slice(0, 120);
 
     if (dryRun) {
       refundedDeposits.push({
@@ -244,7 +243,33 @@ Deno.serve(async (req: Request) => {
       formParams.set('metadata[lodgify_reservation_id]', row.lodgify_reservation_id);
     }
 
+    const previousStatus = row.deposit_status;
+    let claimed = false;
+    let stripeSucceeded = false;
+
     try {
+      const claimUrl =
+        `${supabaseUrl}/rest/v1/ovr_security_deposits` +
+        `?id=eq.${encodeURIComponent(row.id)}` +
+        `&deposit_status=in.(collected,refunded_partial)` +
+        `&claim_hold=eq.false` +
+        `&refunded_amount_cents=eq.${alreadyRefunded}`;
+      const claimRes = await fetch(claimUrl, {
+        method: 'PATCH',
+        headers: { ...dbHeaders, 'Prefer': 'return=representation' },
+        body: JSON.stringify({
+          deposit_status: 'refund_processing',
+          auto_refund_attempted_at: nowIso,
+          updated_at: nowIso
+        })
+      });
+      await assertPatchOk(claimRes, 'claim_ovr_security_deposits');
+      const claimedRows = (await claimRes.json().catch(() => [])) as DepositRow[];
+      if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
+        continue;
+      }
+      claimed = true;
+
       const stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
         method: 'POST',
         headers: {
@@ -258,18 +283,24 @@ Deno.serve(async (req: Request) => {
       const stripeRefund = await stripeRes.json().catch(() => ({}));
       if (!stripeRes.ok || !stripeRefund?.id) {
         const stripeErr = String(stripeRefund?.error?.message || `Stripe refund failed (HTTP ${stripeRes.status}).`).slice(0, 500);
-        await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
-          method: 'PATCH',
-          headers: dbHeaders,
-          body: JSON.stringify({
-            auto_refund_attempted_at: nowIso,
-            auto_refund_error: stripeErr,
-            updated_at: nowIso
-          })
-        }), 'ovr_security_deposits');
+        await assertPatchOk(await fetch(
+          `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}&deposit_status=eq.refund_processing`,
+          {
+            method: 'PATCH',
+            headers: dbHeaders,
+            body: JSON.stringify({
+              deposit_status: previousStatus,
+              auto_refund_attempted_at: nowIso,
+              auto_refund_error: stripeErr,
+              updated_at: nowIso
+            })
+          }
+        ), 'revert_ovr_security_deposits_claim');
         errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: stripeErr });
         continue;
       }
+
+      stripeSucceeded = true;
 
       const resolvedChargeId =
         typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
@@ -321,14 +352,21 @@ Deno.serve(async (req: Request) => {
       });
     } catch (err) {
       const errMsg = String(err instanceof Error ? err.message : err || 'Unexpected auto-refund error.').slice(0, 500);
-      await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      const patchUrl = claimed && !stripeSucceeded
+        ? `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}&deposit_status=eq.refund_processing`
+        : `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`;
+      const patchPayload: Record<string, unknown> = {
+        auto_refund_attempted_at: nowIso,
+        auto_refund_error: errMsg,
+        updated_at: nowIso
+      };
+      if (claimed && !stripeSucceeded) {
+        patchPayload.deposit_status = previousStatus;
+      }
+      await assertPatchOk(await fetch(patchUrl, {
         method: 'PATCH',
         headers: dbHeaders,
-        body: JSON.stringify({
-          auto_refund_attempted_at: nowIso,
-          auto_refund_error: errMsg,
-          updated_at: nowIso
-        })
+        body: JSON.stringify(patchPayload)
       }), 'ovr_security_deposits');
       errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: errMsg });
     }
@@ -348,4 +386,8 @@ Deno.serve(async (req: Request) => {
     errors.length > 0 ? 500 : 200,
     origin
   );
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve(handleRequest);
+}
