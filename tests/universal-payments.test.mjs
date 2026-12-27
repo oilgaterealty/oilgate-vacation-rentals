@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -713,4 +714,43 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(depOverride.ok, true);
   assert.equal(depOverride.depositAmountCents, 25000);
   assert.equal(depOverride.depositRule.tier, 'override');
+});
+
+test('getCurrentOilgateUserId reads window.OilgateAccount.getState()?.user?.id with null fallback', () => {
+  const uiJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const fnMatch = uiJs.match(/function getCurrentOilgateUserId\(\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(fnMatch, 'getCurrentOilgateUserId() definition must exist in payments/universal-payments.js');
+
+  const fnSource = fnMatch[0];
+  assert.match(fnSource, /window\.OilgateAccount\?\.getState\?\.\(\)/);
+  assert.match(fnSource, /\?\.user\?\.id\s*\|\|\s*null/);
+  assert.doesNotMatch(fnSource, /getSession/);
+
+  const evalWithAccount = (OilgateAccount) => {
+    const sandbox = { window: OilgateAccount === undefined ? {} : { OilgateAccount } };
+    return vm.runInNewContext(`(${fnSource})()`, sandbox);
+  };
+
+  assert.equal(evalWithAccount(undefined), null);
+  assert.equal(evalWithAccount(null), null);
+  assert.equal(evalWithAccount({}), null);
+  assert.equal(evalWithAccount({ session: { user: { id: 'legacy-ignored' } }, user: { id: 'legacy-ignored-2' } }), null);
+  assert.equal(evalWithAccount({ getState: () => ({ signedIn: false, user: null }) }), null);
+  assert.equal(evalWithAccount({ getState: () => ({ signedIn: true, user: { id: '' } }) }), null);
+  assert.equal(evalWithAccount({ getState: () => { throw new Error('boom'); } }), null);
+  assert.equal(evalWithAccount({ getState: () => ({ signedIn: true, user: { id: 'og-user-123' } }) }), 'og-user-123');
+});
+
+test('both Stripe confirmPayment() calls pass confirmParams.receipt_email after validateGuestInputs()', () => {
+  const uiJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+
+  const expressMatch = uiJs.match(/expressEl\.on\('confirm',[\s\S]*?await stripe\.confirmPayment\(\{[\s\S]*?\}\);/);
+  assert.ok(expressMatch, 'Express Checkout confirm handler must call stripe.confirmPayment()');
+  assert.match(expressMatch[0], /if \(!validateGuestInputs\(\)\)/);
+  assert.match(expressMatch[0], /confirmParams:\s*\{[\s\S]*?receipt_email:\s*evEmail \|\| state\.guestEmail,/);
+
+  const cardMatch = uiJs.match(/form\.addEventListener\('submit',[\s\S]*?await state\.stripeInstance\.confirmPayment\(\{[\s\S]*?\}\);/);
+  assert.ok(cardMatch, 'Card form submit handler must call state.stripeInstance.confirmPayment()');
+  assert.match(cardMatch[0], /if \(!validateGuestInputs\(\)\) return;/);
+  assert.match(cardMatch[0], /confirmParams:\s*\{[\s\S]*?receipt_email:\s*state\.guestEmail,/);
 });

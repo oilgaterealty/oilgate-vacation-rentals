@@ -659,8 +659,8 @@ export async function mountUniversalCheckout({
 
   function getCurrentOilgateUserId() {
     try {
-      const acc = window.OilgateAccount;
-      return (acc?.getSession?.() || acc?.session)?.user?.id || acc?.user?.id || null;
+      const accountState = window.OilgateAccount?.getState?.();
+      return accountState?.user?.id || null;
     } catch { return null; }
   }
 
@@ -1492,6 +1492,7 @@ export async function mountUniversalCheckout({
             elements: walletElements,
             confirmParams: {
               return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+              receipt_email: evEmail || state.guestEmail,
               payment_method_data: {
                 billing_details: {
                   name: evName || state.guestName,
@@ -1929,6 +1930,7 @@ export async function mountUniversalCheckout({
         elements: state.elements,
         confirmParams: {
           return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+          receipt_email: state.guestEmail,
           payment_method_data: {
             billing_details: {
               name: normalizeGuestName(state.guestName),
