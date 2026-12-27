@@ -1744,31 +1744,6 @@ export async function mountUniversalCheckout({
       const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
       state.stripeInstance = stripe;
 
-      const returnedClientSecret = urlParams.get('payment_intent_client_secret');
-      if (returnedClientSecret) {
-        const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecret);
-        if (paymentIntent) {
-          returnStatusEl.hidden = false;
-          if (paymentIntent.status === 'succeeded') {
-            returnStatusEl.className = 'up-status-banner is-success';
-            returnStatusEl.textContent = isDepositOnly
-              ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
-              : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
-            const savedCtx = loadPendingBookingContext() || {};
-            triggerDiditVerification({
-              ...savedCtx,
-              bookingRef: savedCtx.bookingRef || paymentIntent.id
-            });
-          } else if (paymentIntent.status === 'processing') {
-            returnStatusEl.className = 'up-status-banner is-info';
-            returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly.';
-          } else {
-            returnStatusEl.className = 'up-status-banner is-error';
-            returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
-          }
-        }
-      }
-
       const payload = buildPaymentIntentPayload({
         checkoutMode: state.checkoutMode,
         propertyId: state.propertyId,
@@ -2597,9 +2572,13 @@ export async function mountUniversalCheckout({
     }
   });
 
-  renderQuote();
+  const returnedClientSecretEarly = urlParams.get('payment_intent_client_secret');
+  const isDiditReturn = urlParams.get('didit_return') === '1';
+  if (!returnedClientSecretEarly) {
+    renderQuote();
+  }
   const policyTiersEndpoint = resolvedConfig?.securityDeposit?.policyTiersEndpoint || '';
-  if (policyTiersEndpoint && typeof fetch === 'function') {
+  if (!returnedClientSecretEarly && policyTiersEndpoint && typeof fetch === 'function') {
     fetch(policyTiersEndpoint, { headers: { Accept: 'application/json' } })
       .then((res) => (res.ok ? res.json() : null))
       .then((payload) => {
@@ -2614,7 +2593,6 @@ export async function mountUniversalCheckout({
   }
   selectPaymentMethod(state.selectedMethod || 'card');
   const previewConfirmed = String(urlParams.get('preview_confirmed') || '').trim().toLowerCase();
-  const isDiditReturn = urlParams.get('didit_return') === '1';
   if (previewConfirmed === 'pending' || previewConfirmed === 'verified') {
     const q = computeQuote();
     renderDiditCard({
@@ -2632,18 +2610,72 @@ export async function mountUniversalCheckout({
     const returnStatus = urlParams.get('status') || '';
     pollDiditStatus(returnRef, { autoPoll: true, sessionId: returnSessionId, urlStatus: returnStatus });
   } else {
-    let initialQuoteOk = true;
-    let initialQuote = null;
-    if (typeof quoteResolver !== 'function') {
-      initialQuote = await fetchStayQuote();
-      initialQuoteOk = Boolean(initialQuote?.ok);
+    // Item 2: check Stripe return payment_intent_client_secret FIRST before any quote or new payment.
+    let stopForStripeReturn = false;
+    if (returnedClientSecretEarly && resolvedConfig.stripePublishableKey) {
+      try {
+        const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
+        const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
+        state.stripeInstance = stripe;
+        const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecretEarly);
+        if (paymentIntent) {
+          returnStatusEl.hidden = false;
+          const hideReturnControls = () => {
+            setPaymentControlsDisabled(true);
+            const methodGrid = root.querySelector('[data-up-method-grid]');
+            if (stripeArea) stripeArea.hidden = true;
+            if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+            if (paypalSlotEl) paypalSlotEl.hidden = true;
+            if (expressWrapEl) expressWrapEl.hidden = true;
+            if (methodGrid) methodGrid.hidden = true;
+            if (previewBox) previewBox.hidden = true;
+          };
+          if (paymentIntent.status === 'succeeded') {
+            returnStatusEl.className = 'up-status-banner is-success';
+            returnStatusEl.textContent = isDepositOnly
+              ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
+              : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
+            clearCheckoutAttempt();
+            hideReturnControls();
+            const savedCtx = loadPendingBookingContext() || {};
+            await triggerDiditVerification({
+              ...savedCtx,
+              bookingRef: savedCtx.bookingRef || paymentIntent.id
+            });
+            stopForStripeReturn = true;
+          } else if (paymentIntent.status === 'processing') {
+            returnStatusEl.className = 'up-status-banner is-info';
+            returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
+            clearCheckoutAttempt();
+            hideReturnControls();
+            stopForStripeReturn = true;
+          } else {
+            returnStatusEl.className = 'up-status-banner is-error';
+            returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
+          }
+        }
+      } catch {
+        returnStatusEl.hidden = false;
+        returnStatusEl.className = 'up-status-banner is-error';
+        returnStatusEl.textContent = 'We could not confirm your payment status yet. Please check your email before paying again.';
+        stopForStripeReturn = true;
+      }
     }
-    if (validation.capabilities.paypalSdkReady && initialQuoteOk) {
-      setPaypalControlsDisabled(false);
-      await mountPaypalVenmoButtons(initialQuote || renderQuote());
-    }
-    if (validation.readyForStripe && initialQuoteOk) {
-      await initializeStripeElements();
+    if (!stopForStripeReturn) {
+      if (returnedClientSecretEarly) renderQuote();
+      let initialQuoteOk = true;
+      let initialQuote = null;
+      if (typeof quoteResolver !== 'function') {
+        initialQuote = await fetchStayQuote();
+        initialQuoteOk = Boolean(initialQuote?.ok);
+      }
+      if (validation.capabilities.paypalSdkReady && initialQuoteOk) {
+        setPaypalControlsDisabled(false);
+        await mountPaypalVenmoButtons(initialQuote || renderQuote());
+      }
+      if (validation.readyForStripe && initialQuoteOk) {
+        await initializeStripeElements();
+      }
     }
   }
 

@@ -2291,3 +2291,97 @@ test('Item 9: unticking or ticking Save card updates setup_future_usage on reuse
   assert.equal((await pRej.json()).code, 'consent_rebuild_required');
   assert.deepEqual(canceledIds, ['pi_i9_1']);
 });
+
+// ============================================================================
+// Item 2: Check payment_intent_client_secret FIRST before any quote or new payment
+// ============================================================================
+
+test('Item 2: Stripe return checks payment_intent_client_secret first and stops on succeeded/processing with 0 quote or create calls', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    paypalCreateOrderEndpoint: 'https://fake.local/paypal-create-order',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: true, venmo: false },
+    paypalVenmo: { enabled: true, clientId: 'pp_client_fake' }
+  };
+
+  for (const status of ['succeeded', 'processing']) {
+    let quoteCalls = 0;
+    let createCalls = 0;
+    let retrieveCalls = 0;
+    const env = createFakeCheckoutEnv({
+      search: `?payment_intent=pi_ret_${status}&payment_intent_client_secret=pi_ret_${status}_secret_abc&redirect_status=${status}`,
+      stripe: () => ({
+        retrievePaymentIntent: async () => {
+          retrieveCalls += 1;
+          return { paymentIntent: { id: `pi_ret_${status}`, status } };
+        },
+        elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) })
+      }),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('stay-quote')) { quoteCalls += 1; return new Response('boom', { status: 500 }); }
+        if (u.includes('create-payment-intent') || u.includes('paypal-create-order')) { createCalls += 1; return new Response('boom', { status: 500 }); }
+        return new Response('{}', { status: 200 });
+      }
+    });
+    env.storage.set('ovr_checkout_attempt_v1', JSON.stringify({ attemptKey: 'att-stale-2', paymentIntentId: `pi_ret_${status}` }));
+    try {
+      await mountUniversalCheckout({
+        root: env.root, config: cfg, pricesData: {},
+        quoteFetcher: async () => { quoteCalls += 1; return new Response('boom', { status: 500 }); }
+      });
+      assert.equal(retrieveCalls, 1, `${status}: must call retrievePaymentIntent first`);
+      assert.equal(quoteCalls, 0, `${status}: must NOT call stay-quote on Stripe return`);
+      assert.equal(createCalls, 0, `${status}: must NOT create any new payment on Stripe return`);
+      assert.equal(env.storage.get('ovr_checkout_attempt_v1') || null, null, `${status}: must clear checkout attempt`);
+      if (status === 'succeeded') {
+        assert.equal(env.bySelector.get('[data-up-return-status]').className.includes('is-success'), true);
+        assert.equal(env.bySelector.get('[data-up-didit-card]').hidden, false, 'succeeded return must display confirmed card');
+        assert.equal(env.bySelector.get('[data-up-form]').hidden, true, 'succeeded return must hide checkout form');
+      } else {
+        assert.equal(env.bySelector.get('[data-up-return-status]').hidden, false);
+        assert.equal(env.bySelector.get('[data-up-return-status]').className.includes('is-info'), true);
+        assert.match(env.bySelector.get('[data-up-return-status]').textContent, /do not pay again/i);
+      }
+    } finally {
+      env.restore();
+    }
+  }
+
+  // Failed redirect (requires_payment_method): shows error banner and proceeds to load quote normally
+  let quoteCallsFail = 0;
+  const envFail = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2&payment_intent=pi_ret_fail&payment_intent_client_secret=pi_ret_fail_sec',
+    stripe: () => ({
+      retrievePaymentIntent: async () => ({ paymentIntent: { id: 'pi_ret_fail', status: 'requires_payment_method' } }),
+      elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) })
+    }),
+    paypal: { FUNDING: { PAYPAL: 'paypal' }, Buttons: () => ({ isEligible: () => true, render: async () => {} }) },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('stay-quote')) {
+        quoteCallsFail += 1;
+        return new Response(JSON.stringify({ ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500, discountCents: 0, feesCents: 0, taxCents: 4594, lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 }), { status: 200 });
+      }
+      if (u.includes('create-payment-intent')) return new Response(JSON.stringify({ clientSecret: 'cs_retry_2', paymentIntentId: 'pi_retry_2' }), { status: 200 });
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    await mountUniversalCheckout({
+      root: envFail.root, config: cfg, pricesData: {},
+      quoteFetcher: async () => {
+        quoteCallsFail += 1;
+        return new Response(JSON.stringify({ ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500, discountCents: 0, feesCents: 0, taxCents: 4594, lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 }), { status: 200 });
+      }
+    });
+    assert.equal(envFail.bySelector.get('[data-up-return-status]').className.includes('is-error'), true);
+    assert.ok(quoteCallsFail >= 1, 'failed redirect must fall through to load checkout normally');
+  } finally {
+    envFail.restore();
+  }
+});
