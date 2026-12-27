@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import vm from 'node:vm';
+import { stripTypeScriptTypes } from 'node:module';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -3571,5 +3572,521 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
       true,
       'Documents current mojibake defect pending owner-approved fix in protected direct/index.html'
     );
+  });
+});
+
+describe('Rewards math alignment, Stripe quote UI sync, and PayPal rewards & pre-capture verification', () => {
+  const UNIVERSAL_PAYMENTS_SRC = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const PAYPAL_CAPTURE_TS = fs.readFileSync(path.join(ROOT, 'supabase/functions/paypal-capture-order/index.ts'), 'utf8');
+  const LODGIFY_SHARED_TS = fs.readFileSync(path.join(ROOT, 'supabase/functions/_shared/lodgify.ts'), 'utf8');
+
+  function loadPaypalCaptureHandler({ env = {}, fetchImpl }) {
+    const lodgifyJs = stripTypeScriptTypes(LODGIFY_SHARED_TS, { mode: 'strip' })
+      .replace(/\bexport\s+async\s+function\s+/g, 'async function ')
+      .replace(/\bexport\s+function\s+/g, 'function ')
+      .replace(/\bexport\s+const\s+/g, 'const ');
+
+    const lodgifySandbox = {
+      fetch: fetchImpl,
+      URL,
+      URLSearchParams,
+      Date,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Set,
+      Map,
+      RegExp,
+      Error,
+      Promise,
+      AbortController,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    vm.runInNewContext(
+      `${lodgifyJs}\nthis.__exports = { LODGIFY_ROOM_TYPES, checkLodgifyAvailability, syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, isValidGuestEmail, cleanGuestPhone };`,
+      lodgifySandbox,
+      { filename: 'supabase/functions/_shared/lodgify.ts' }
+    );
+
+    const paypalJs = stripTypeScriptTypes(PAYPAL_CAPTURE_TS, { mode: 'strip' })
+      .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\.\/_shared\/lodgify\.ts['"];?/m, '');
+
+    let capturedHandler = null;
+    const defaultEnv = {
+      SUPABASE_URL: 'https://mock.supabase.local',
+      SUPABASE_SERVICE_ROLE_KEY: 'mock-service-role-key',
+      LODGIFY_API_KEY: 'mock-lodgify-key',
+      PAYPAL_CLIENT_ID: 'mock-pp-client',
+      PAYPAL_CLIENT_SECRET: 'mock-pp-secret',
+      PAYPAL_API_BASE: 'https://api-m.sandbox.paypal.com',
+      OVR_TAX_RATE: '0.1225',
+      ...env,
+    };
+    const paypalSandbox = {
+      ...lodgifySandbox.__exports,
+      Deno: {
+        env: { get: (k) => (Object.prototype.hasOwnProperty.call(defaultEnv, k) ? defaultEnv[k] : undefined) },
+        serve: (fn) => { capturedHandler = fn; },
+      },
+      fetch: fetchImpl,
+      Request,
+      Response,
+      Headers,
+      URL,
+      URLSearchParams,
+      Date,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Set,
+      Map,
+      RegExp,
+      Error,
+      Promise,
+      JSON,
+      btoa,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    vm.runInNewContext(paypalJs, paypalSandbox, { filename: 'supabase/functions/paypal-capture-order/index.ts' });
+    assert.equal(typeof capturedHandler, 'function', 'paypal-capture-order must register Deno.serve handler');
+    return capturedHandler;
+  }
+
+  function createMockSupabaseAndPaypal({
+    initialPoints = 34500,
+    referrerCode = 'FRIEND-25',
+    orderAmountValue,
+    orderCurrency = 'USD',
+    initialOrderStatus = 'APPROVED',
+  }) {
+    const db = {
+      bookings: [],
+      deposits: [],
+      loyaltyAccounts: [
+        {
+          id: 'acct-guest-1',
+          oilgate_user_id: 'og-user-123',
+          guest_email: 'guest@example.com',
+          points_balance: initialPoints,
+          referral_code: 'GUEST-OWN',
+        },
+        {
+          id: 'acct-referrer-1',
+          oilgate_user_id: 'og-referrer-999',
+          guest_email: 'referrer@example.com',
+          points_balance: 5000,
+          referral_code: referrerCode,
+        },
+      ],
+      loyaltyLedger: [],
+      referrals: [],
+    };
+
+    let paypalOrderStatus = initialOrderStatus;
+    let captureCallCount = 0;
+
+    const jsonRes = (body, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+    const fetchImpl = async (urlInput, init = {}) => {
+      const url = new URL(String(urlInput));
+      const method = String(init.method || 'GET').toUpperCase();
+      let body = null;
+      if (init.body) {
+        try { body = JSON.parse(String(init.body)); } catch { body = String(init.body); }
+      }
+
+      // Oilgate ID JWT verification
+      if (url.hostname === 'qapbcjvcslablonfpuyd.supabase.co' && url.pathname === '/auth/v1/user') {
+        const auth = String(init.headers?.Authorization || init.headers?.authorization || '');
+        if (auth === 'Bearer valid-ogid-jwt') {
+          return jsonRes({ id: 'og-user-123', email: 'guest@example.com' });
+        }
+        return jsonRes({ error: 'unauthorized' }, 401);
+      }
+
+      // Lodgify availability + booking sync
+      if (url.hostname === 'api.lodgify.com') {
+        if (url.pathname.startsWith('/v2/availability/')) {
+          return jsonRes([{ is_available: true, available: 1 }]);
+        }
+        if (url.pathname === '/v1/reservation/booking' && method === 'POST') {
+          return jsonRes({ id: 987654 });
+        }
+        if (url.pathname.includes('/v1/reservation/booking/') && method === 'PUT') {
+          return jsonRes({ ok: true });
+        }
+      }
+
+      // PayPal OAuth, GET order, POST capture
+      if (url.hostname === 'api-m.sandbox.paypal.com') {
+        if (url.pathname === '/v1/oauth2/token' && method === 'POST') {
+          return jsonRes({ access_token: 'mock-pp-token' });
+        }
+        const orderMatch = url.pathname.match(/^\/v2\/checkout\/orders\/([^/]+)$/);
+        if (orderMatch && method === 'GET') {
+          const orderObj = {
+            id: orderMatch[1],
+            status: paypalOrderStatus,
+            payer: {
+              name: { given_name: 'Jordan', surname: 'Taylor' },
+              email_address: 'guest@example.com',
+            },
+            purchase_units: [
+              {
+                amount: { currency_code: orderCurrency, value: orderAmountValue },
+                ...(paypalOrderStatus === 'COMPLETED'
+                  ? { payments: { captures: [{ amount: { currency_code: orderCurrency, value: orderAmountValue } }] } }
+                  : {}),
+              },
+            ],
+          };
+          return jsonRes(orderObj);
+        }
+        const capMatch = url.pathname.match(/^\/v2\/checkout\/orders\/([^/]+)\/capture$/);
+        if (capMatch && method === 'POST') {
+          captureCallCount += 1;
+          paypalOrderStatus = 'COMPLETED';
+          return jsonRes({
+            id: capMatch[1],
+            status: 'COMPLETED',
+            payer: {
+              name: { given_name: 'Jordan', surname: 'Taylor' },
+              email_address: 'guest@example.com',
+            },
+            purchase_units: [
+              {
+                amount: { currency_code: orderCurrency, value: orderAmountValue },
+                payments: { captures: [{ amount: { currency_code: orderCurrency, value: orderAmountValue } }] },
+              },
+            ],
+          });
+        }
+      }
+
+      // Mock Supabase REST API
+      if (url.hostname === 'mock.supabase.local') {
+        const table = url.pathname.replace(/^\/rest\/v1\//, '');
+        if (table === 'ovr_bookings') {
+          if (method === 'GET') {
+            const orderEq = url.searchParams.get('paypal_order_id')?.replace(/^eq\./, '');
+            const matches = orderEq ? db.bookings.filter((r) => r.paypal_order_id === orderEq) : db.bookings;
+            return jsonRes(matches);
+          }
+          if (method === 'POST') {
+            const row = { id: `bk-${db.bookings.length + 1}`, ...body };
+            db.bookings.push(row);
+            return jsonRes([row], 201);
+          }
+          if (method === 'PATCH') {
+            const idEq = url.searchParams.get('id')?.replace(/^eq\./, '');
+            const row = db.bookings.find((r) => r.id === idEq);
+            if (row) Object.assign(row, body);
+            return jsonRes(row ? [row] : []);
+          }
+        }
+        if (table === 'ovr_security_deposits' && method === 'POST') {
+          db.deposits.push({ id: `dep-${db.deposits.length + 1}`, ...body });
+          return jsonRes([], 201);
+        }
+        if (table === 'ovr_loyalty_accounts') {
+          if (method === 'GET') {
+            const uidEq = url.searchParams.get('oilgate_user_id')?.replace(/^eq\./, '');
+            const refEq = url.searchParams.get('referral_code')?.replace(/^eq\./, '');
+            const emailEq = url.searchParams.get('guest_email')?.replace(/^eq\./, '');
+            const matches = db.loyaltyAccounts.filter((a) => {
+              if (uidEq && a.oilgate_user_id !== uidEq) return false;
+              if (refEq && a.referral_code !== refEq) return false;
+              if (emailEq && a.guest_email !== emailEq) return false;
+              return true;
+            });
+            return jsonRes(matches);
+          }
+          if (method === 'PATCH') {
+            const idEq = url.searchParams.get('id')?.replace(/^eq\./, '');
+            const acct = db.loyaltyAccounts.find((a) => a.id === idEq);
+            if (acct) Object.assign(acct, body);
+            return jsonRes(acct ? [acct] : []);
+          }
+        }
+        if (table === 'ovr_loyalty_ledger') {
+          if (method === 'GET') {
+            const refEq = url.searchParams.get('booking_ref')?.replace(/^eq\./, '');
+            const reasonEq = url.searchParams.get('reason')?.replace(/^eq\./, '');
+            const matches = db.loyaltyLedger.filter((r) => {
+              if (refEq && r.booking_ref !== refEq) return false;
+              if (reasonEq && r.reason !== reasonEq) return false;
+              return true;
+            });
+            return jsonRes(matches);
+          }
+          if (method === 'POST') {
+            const row = { id: `led-${db.loyaltyLedger.length + 1}`, ...body };
+            db.loyaltyLedger.push(row);
+            return jsonRes([row], 201);
+          }
+        }
+        if (table === 'ovr_referrals') {
+          if (method === 'GET') {
+            const refEq = url.searchParams.get('booking_ref')?.replace(/^eq\./, '');
+            const matches = refEq ? db.referrals.filter((r) => r.booking_ref === refEq) : db.referrals;
+            return jsonRes(matches);
+          }
+          if (method === 'POST') {
+            const row = { id: `ref-${db.referrals.length + 1}`, ...body };
+            db.referrals.push(row);
+            return jsonRes([row], 201);
+          }
+          if (method === 'PATCH') {
+            const idEq = url.searchParams.get('id')?.replace(/^eq\./, '');
+            const row = db.referrals.find((r) => r.id === idEq);
+            if (row) Object.assign(row, body);
+            return jsonRes(row ? [row] : []);
+          }
+        }
+      }
+
+      throw new Error(`Unexpected external fetch in offline test: ${method} ${url.toString()}`);
+    };
+
+    return { db, fetchImpl, getCaptureCallCount: () => captureCallCount };
+  }
+
+  test('1. Client rewards rounding uses whole-dollar 2,000-pt increments and syncServerQuoteToDom updates Stripe UI immediately', () => {
+    // Verify universal-payments.js uses whole-dollar truncation and removes fractional-cent formula
+    assert.equal(
+      UNIVERSAL_PAYMENTS_SRC.includes('Math.floor((state.pointsBalance * 100) / 2000)'),
+      false,
+      'universal-payments.js must not compute fractional-cent rewards discounts'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_SRC,
+      /Math\.floor\(state\.pointsBalance\s*\/\s*2000\)/,
+      'renderQuote and syncRewardsBox must truncate points to whole-dollar 2,000-pt increments'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_SRC,
+      /syncServerQuoteToDom\(root,\s*btnTotal,\s*state,\s*data\);/,
+      'initializeStripeElements must sync UI totals and rewards summary from create-payment-intent response'
+    );
+
+    // Execute real syncServerQuoteToDom from universal-payments.js against a mock DOM
+    const fnMatch = UNIVERSAL_PAYMENTS_SRC.match(/function syncServerQuoteToDom\([\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'universal-payments.js must define syncServerQuoteToDom');
+    const sandbox = {
+      formatUsd: (cents) => `$${(Number(cents || 0) / 100).toFixed(2)}`,
+      Number,
+      Math,
+    };
+    vm.runInNewContext(`${fnMatch[0]}\nthis.syncServerQuoteToDom = syncServerQuoteToDom;`, sandbox);
+
+    const totalEl = { textContent: '$353.73' };
+    const btnTotal = { textContent: '$353.73' };
+    const pointsRow = { hidden: true };
+    const pointsLabel = { textContent: '' };
+    const pointsDiscountEl = { textContent: '$0.00' };
+    const root = {
+      querySelector: (sel) => {
+        if (sel === '[data-up-total]') return totalEl;
+        if (sel === '[data-up-points-row]') return pointsRow;
+        if (sel === '[data-up-points-label]') return pointsLabel;
+        if (sel === '[data-up-points-discount]') return pointsDiscountEl;
+        return null;
+      },
+    };
+    const state = { redeemPoints: 0, pointsDiscountCents: 0 };
+
+    // Case A: server returns 34,000 pts (-$17.00) and authoritative totalCents differing from local estimate
+    sandbox.syncServerQuoteToDom(root, btnTotal, state, {
+      pointsRedeemed: 34000,
+      pointsDiscountCents: 1700,
+      quote: { totalCents: 33673, pointsRedeemed: 34000, pointsDiscountCents: 1700 },
+    });
+    assert.equal(totalEl.textContent, '$336.73');
+    assert.equal(btnTotal.textContent, '$336.73');
+    assert.equal(pointsRow.hidden, false);
+    assert.equal(pointsLabel.textContent, 'Oilgate ID Rewards (34,000 pts)');
+    assert.equal(pointsDiscountEl.textContent, '-$17.00');
+    assert.equal(state.redeemPoints, 34000);
+    assert.equal(state.pointsDiscountCents, 1700);
+
+    // Case B: server returns 0 points redeemed (e.g. balance changed in another tab)
+    sandbox.syncServerQuoteToDom(root, btnTotal, state, {
+      pointsRedeemed: 0,
+      pointsDiscountCents: 0,
+      quote: { totalCents: 35373, pointsRedeemed: 0, pointsDiscountCents: 0 },
+    });
+    assert.equal(totalEl.textContent, '$353.73');
+    assert.equal(btnTotal.textContent, '$353.73');
+    assert.equal(pointsRow.hidden, true);
+    assert.equal(pointsDiscountEl.textContent, '-$0.00');
+    assert.equal(state.redeemPoints, 0);
+    assert.equal(state.pointsDiscountCents, 0);
+  });
+
+  test('2. PayPal pre-capture validation rejects underpaid orders and non-USD currency with HTTP 400 amount_mismatch and zero capture calls', async () => {
+    const propertyCases = [
+      { propertyId: '603326', nightlyCents: 11302 },
+      { propertyId: '603323', nightlyCents: 11674 },
+      { propertyId: '728474', nightlyCents: 11738 },
+    ];
+
+    for (const tc of propertyCases) {
+      const subtotal = tc.nightlyCents * 2;
+      const tax = Math.round(subtotal * 0.1225);
+      const expectedTotalCents = subtotal + tax + 10000;
+      const underpaidValue = ((expectedTotalCents - 50) / 100).toFixed(2);
+
+      // Underpaid order must be rejected BEFORE POST /capture
+      const underpaidMock = createMockSupabaseAndPaypal({ orderAmountValue: underpaidValue });
+      const underpaidHandler = loadPaypalCaptureHandler({ fetchImpl: underpaidMock.fetchImpl });
+      const res = await underpaidHandler(
+        new Request('https://mock.supabase.local/functions/v1/paypal-capture-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', origin: 'https://vacationrentals.oilgaterealty.com' },
+          body: JSON.stringify({
+            orderId: `PP-UNDERPAID-${tc.propertyId}`,
+            propertyId: tc.propertyId,
+            mode: 'stay_with_deposit',
+            arrival: FUTURE_U1_IN,
+            departure: FUTURE_U1_OUT,
+            guests: 2,
+            guestName: 'Jordan Taylor',
+            guestEmail: 'guest@example.com',
+          }),
+        })
+      );
+      const json = await res.json();
+      assert.equal(res.status, 400, `${tc.propertyId}: underpaid order must return HTTP 400`);
+      assert.equal(json.code, 'amount_mismatch', `${tc.propertyId}: must return code amount_mismatch`);
+      assert.equal(underpaidMock.getCaptureCallCount(), 0, `${tc.propertyId}: must NEVER call PayPal /capture on mismatch`);
+      assert.equal(underpaidMock.db.bookings.length, 0, `${tc.propertyId}: must not insert ovr_bookings on mismatch`);
+
+      // Non-USD currency must also be rejected BEFORE POST /capture
+      const eurMock = createMockSupabaseAndPaypal({
+        orderAmountValue: (expectedTotalCents / 100).toFixed(2),
+        orderCurrency: 'EUR',
+      });
+      const eurHandler = loadPaypalCaptureHandler({ fetchImpl: eurMock.fetchImpl });
+      const eurRes = await eurHandler(
+        new Request('https://mock.supabase.local/functions/v1/paypal-capture-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', origin: 'https://vacationrentals.oilgaterealty.com' },
+          body: JSON.stringify({
+            orderId: `PP-EUR-${tc.propertyId}`,
+            propertyId: tc.propertyId,
+            mode: 'stay_with_deposit',
+            arrival: FUTURE_U1_IN,
+            departure: FUTURE_U1_OUT,
+            guests: 2,
+          }),
+        })
+      );
+      const eurJson = await eurRes.json();
+      assert.equal(eurRes.status, 400, `${tc.propertyId}: non-USD currency must return HTTP 400`);
+      assert.equal(eurJson.code, 'amount_mismatch', `${tc.propertyId}: non-USD must return code amount_mismatch`);
+      assert.equal(eurMock.getCaptureCallCount(), 0, `${tc.propertyId}: non-USD must NEVER call PayPal /capture`);
+    }
+  });
+
+  test('3. PayPal and Venmo rewards redemption (34,500 pts -> -$17.00 / 34,000 pts) and referral attribution persist idempotently across all 3 properties', async () => {
+    const propertyCases = [
+      { propertyId: '603326', nightlyCents: 11302, fundingSource: 'paypal' },
+      { propertyId: '603323', nightlyCents: 11674, fundingSource: 'venmo' },
+      { propertyId: '728474', nightlyCents: 11738, fundingSource: 'paypal' },
+    ];
+
+    for (const tc of propertyCases) {
+      const subtotal = tc.nightlyCents * 2;
+      const tax = Math.round(subtotal * 0.1225);
+      const expectedDiscountCents = 1700; // floor(34500 / 2000) * 100
+      const expectedTotalCents = subtotal + tax - expectedDiscountCents + 10000;
+      const orderId = `PP-REWARDS-${tc.propertyId}`;
+
+      const mock = createMockSupabaseAndPaypal({
+        initialPoints: 34500,
+        referrerCode: 'FRIEND-25',
+        orderAmountValue: (expectedTotalCents / 100).toFixed(2),
+      });
+      const handler = loadPaypalCaptureHandler({ fetchImpl: mock.fetchImpl });
+
+      const makeReq = () =>
+        new Request('https://mock.supabase.local/functions/v1/paypal-capture-order', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer valid-ogid-jwt',
+            origin: 'https://vacationrentals.oilgaterealty.com',
+          },
+          body: JSON.stringify({
+            orderId,
+            propertyId: tc.propertyId,
+            mode: 'stay_with_deposit',
+            arrival: FUTURE_U1_IN,
+            departure: FUTURE_U1_OUT,
+            guests: 2,
+            guestName: 'Jordan Taylor',
+            guestEmail: 'guest@example.com',
+            fundingSource: tc.fundingSource,
+            oilgateUserId: 'og-user-123',
+            referralCode: ' friend-25 ',
+            redeemPoints: 34000,
+          }),
+        });
+
+      // First call captures discounted order, writes booking, deducts points once, records referral
+      const res1 = await handler(makeReq());
+      const json1 = await res1.json();
+      assert.equal(res1.status, 200, `${tc.propertyId} (${tc.fundingSource}): expected HTTP 200, got ${JSON.stringify(json1)}`);
+      assert.equal(json1.ok, true);
+      assert.equal(json1.totalCents, expectedTotalCents);
+      assert.equal(json1.pointsRedeemed, 34000);
+      assert.equal(json1.pointsDiscountCents, 1700);
+      assert.equal(json1.referralCode, 'FRIEND-25');
+      assert.equal(mock.getCaptureCallCount(), 1, `${tc.propertyId}: PayPal /capture must be called exactly once`);
+
+      assert.equal(mock.db.bookings.length, 1);
+      const bk = mock.db.bookings[0];
+      assert.equal(bk.points_redeemed, 34000);
+      assert.equal(bk.points_discount_cents, 1700);
+      assert.equal(bk.referral_code, 'FRIEND-25');
+      assert.equal(bk.payment_method_type, tc.fundingSource);
+      assert.equal(bk.total_cents, expectedTotalCents);
+
+      assert.equal(mock.db.loyaltyLedger.length, 1, `${tc.propertyId}: must insert one redemption ledger entry`);
+      assert.equal(mock.db.loyaltyLedger[0].points_delta, -34000);
+      assert.equal(mock.db.loyaltyLedger[0].reason, 'redemption');
+      assert.equal(mock.db.loyaltyLedger[0].booking_ref, bk.booking_ref);
+
+      const guestAcct = mock.db.loyaltyAccounts.find((a) => a.oilgate_user_id === 'og-user-123');
+      assert.equal(guestAcct.points_balance, 500, `${tc.propertyId}: balance must deduct 34,500 -> 500`);
+
+      assert.equal(mock.db.referrals.length, 1, `${tc.propertyId}: must insert one ovr_referrals row`);
+      assert.equal(mock.db.referrals[0].referral_code, 'FRIEND-25');
+      assert.equal(mock.db.referrals[0].status, 'booked');
+      assert.equal(mock.db.referrals[0].points_awarded, 2500);
+      assert.equal(mock.db.referrals[0].booking_ref, bk.booking_ref);
+
+      // Retried call with same orderId must be idempotent (no second capture, no double point deduction)
+      const res2 = await handler(makeReq());
+      const json2 = await res2.json();
+      assert.equal(res2.status, 200, `${tc.propertyId}: idempotent retry must return HTTP 200`);
+      assert.equal(json2.ok, true);
+      assert.equal(mock.getCaptureCallCount(), 1, `${tc.propertyId}: retry must not call /capture again`);
+      assert.equal(mock.db.bookings.length, 1, `${tc.propertyId}: retry must not duplicate ovr_bookings`);
+      assert.equal(mock.db.loyaltyLedger.length, 1, `${tc.propertyId}: retry must not duplicate ovr_loyalty_ledger`);
+      assert.equal(guestAcct.points_balance, 500, `${tc.propertyId}: retry must not double-deduct points`);
+      assert.equal(mock.db.referrals.length, 1, `${tc.propertyId}: retry must not duplicate ovr_referrals`);
+    }
   });
 });

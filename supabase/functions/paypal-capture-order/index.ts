@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture: fail-closed Lodgify availability check BEFORE capture,
 // server-side Oilgate ID JWT verification, authoritative total/deposit tier check,
 // payer hydration, dynamic sandbox/live mode, idempotent ovr_bookings insert,
@@ -32,6 +32,136 @@ const NIGHTLY_RATES_CENTS: Record<string, number> = {
 };
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
+const POINTS_PER_DOLLAR_REDEEM = 2000;
+
+function normalizeReferralCode(raw: unknown): string | null {
+  const clean = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
+  return clean.length >= 3 ? clean : null;
+}
+
+async function commitPaypalLoyaltyAndReferral(
+  supabaseUrl: string,
+  dbHeaders: Record<string, string>,
+  bookingRow: Record<string, unknown>,
+  opts: { pointsRedeemed: number; referralCode: string | null; oilgateUserId: string | null; guestEmail: string | null; nowIso: string }
+): Promise<void> {
+  const bookingRef = String(bookingRow.booking_ref || '').trim();
+  if (!bookingRef) return;
+
+  const pendingPts = Math.max(0, Math.floor(Number(bookingRow.points_redeemed ?? opts.pointsRedeemed ?? 0)));
+  const effectiveUserId = String(opts.oilgateUserId || bookingRow.oilgate_user_id || '').trim() || null;
+  const guestEmail = opts.guestEmail || null;
+
+  if (pendingPts > 0) {
+    const existingRes = await fetch(
+      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&reason=eq.redemption&limit=1`,
+      { headers: dbHeaders }
+    );
+    if (!existingRes.ok) {
+      console.error(`[paypal-capture-order] failed to check ovr_loyalty_ledger HTTP ${existingRes.status}`);
+    } else {
+      const existingRows = (await existingRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (!existingRows.length) {
+        const acctFilter = effectiveUserId
+          ? `oilgate_user_id=eq.${encodeURIComponent(effectiveUserId)}`
+          : (guestEmail ? `guest_email=eq.${encodeURIComponent(guestEmail)}` : '');
+        if (acctFilter) {
+          const acctRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?${acctFilter}&limit=1`, { headers: dbHeaders });
+          if (acctRes.ok) {
+            const accts = (await acctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+            const acct = accts[0];
+            if (acct && acct.id) {
+              const curBal = Number(acct.points_balance || 0);
+              const actualDeduct = Math.min(curBal, pendingPts);
+              if (actualDeduct > 0) {
+                const dollarVal = (actualDeduct / POINTS_PER_DOLLAR_REDEEM).toFixed(2);
+                const ledgerRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
+                  method: 'POST',
+                  headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+                  body: JSON.stringify({
+                    account_id: acct.id,
+                    oilgate_user_id: effectiveUserId || acct.oilgate_user_id || null,
+                    guest_email: guestEmail || acct.guest_email || null,
+                    booking_ref: bookingRef,
+                    points_delta: -actualDeduct,
+                    reason: 'redemption',
+                    note: `Redeemed ${actualDeduct} pts (-$${dollarVal}) on booking ${bookingRef}`,
+                  }),
+                });
+                if (!ledgerRes.ok) {
+                  console.error(`[paypal-capture-order] failed to insert ovr_loyalty_ledger HTTP ${ledgerRes.status}`);
+                } else {
+                  const newBal = Math.max(0, curBal - actualDeduct);
+                  const patchAcctRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
+                    method: 'PATCH',
+                    headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+                    body: JSON.stringify({ points_balance: newBal, updated_at: opts.nowIso }),
+                  });
+                  if (!patchAcctRes.ok) {
+                    console.error(`[paypal-capture-order] failed to deduct ovr_loyalty_accounts HTTP ${patchAcctRes.status}`);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const effectiveReferralCode = normalizeReferralCode(bookingRow.referral_code ?? opts.referralCode);
+  if (effectiveReferralCode) {
+    const refCheckRes = await fetch(
+      `${supabaseUrl}/rest/v1/ovr_referrals?booking_ref=eq.${encodeURIComponent(bookingRef)}&limit=1`,
+      { headers: dbHeaders }
+    );
+    if (!refCheckRes.ok) {
+      console.error(`[paypal-capture-order] failed to check ovr_referrals HTTP ${refCheckRes.status}`);
+    } else {
+      const refRows = (await refCheckRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (refRows.length > 0) {
+        const patchRefRes = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_referrals?id=eq.${encodeURIComponent(String(refRows[0].id))}`,
+          {
+            method: 'PATCH',
+            headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+            body: JSON.stringify({ status: 'booked', updated_at: opts.nowIso }),
+          }
+        );
+        if (!patchRefRes.ok) {
+          console.error(`[paypal-capture-order] failed to confirm ovr_referrals HTTP ${patchRefRes.status}`);
+        }
+      } else {
+        const ownerAcctRes = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(effectiveReferralCode)}&limit=1`,
+          { headers: dbHeaders }
+        );
+        if (ownerAcctRes.ok) {
+          const owners = (await ownerAcctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          const owner = owners[0];
+          if (owner) {
+            const insRefRes = await fetch(`${supabaseUrl}/rest/v1/ovr_referrals`, {
+              method: 'POST',
+              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+              body: JSON.stringify({
+                referral_code: effectiveReferralCode,
+                referrer_email: owner.guest_email || null,
+                referrer_user_id: owner.oilgate_user_id || null,
+                referred_email: guestEmail,
+                booking_ref: bookingRef,
+                status: 'booked',
+                points_awarded: 2500,
+              }),
+            });
+            if (!insRefRes.ok) {
+              console.error(`[paypal-capture-order] failed to insert ovr_referrals HTTP ${insRefRes.status}`);
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -149,14 +279,63 @@ Deno.serve(async (req: Request) => {
   if (!paypalClientId || !paypalClientSecret) return jsonResponse({ error: 'PayPal server credentials are not configured.' }, 500, origin);
   if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ error: 'Supabase configuration missing.' }, 500, origin);
 
-  // Authoritative server-side expected pricing + 3-tier deposit
+  // Authoritative server-side expected pricing + 3-tier deposit + whole-dollar loyalty rewards
   const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
   const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
   const nightlyCents = NIGHTLY_RATES_CENTS[propertyId] || 0;
   const expectedDepositCents = checkoutMode === 'stay_only' ? 0 : getTierDepositCents(nights);
   const expectedSubtotalCents = checkoutMode === 'security_deposit_only' ? 0 : nightlyCents * nights;
   const expectedTaxCents = checkoutMode === 'security_deposit_only' ? 0 : Math.round(expectedSubtotalCents * taxRate);
-  const expectedTotalCents = expectedSubtotalCents + expectedTaxCents + expectedDepositCents;
+
+  const referralCode = normalizeReferralCode(body.referralCode ?? body.referral_code);
+  const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
+  const requestedPointsRaw = Number(body.redeemPointsAmount ?? body.pointsToRedeem ?? body.redeemPoints);
+  const dbHeaders = { 'apikey': serviceRoleKey, 'Authorization': `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' };
+
+  // Check for existing booking first so idempotent retries preserve original points_discount_cents
+  let bookingRow: (OvrBookingRow & { points_redeemed?: number; points_discount_cents?: number; referral_code?: string | null; oilgate_user_id?: string | null }) | null = null;
+  const existingRes = await fetch(
+    `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,paypal_order_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status,points_redeemed,points_discount_cents,referral_code,oilgate_user_id&limit=1`,
+    { headers: dbHeaders }
+  );
+  if (existingRes.ok) {
+    const rows = (await existingRes.json().catch(() => [])) as Array<OvrBookingRow & { points_redeemed?: number; points_discount_cents?: number; referral_code?: string | null; oilgate_user_id?: string | null }>;
+    if (Array.isArray(rows) && rows[0]) bookingRow = rows[0];
+  }
+
+  let pointsRedeemed = 0;
+  let pointsDiscountCents = 0;
+  if (bookingRow) {
+    pointsRedeemed = Math.max(0, Math.floor(Number(bookingRow.points_redeemed || 0)));
+    pointsDiscountCents = Math.max(0, Math.round(Number(bookingRow.points_discount_cents || 0)));
+  } else if (wantsRedeemPoints && verifiedUserId && checkoutMode !== 'security_deposit_only') {
+    const loyRes = await fetch(
+      `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(verifiedUserId)}&select=points_balance&limit=1`,
+      { headers: dbHeaders }
+    ).catch(() => null);
+    let verifiedPointsBalance = 0;
+    if (loyRes?.ok) {
+      const rows = await loyRes.json().catch(() => []);
+      const bal = Array.isArray(rows) && rows[0] ? Number(rows[0].points_balance || 0) : 0;
+      verifiedPointsBalance = Number.isFinite(bal) && bal > 0 ? Math.floor(bal) : 0;
+    }
+    if (verifiedPointsBalance >= POINTS_PER_DOLLAR_REDEEM) {
+      const staySubtotalWithTaxCents = expectedSubtotalCents + expectedTaxCents;
+      const availableDollars = Math.floor(verifiedPointsBalance / POINTS_PER_DOLLAR_REDEEM);
+      const requestedDollars = Number.isFinite(requestedPointsRaw) && requestedPointsRaw >= POINTS_PER_DOLLAR_REDEEM
+        ? Math.floor(requestedPointsRaw / POINTS_PER_DOLLAR_REDEEM)
+        : availableDollars;
+      const maxAllowableDiscountCents = expectedDepositCents >= 50 ? staySubtotalWithTaxCents : Math.max(0, staySubtotalWithTaxCents - 50);
+      const effectiveDollars = Math.min(availableDollars, requestedDollars, Math.floor(maxAllowableDiscountCents / 100));
+      if (effectiveDollars > 0) {
+        pointsDiscountCents = effectiveDollars * 100;
+        pointsRedeemed = effectiveDollars * POINTS_PER_DOLLAR_REDEEM;
+      }
+    }
+  }
+  const expectedTotalCents = checkoutMode === 'security_deposit_only'
+    ? expectedDepositCents
+    : Math.max(50, expectedSubtotalCents + expectedTaxCents - pointsDiscountCents + expectedDepositCents);
 
   // Fail-closed live Lodgify availability check BEFORE capturing payment
   if (checkoutMode === 'stay_with_deposit' || checkoutMode === 'stay_only') {
@@ -178,6 +357,25 @@ Deno.serve(async (req: Request) => {
   if (!orderRes.ok) return jsonResponse({ error: 'Unable to verify PayPal order.' }, 400, origin);
   let orderData = await orderRes.json().catch(() => null);
   let orderStatus = String(orderData?.status || '').toUpperCase();
+
+  // Pre-capture currency and amount verification so mismatched orders are NEVER captured
+  const preOrderAmount = orderData?.purchase_units?.[0]?.amount;
+  const preOrderCurrency = String(preOrderAmount?.currency_code || '').toUpperCase();
+  const preOrderVal = Number(preOrderAmount?.value || 0);
+  const preOrderCents = Math.round(preOrderVal * 100);
+
+  if (preOrderCurrency !== 'USD') {
+    return jsonResponse({
+      error: `Unsupported PayPal order currency: ${preOrderCurrency || 'missing'}. Expected USD.`,
+      code: 'amount_mismatch'
+    }, 400, origin);
+  }
+  if (!Number.isFinite(preOrderCents) || preOrderCents <= 0 || preOrderCents < expectedTotalCents) {
+    return jsonResponse({
+      error: `PayPal order amount ($${(preOrderCents / 100).toFixed(2)}) does not match server total ($${(expectedTotalCents / 100).toFixed(2)}). Please refresh pricing and try again.`,
+      code: 'amount_mismatch'
+    }, 400, origin);
+  }
 
   if (orderStatus === 'APPROVED') {
     const capRes = await fetch(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
@@ -220,18 +418,7 @@ Deno.serve(async (req: Request) => {
   const guestEmail = isValidGuestEmail(ppEmail) ? ppEmail : (isValidGuestEmail(rawBodyEmail) ? rawBodyEmail : '');
   const guestPhone = cleanGuestPhone(body.guestPhone);
 
-  const dbHeaders = { 'apikey': serviceRoleKey, 'Authorization': `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' };
   const nowIso = new Date().toISOString();
-
-  let bookingRow: OvrBookingRow | null = null;
-  const existingRes = await fetch(
-    `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,paypal_order_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
-    { headers: dbHeaders }
-  );
-  if (existingRes.ok) {
-    const rows = (await existingRes.json().catch(() => [])) as OvrBookingRow[];
-    if (Array.isArray(rows) && rows[0]) bookingRow = rows[0];
-  }
 
   if (!bookingRow) {
     const bookingRef = String(body.bookingRef || `OVR-PP-${orderId.slice(-10).toUpperCase()}`);
@@ -255,6 +442,9 @@ Deno.serve(async (req: Request) => {
         lodging_subtotal_cents: expectedSubtotalCents,
         cleaning_fee_cents: 0,
         estimated_tax_cents: expectedTaxCents,
+        points_redeemed: pointsRedeemed,
+        points_discount_cents: pointsDiscountCents,
+        referral_code: referralCode,
         deposit_amount_cents: expectedDepositCents,
         deposit_cents: expectedDepositCents,
         deposit_status: expectedDepositCents > 0 ? 'collected' : 'none',
@@ -272,7 +462,7 @@ Deno.serve(async (req: Request) => {
       const errTxt = await insertRes.text().catch(() => '');
       return jsonResponse({ error: `Failed to persist booking record: ${errTxt.slice(0, 200)}` }, 500, origin);
     }
-    const inserted = (await insertRes.json().catch(() => [])) as OvrBookingRow[];
+    const inserted = (await insertRes.json().catch(() => [])) as Array<OvrBookingRow & { points_redeemed?: number; points_discount_cents?: number; referral_code?: string | null; oilgate_user_id?: string | null }>;
     if (Array.isArray(inserted) && inserted[0]) bookingRow = inserted[0];
 
     // Insert ovr_security_deposits row with auto_refund_at so PayPal/Venmo deposits auto-refund
@@ -303,6 +493,16 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  if (bookingRow) {
+    await commitPaypalLoyaltyAndReferral(supabaseUrl, dbHeaders, bookingRow as unknown as Record<string, unknown>, {
+      pointsRedeemed,
+      referralCode,
+      oilgateUserId: verifiedUserId,
+      guestEmail: guestEmail || null,
+      nowIso
+    });
+  }
+
   let lodgifySync: unknown = { action: 'skipped_no_booking_row' };
   if (bookingRow) {
     lodgifySync = await syncPaidBookingToLodgify(
@@ -322,6 +522,9 @@ Deno.serve(async (req: Request) => {
     bookingRef: bookingRow?.booking_ref || null,
     totalCents: capturedCents,
     depositAmountCents: expectedDepositCents,
+    pointsRedeemed,
+    pointsDiscountCents,
+    referralCode,
     lodgifySync
   }, 200, origin);
 });

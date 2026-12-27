@@ -1212,10 +1212,11 @@ export async function mountUniversalCheckout({
     let appliedDiscountCents = 0;
     let appliedPoints = 0;
     if (!isDepositOnly && state.redeemRewards && state.pointsBalance >= 2000) {
-      const maxCentsFromPts = Math.floor((state.pointsBalance * 100) / 2000);
       const staySubtotalCents = Number(quote.stayTotalCents || 0);
-      appliedDiscountCents = Math.min(staySubtotalCents, maxCentsFromPts);
-      appliedPoints = Math.min(state.pointsBalance, Math.ceil((appliedDiscountCents * 2000) / 100));
+      const maxDiscountCents = Number(quote.depositAmountCents || 0) >= 50 ? staySubtotalCents : Math.max(0, staySubtotalCents - 50);
+      const effectiveDollars = Math.min(Math.floor(state.pointsBalance / 2000), Math.floor(maxDiscountCents / 100));
+      appliedDiscountCents = effectiveDollars * 100;
+      appliedPoints = effectiveDollars * 2000;
     }
     state.pointsDiscountCents = appliedDiscountCents;
     state.redeemPoints = appliedPoints;
@@ -1423,6 +1424,7 @@ export async function mountUniversalCheckout({
 
       state.activeBookingRef = data.bookingRef || null;
       state.activeDepositRef = data.depositRef || null;
+      syncServerQuoteToDom(root, btnTotal, state, data);
       const appearance = buildStripeAppearance(brandTokens || {});
       const elements = stripe.elements({
         clientSecret: data.clientSecret,
@@ -1716,7 +1718,7 @@ export async function mountUniversalCheckout({
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
       return;
     }
-    const dollarVal = formatUsd(Math.floor((state.pointsBalance * 100) / 2000));
+    const dollarVal = formatUsd(Math.floor(state.pointsBalance / 2000) * 100);
     if (rewardsSubEl) {
       rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} value · 2,000 pts = $1, up to 100% of stay subtotal; refundable deposit stays separate).`;
     }
@@ -1990,6 +1992,35 @@ export async function mountUniversalCheckout({
   }
 
   return { state, validation, computeQuote };
+}
+
+function syncServerQuoteToDom(root, btnTotal, state, data) {
+  if (!data || typeof data !== 'object') return;
+  if (data.quote && Number.isFinite(Number(data.quote.totalCents))) {
+    const serverTotalStr = formatUsd(Number(data.quote.totalCents));
+    const totalEl = root.querySelector('[data-up-total]');
+    if (totalEl) totalEl.textContent = serverTotalStr;
+    if (btnTotal) btnTotal.textContent = serverTotalStr;
+  }
+  const hasPointsFields =
+    data.pointsRedeemed !== undefined ||
+    data.pointsDiscountCents !== undefined ||
+    data.quote?.pointsRedeemed !== undefined ||
+    data.quote?.pointsDiscountCents !== undefined;
+  if (hasPointsFields) {
+    const serverPts = Math.max(0, Math.floor(Number(data.pointsRedeemed ?? data.quote?.pointsRedeemed ?? 0)));
+    const serverDisc = Math.max(0, Math.round(Number(data.pointsDiscountCents ?? data.quote?.pointsDiscountCents ?? 0)));
+    state.redeemPoints = serverPts;
+    state.pointsDiscountCents = serverDisc;
+    const pointsRow = root.querySelector('[data-up-points-row]');
+    const pointsLabel = root.querySelector('[data-up-points-label]');
+    const pointsDiscountEl = root.querySelector('[data-up-points-discount]');
+    if (pointsRow) pointsRow.hidden = serverDisc <= 0;
+    if (pointsLabel && serverPts > 0) {
+      pointsLabel.textContent = `Oilgate ID Rewards (${serverPts.toLocaleString('en-US')} pts)`;
+    }
+    if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(serverDisc)}`;
+  }
 }
 
 // Auto-mount if page includes [data-universal-checkout]
