@@ -3548,28 +3548,27 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
     assert.match(postFixQuote.error, /valid check-in and check-out dates/i);
   });
 
-  test('5. direct/index.html renders mojibake question marks (L6, L22) instead of an ellipsis', () => {
+  test('5. direct/index.html renders clean ellipsis (L6, L22) without mojibake question marks', () => {
     const titleLine = DIRECT_INDEX_LINES[5]; // 1-indexed line 6
     const bodyLine = DIRECT_INDEX_LINES[21]; // 1-indexed line 22
 
     assert.equal(
       titleLine,
-      '<title>Oilgate Vacation Rentals | Redirecting?</title>',
-      'direct/index.html:L6 currently renders literal "?" mojibake in <title>'
+      '<title>Oilgate Vacation Rentals | Redirecting…</title>',
+      'direct/index.html:L6 must render clean ellipsis in <title>'
     );
     assert.equal(
       bodyLine,
-      '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>?</p>',
-      'direct/index.html:L22 currently renders literal "?" mojibake in fallback <p>'
+      '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>…</p>',
+      'direct/index.html:L22 must render clean ellipsis in fallback <p>'
     );
 
-    // Expected post-fix strings use Unicode ellipsis (\u2026) or &hellip;
-    assert.equal(titleLine.includes('\u2026') || titleLine.includes('&hellip;'), false);
-    assert.equal(bodyLine.includes('\u2026') || bodyLine.includes('&hellip;'), false);
+    assert.equal(titleLine.includes('\u2026') || titleLine.includes('&hellip;'), true);
+    assert.equal(bodyLine.includes('\u2026') || bodyLine.includes('&hellip;'), true);
     assert.equal(
       DIRECT_INDEX_HTML.includes('Redirecting?'),
-      true,
-      'Documents current mojibake defect pending owner-approved fix in protected direct/index.html'
+      false,
+      'direct/index.html must not contain Redirecting? mojibake'
     );
   });
 });

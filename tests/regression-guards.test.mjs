@@ -363,7 +363,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
 test('18. Permanent guards: zero mojibake, zero Encrypted Checkout pill, single unified Card button, 2 policy bullets, root-relative Pepper & 404', () => {
   const mojibakeFiles = [
     'direct/checkout.html',
-  'account.html',
+    'direct/index.html',
+    'account.html',
     'payments/universal-payments.js',
     'payments/payments-core.js',
     'payments/universal-payments.css',
@@ -378,6 +379,7 @@ test('18. Permanent guards: zero mojibake, zero Encrypted Checkout pill, single 
     /years old\s*\?/i,
     /Check-in[^\n]*\?/i,
     /Akron,\s*Ohio\s*\?/i,
+    /Redirecting\?|<\/a>\?/i,
   ];
   for (const rel of mojibakeFiles) {
     const body = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -632,4 +634,72 @@ test('29. Real-guest Apple Pay billing hydration & backend confirmation dates hy
   assert.ok(upSrc.includes('const allowDefault = Boolean(model.allowDefaultDates);'), 'formatStaySummaryData must gate default dates');
   assert.ok(upSrc.includes("const b = data.booking && typeof data.booking === 'object' ? data.booking : null;"), 'pollDiditStatus must hydrate from data.booking');
   assert.ok(upSrc.includes('Loading confirmed dates'), 'confirmation screen must show loading state instead of defaultDates');
+});
+
+test('30. Protected pages & 404.html have accurate Unit 2 beds, complete booking disclosures, production SEO metadata, noindex on transactional pages, and clean redirect copy', () => {
+  const PRODUCTION_ORIGIN = 'https://vacationrentals.oilgaterealty.com';
+  const EXPECTED_OG_IMAGE = `${PRODUCTION_ORIGIN}/v5-preview/img/experience-oakdale-exterior.webp`;
+
+  const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
+  const rules404 = html404.match(/<dl class="rules-dl">[\s\S]*?<\/dl>/i)?.[0] || '';
+  assert.ok(rules404, '404.html must render <dl class="rules-dl">');
+  assert.match(rules404, /outdoor security cameras/i, '404.html rules-dl must disclose outdoor security cameras');
+  assert.match(rules404, /non-refundable/i, '404.html rules-dl must disclose non-refundable prepayments');
+  assert.match(rules404, /7 to 10 days/i, '404.html rules-dl must disclose 7 to 10 day security deposit refund timing');
+  assert.ok(
+    rules404.includes('1&ndash;6 nights: $100') &&
+      rules404.includes('7&ndash;27 nights: $500') &&
+      rules404.includes('28+ nights: $1,000'),
+    '404.html rules-dl must preserve canonical 3-tier deposit schedule'
+  );
+  assert.ok(html404.includes(`content="${EXPECTED_OG_IMAGE}"`), '404.html must keep custom-domain og:image');
+  assert.match(html404, /<meta\s+name="robots"\s+content="noindex"\s*\/?>/i, '404.html must keep noindex');
+
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const indexHead = indexHtml.match(/<head>([\s\S]*?)<\/head>/i)?.[1] || '';
+  assert.ok(indexHead, 'index.html must have a <head> block');
+  assert.equal(indexHtml.includes('oilgaterealty.github.io'), false, 'index.html must not reference stale oilgaterealty.github.io');
+  assert.ok(indexHead.includes(`content="${EXPECTED_OG_IMAGE}"`), 'index.html og:image must use custom production domain');
+  assert.match(
+    indexHead,
+    /<link\s+rel="canonical"\s+href="https:\/\/vacationrentals\.oilgaterealty\.com\/"\s*\/?>/i,
+    'index.html must declare canonical link for custom production domain'
+  );
+  const ldMatch = indexHead.match(/<script\s+type="application\/ld\+json">([\s\S]*?)<\/script>/i);
+  assert.ok(ldMatch, 'index.html must include a JSON-LD structured data block');
+  const ld = JSON.parse(ldMatch[1]);
+  assert.equal(ld['@context'], 'https://schema.org');
+  assert.equal(ld.url, `${PRODUCTION_ORIGIN}/`);
+  assert.equal(ld.image, EXPECTED_OG_IMAGE);
+  assert.equal(ld.email, 'oilgaterealty@gmail.com');
+
+  const unit2Option = indexHtml.match(/<li\b[^>]*id="home-opt-603323"[^>]*>/i)?.[0] || '';
+  assert.ok(unit2Option, 'index.html must render #home-opt-603323 option');
+  assert.match(unit2Option, /data-summary="[^"]*2 queen, 1 double[^"]*"/i, 'index.html #home-opt-603323 must list verified Unit 2 beds (2 queen, 1 double)');
+  assert.doesNotMatch(unit2Option, /2 double, 1 queen/i, 'index.html #home-opt-603323 must not list stale 2 double, 1 queen');
+
+  const indexRules = indexHtml.match(/<dl class="rules-dl">[\s\S]*?<\/dl>/i)?.[0] || '';
+  assert.ok(indexRules, 'index.html must render <dl class="rules-dl">');
+  assert.match(indexRules, /outdoor security cameras/i, 'index.html rules-dl must disclose outdoor security cameras');
+  assert.match(indexRules, /non-refundable/i, 'index.html rules-dl must disclose non-refundable prepayments');
+  assert.match(indexRules, /7 to 10 days/i, 'index.html rules-dl must disclose 7 to 10 day security deposit refund timing');
+
+  const indexFormTag = indexHtml.match(/<form\b[^>]*\bdata-book\b[^>]*>/i)?.[0] || '';
+  assert.ok(indexFormTag, 'index.html must render <form data-book>');
+  assert.doesNotMatch(indexFormTag, /\bnovalidate\b/i, 'index.html <form data-book> must omit static novalidate for native no-JS fallback validation');
+
+  const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
+  const checkoutHead = checkoutHtml.match(/<head>([\s\S]*?)<\/head>/i)?.[1] || '';
+  assert.equal(checkoutHtml.includes('oilgaterealty.github.io'), false, 'direct/checkout.html must not reference stale oilgaterealty.github.io');
+  assert.ok(checkoutHead.includes(`content="${EXPECTED_OG_IMAGE}"`), 'direct/checkout.html og:image must use custom production domain');
+  assert.match(checkoutHead, /<meta\s+name="robots"\s+content="noindex"\s*\/?>/i, 'direct/checkout.html must declare <meta name="robots" content="noindex">');
+
+  const accountHtml = fs.readFileSync(path.join(ROOT, 'account.html'), 'utf8');
+  const accountHead = accountHtml.match(/<head>([\s\S]*?)<\/head>/i)?.[1] || '';
+  assert.match(accountHead, /<meta\s+name="robots"\s+content="noindex"\s*\/?>/i, 'account.html must declare <meta name="robots" content="noindex">');
+
+  const directIndexHtml = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
+  assert.doesNotMatch(directIndexHtml, /Redirecting\?|<\/a>\?/i, 'direct/index.html must not contain visible ? mojibake');
+  assert.ok(directIndexHtml.includes('Redirecting…') && directIndexHtml.includes('</a>…'), 'direct/index.html must use clean ellipsis copy');
+  assert.ok(directIndexHtml.includes('ovr_referral_code'), 'direct/index.html must preserve ovr_referral_code persistence');
 });
