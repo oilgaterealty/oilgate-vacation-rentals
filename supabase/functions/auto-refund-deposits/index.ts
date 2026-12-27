@@ -359,9 +359,10 @@ async function runSafetySweep(opts: {
     if (budget > 0) {
       const seenBookingIds = new Set<string>();
       const unsyncedRows: Array<OvrBookingRow & Record<string, unknown>> = [];
+      const todayLocal = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(nowMs));
       const urls = [
-        `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.paid&checkout_mode=in.(stay_with_deposit,stay_only)&lodgify_booking_id=is.null&updated_at=lte.${encodeURIComponent(tenMinAgoIso)}&order=updated_at.asc&limit=${sweepLimit}`,
-        `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.paid&checkout_mode=in.(stay_with_deposit,stay_only)&lodgify_sync_status=in.(pending,partial,failed)&updated_at=lte.${encodeURIComponent(tenMinAgoIso)}&order=updated_at.asc&limit=${sweepLimit}`
+        `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.paid&departure=gte.${todayLocal}&checkout_mode=in.(stay_with_deposit,stay_only)&lodgify_booking_id=is.null&updated_at=lte.${encodeURIComponent(tenMinAgoIso)}&order=updated_at.asc&limit=${sweepLimit}`,
+        `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.paid&departure=gte.${todayLocal}&checkout_mode=in.(stay_with_deposit,stay_only)&lodgify_sync_status=in.(pending,partial,failed)&updated_at=lte.${encodeURIComponent(tenMinAgoIso)}&order=updated_at.asc&limit=${sweepLimit}`
       ];
       for (const u of urls) {
         const res = await sb.fetchImpl(u, { headers: sb.dbHeaders }).catch(() => null);
@@ -372,6 +373,7 @@ async function runSafetySweep(opts: {
           const id = String(b?.id || '');
           if (!id || seenBookingIds.has(id)) continue;
           if (!hasRealProofOfPayment(b)) continue;
+          if (b.deposit_status === 'refunded_full' && ['cancelled', 'canceled', 'refunded'].includes(String(b.status))) continue;
           if (b.lodgify_sync_status === 'synced' || b.lodgify_sync_status === 'needs_review') continue;
           seenBookingIds.add(id);
           unsyncedRows.push(b);

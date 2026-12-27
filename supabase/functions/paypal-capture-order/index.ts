@@ -467,6 +467,13 @@ export async function handlePaypalCaptureOrder(
     return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
   }
   const opSummary = opRead.row?.payload_summary ? opRead.row.payload_summary : null;
+  const reopenAfterRefusal = async () => {
+    if (!opRead.row) return;
+    await transitionOp({ supabaseUrl, dbHeaders, fetchImpl }, {
+      key: opRead.row.stripe_event_id, fromStates: ['op_paypal:processing'],
+      toState: 'op_paypal:pending', summary: { ...opSummary, reason_code: 'capture_declined' }, nowIso
+    });
+  };
 
   if (checkoutMode === 'security_deposit_only') {
     let existingDepRes: Response;
@@ -978,6 +985,13 @@ export async function handlePaypalCaptureOrder(
       reservedPaypalPoints = true;
     }
     if (orderStatus === 'APPROVED') {
+      if (opRead.row && opRead.row.event_type !== 'op_paypal:processing') {
+        const started = await transitionOp({ supabaseUrl, dbHeaders, fetchImpl }, {
+          key: opRead.row.stripe_event_id, fromStates: ['op_paypal:pending'],
+          toState: 'op_paypal:processing', summary: { ...opSummary }, nowIso
+        });
+        if (!started.ok) return returnProcessing202('capture_state_changed');
+      }
       let capRes: Response;
       captureStarted = true;
       try {
@@ -1007,6 +1021,7 @@ export async function handlePaypalCaptureOrder(
               { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: code, nowIso }
             );
           }
+          await reopenAfterRefusal();
           safeLog('error', { op: 'paypal_capture', status: 422, code, id: orderId });
           return jsonResponse(
             {
@@ -1075,6 +1090,7 @@ export async function handlePaypalCaptureOrder(
         { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: 'capture_declined', nowIso }
       );
     }
+    await reopenAfterRefusal();
     safeLog('error', { op: 'paypal_capture', status: 422, code: 'instrument_declined', id: orderId });
     return jsonResponse(
       {

@@ -213,6 +213,44 @@ test('R7-B2 filter old pending orders before the limit and close only stale 404s
   assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'failed');
 });
 
+test('R7-B1 mark PayPal processing during capture, block card, then reopen on refusal', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness();
+  const { orderId, capture } = await r7Paypal(h);
+  const op = () => h.db.tables.ovr_payment_events.find(row => row.stripe_event_id === 'op:paypal:' + orderId);
+  const transport = h.fetchImpl;
+  let during, cardStatus;
+  h.fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/capture')) {
+      during = op().event_type;
+      cardStatus = (await r7Post(handleCreatePaymentIntent, h, r7Cart())).status;
+    }
+    return transport(url, init);
+  };
+  h.paypal.nextCaptureStatus = 422;
+  assert.equal((await capture()).status, 422);
+  assert.equal(during, 'op_paypal:processing');
+  assert.equal(cardStatus, 409);
+  assert.equal(h.stripe.pis.size, 0);
+  assert.equal(op().event_type, 'op_paypal:pending');
+  h.paypal.nextCaptureStatus = 500;
+  assert.equal((await capture()).status, 202);
+  assert.equal(op().event_type, 'op_paypal:processing');
+});
+
+test('R7-B3 sync stays departing today, exclude past and cancelled refunded stays', async () => {
+  const h = createJoinedHarness();
+  for (const [i, departure, status] of [[1, '2027-01-09', 'confirmed'], [2, '2027-01-11', 'cancelled'],
+    [3, '2027-01-11', 'refunded'], [4, '2027-01-10', 'confirmed']]) {
+    h.db.tables.ovr_bookings.push({ id: 'b' + i, booking_ref: 'BR' + i, checkout_mode: 'stay_only',
+      payment_status: 'paid', stripe_payment_intent_id: 'pi_' + i, departure, status, deposit_status: 'refunded_full',
+      lodgify_sync_status: 'pending', updated_at: '2027-01-08T12:00:00Z', lodgify_booking_id: null });
+  }
+  const result = await r7Sweep(h, { dryRun: true });
+  assert.equal(result.sweep.unsyncedChecked, 1);
+  assert.deepEqual(result.needsPerson.map(x => x.ref), ['BR4']);
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
