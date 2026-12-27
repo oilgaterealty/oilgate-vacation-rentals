@@ -22,7 +22,7 @@ import {
 } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
-import { depositAvailable, depositBusy, lockDeposit } from './deposit-checkout.ts';
+import { boundedDepositFetch, depositAvailable, depositBusy, depositRetry, lockDeposit } from './deposit-checkout.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp } from './op-journal.ts';
 import { finalizePointsRedemption, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isTemporaryProviderStatus, pickBestPayPalCapture } from '../_shared/deposit-refund.ts';
@@ -884,7 +884,8 @@ export async function handlePaypalCaptureOrder(
 
     // 4. All pre-capture checks passed — require pre-persisted pending record/op (Finding 2 & 23),
     //    verify bound account & reserve points BEFORE capture (Finding 10 & 11).
-    if (!opRead.row && !pendingBookingRow && !pendingDepositRow) {
+    if ((!opRead.row && !pendingBookingRow && !pendingDepositRow) ||
+        (checkoutMode === 'security_deposit_only' && (!opRead.row || !pendingDepositRow))) {
       return jsonResponse(
         {
           error: 'Please refresh this page to see the current price.',
@@ -1026,19 +1027,21 @@ export async function handlePaypalCaptureOrder(
     }
     if (orderStatus === 'APPROVED') {
       const deposit = checkoutMode === 'security_deposit_only';
-      const release = deposit ? await lockDeposit(sb, propertyId, lodgifyReservationId!, now) : null;
-      if (deposit && !release) return jsonResponse(depositBusy, 409, origin);
+      const lockSb = deposit ? { ...sb, fetchImpl: boundedDepositFetch(fetchImpl) } : sb;
+      const release = deposit ? await lockDeposit(lockSb, propertyId, lodgifyReservationId!, deps.now?.() ?? new Date()) : null;
+      if (release && typeof release !== 'function') return jsonResponse(release.body, release.status, origin);
       try {
-        if (deposit && (!opRead.row || !pendingDepositRow || !(await depositAvailable(sb, propertyId,
-            lodgifyReservationId!, getEnv('STRIPE_SECRET_KEY') || '', 'capture')))) {
-          return jsonResponse(depositBusy, 409, origin);
+        if (deposit) {
+          const available = await depositAvailable(lockSb, propertyId, lodgifyReservationId!, getEnv('STRIPE_SECRET_KEY') || '', 'capture');
+          if (available !== true) return jsonResponse(available.body, available.status, origin);
         }
         if (opRead.row) {
-          const started = await transitionOp(sb, {
+          const started = await transitionOp(lockSb, {
             key: opRead.row.stripe_event_id, fromStates: ['op_paypal:pending'],
             toState: 'op_paypal:processing', receivedAt: nowIso,
             summary: { ...opSummary, reason_code: 'capture_inflight' }, nowIso
           });
+          if (deposit && !started.ok && started.status !== 200) return jsonResponse(depositRetry, 503, origin);
           if (!started.ok) return returnProcessing202('capture_state_changed');
         }
       } finally {

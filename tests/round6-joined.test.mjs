@@ -610,6 +610,55 @@ test('R8-1 card retry recovers a completed PayPal capture instead of charging ag
   assert.equal(h.lodgify.bookingsCreated, 1);
 });
 
+test('R8B-3 deposit dependency errors retry, live locks block and abandoned locks expire', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder: paypal } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const cart = r7Cart(true), h = createJoinedHarness();
+  const card = () => r7Post(create, h, cart);
+  const retry = async response => {
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.retryable, true);
+    assert.match(body.error, /try again in a moment/i);
+  };
+  const pp = await r7Paypal(h, cart);
+  const transport = h.fetchImpl;
+  let fail;
+  h.fetchImpl = async (url, init) => fail?.(decodeURIComponent(url), init)
+    ? new Response(null, { status: 503 }) : transport(url, init);
+  fail = (url, init) => url.endsWith('/ovr_payment_events') && init.method === 'POST';
+  await retry(await card());
+  fail = url => url.includes('select=deposit_status,deposit_payment_intent_id');
+  await retry(await r7Post(paypal, h, cart));
+  await retry(await pp.capture());
+  fail = url => url.includes('stripe_event_id=eq.op:paypal:');
+  await retry(await r7Post(paypal, h, cart));
+  fail = (url, init) => url.includes('op:deposit-checkout:') && init.method === 'PATCH';
+  await retry(await card());
+  fail = (url, init) => init.method === 'PATCH' && init.body?.includes('op_deposit_checkout:free');
+  assert.equal((await card()).status, 200);
+  fail = null;
+  h.advanceMs(120000);
+  assert.equal((await card()).status, 409);
+  h.advanceMs(61000);
+  h.stripe.nextGetStatus = 503;
+  await retry(await card());
+  assert.equal((await card()).status, 200);
+  assert.equal(h.stripe.pis.size, 1);
+});
+
+test('R8B-7 journal-less legacy PayPal deposit cannot capture or block a fresh payment', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness(), cart = r7Cart(true);
+  const pp = await r7Paypal(h, cart);
+  const events = h.db.tables.ovr_payment_events;
+  events.splice(events.findIndex(r => r.stripe_event_id === 'op:paypal:' + pp.orderId), 1);
+  assert.equal((await r7Post(create, h, cart)).status, 200);
+  assert.equal((await pp.capture()).status, 409);
+  assert.equal(h.paypal.capSeq, 1);
+  assert.equal([...h.stripe.pis.values()][0].status, 'requires_payment_method');
+});
+
 test('R8-3 one deposit across devices: simultaneous cards, decline, processing and abandoned attempts', async () => {
   const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
   const { handlePaypalCreateOrder: paypal } = await import('../supabase/functions/paypal-create-order/index.ts');

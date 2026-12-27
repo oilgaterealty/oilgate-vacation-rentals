@@ -1,4 +1,4 @@
-import { depositAvailable, depositBusy, lockDeposit } from '../_shared/deposit-checkout.ts';
+import { boundedDepositFetch, depositAvailable, depositBusy, depositRetry, lockDeposit } from '../_shared/deposit-checkout.ts';
 import { handlePaypalCaptureOrder } from '../_shared/paypal-capture.ts';
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
@@ -342,7 +342,7 @@ export async function handleCreatePaymentIntent(
   deps: CreatePaymentIntentDeps = {}
 ): Promise<Response> {
   const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
-  const fetchImpl = deps.fetchImpl || fetch;
+  let fetchImpl = deps.fetchImpl || fetch;
   const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
 
@@ -618,10 +618,9 @@ export async function handleCreatePaymentIntent(
     let prepQuote: Record<string, unknown> | null = null;
     if (prepMode === 'security_deposit_only') {
       const reservation = String(piObj?.metadata?.lodgify_reservation_id || '');
-      if (!reservation || piObj.metadata.property_id !== prepPropId ||
-          !(await depositAvailable(prepSb, prepPropId, reservation, stripeSecret, 'inspect'))) {
-        return jsonResponse(depositBusy, 409, origin);
-      }
+      if (!reservation || piObj.metadata.property_id !== prepPropId) return jsonResponse(depositRetry, 503, origin);
+      const available = await depositAvailable(prepSb, prepPropId, reservation, stripeSecret, 'inspect');
+      if (available !== true) return jsonResponse(available.body, available.status, origin);
       const dd = validateDepositOnlyDates({ arrival: prepArr, departure: prepDep, now });
       if (!dd.ok) return jsonResponse({ error: dd.error, code: dd.code }, dd.status, origin);
       const calc = calculateSecurityDepositCents(dd.arrival && dd.nights ? dd.nights : 1, prepTiers.tiers, prepTiers.source);
@@ -802,6 +801,7 @@ export async function handleCreatePaymentIntent(
     return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
   }
   const checkoutMode = requestedMode as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+  if (checkoutMode === 'security_deposit_only') fetchImpl = boundedDepositFetch(fetchImpl);
 
   const propertyId = String(body.propertyId || '').trim();
   const prop = PROPERTIES[propertyId];
@@ -857,7 +857,7 @@ export async function handleCreatePaymentIntent(
     }
     const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
     if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
-    if (existing === 'unknown') return jsonResponse({ code: 'deposit_lookup_failed', error: 'Unable to check your deposit. Please try again.' }, 503, origin);
+    if (existing === 'unknown') return jsonResponse(depositRetry, 503, origin);
     if (depDates.nights !== null) nights = depDates.nights;
     // SECURITY: Never accept arbitrary client depositAmountCents override;
     // always derive refundable security deposit strictly from server DB tiers.
@@ -1105,8 +1105,8 @@ export async function handleCreatePaymentIntent(
   let attemptHash = '';
   let attemptOpKey: string | null = null;
   let attemptRetrySeq = 1;
-  const release = standalone ? await lockDeposit(sbCtx, propertyId, lodgifyReservationId, now) : null;
-  if (standalone && !release) return jsonResponse(depositBusy, 409, origin);
+  const release = standalone ? await lockDeposit(sbCtx, propertyId, lodgifyReservationId, deps.now?.() ?? new Date()) : null;
+  if (release && typeof release !== 'function') return jsonResponse(release.body, release.status, origin);
   try {
     return await issueIntent();
   } finally {
@@ -1133,9 +1133,9 @@ export async function handleCreatePaymentIntent(
     if (standalone) {
       const prior = await readOp(sbCtx, attemptOpKey);
       const reuse = prior.row?.event_type === 'op_checkout:ready' ? prior.row?.payment_intent_id : null;
-      if (!prior.ok || !(await depositAvailable(sbCtx, propertyId, lodgifyReservationId, stripeSecret, 'card', reuse || undefined))) {
-        return jsonResponse(depositBusy, 409, origin);
-      }
+      if (!prior.ok) return jsonResponse(depositRetry, 503, origin);
+      const available = await depositAvailable(sbCtx, propertyId, lodgifyReservationId, stripeSecret, 'card', reuse || undefined);
+      if (available !== true) return jsonResponse(available.body, available.status, origin);
     }
     const claim = await tryClaimOp(sbCtx, {
       key: attemptOpKey,
@@ -1166,7 +1166,8 @@ export async function handleCreatePaymentIntent(
         }).catch(() => null);
         const savedPi = getRes?.ok ? await getRes.json().catch(() => null) : null;
         const savedStatus = String(savedPi?.status || '');
-        if (standalone && (savedPi?.id !== savedPiId || !['canceled', 'requires_payment_method', 'requires_confirmation', 'requires_action'].includes(savedStatus) ||
+        if (standalone && (savedPi?.id !== savedPiId || !savedStatus)) return jsonResponse(depositRetry, 503, origin);
+        if (standalone && (!['canceled', 'requires_payment_method', 'requires_confirmation', 'requires_action'].includes(savedStatus) ||
             (savedStatus !== 'canceled' && (!savedPi.client_secret || savedPi.amount !== totalCents ||
               savedPi.currency !== 'usd' || savedPi.metadata?.lodgify_reservation_id !== lodgifyReservationId ||
               (savedPi.customer && savedPi.customer !== customerId))))) {
@@ -1651,7 +1652,7 @@ export async function handleCreatePaymentIntent(
       },
       nowIso: now.toISOString()
     });
-    if (standalone && !published.ok) return jsonResponse(depositBusy, 409, origin);
+    if (standalone && !published.ok) return jsonResponse(depositRetry, 503, origin);
   }
 
   return jsonResponse({
