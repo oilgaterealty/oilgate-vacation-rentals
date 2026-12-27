@@ -1,5 +1,6 @@
 import {
   INSULT_REPLY,
+  UNIT_CATALOG,
   answer,
   buildStayReply,
   detectIntentWithHistory,
@@ -347,16 +348,36 @@ if (root) {
     }
 
     // Auto-detect active property internally from data-property or URL slug (no visible selector clutter)
-    const detectInitialPropertyId = () => {
+    const detectPagePropertyId = () => {
       const pageProp = root.getAttribute('data-property');
       if (pageProp && knowledge.properties?.[pageProp]) return pageProp;
       const slug = String(window.location.pathname || '').toLowerCase();
       if (slug.includes('unit-2')) return '603323';
       if (slug.includes('parkgate')) return '728474';
       if (slug.includes('unit-1')) return '603326';
-      return '603326';
+      return null;
     };
-    let currentPropertyId = detectInitialPropertyId();
+    const pagePropertyId = detectPagePropertyId();
+    let currentPropertyId = pagePropertyId || '603326';
+    if (pagePropertyId && pendingStay?.unitId && pendingStay.unitId !== pagePropertyId) {
+      pendingStay = { ...pendingStay, unitId: null, unitSlug: null };
+      savePendingStay(pendingStay);
+    }
+    const normalizeStayCopy = (text) => String(text || '').replace(/\(up to [57] guests\)/gi, '(up to 6 guests)');
+    const normalizeStayState = (stay, fallbackUnitId = null) => {
+      if (!stay || typeof stay !== 'object') return stay;
+      const next = { ...stay };
+      if (typeof next.guests === 'number' && Number.isFinite(next.guests) && next.guests > 6) {
+        next.guests = 6;
+      }
+      if (!next.unitId && fallbackUnitId && UNIT_CATALOG?.[fallbackUnitId]) {
+        next.unitId = fallbackUnitId;
+        next.unitSlug = UNIT_CATALOG[fallbackUnitId].slug;
+      } else if (next.unitId && !next.unitSlug && UNIT_CATALOG?.[next.unitId]) {
+        next.unitSlug = UNIT_CATALOG[next.unitId].slug;
+      }
+      return next;
+    };
 
     // Video state switcher (idle / thinking / talking / stuck)
     let revertTimer = null;
@@ -424,7 +445,7 @@ if (root) {
             cta.className = 'pepper-reserve-cta';
             cta.href = String(item.cta.href || '').replace(/^(?:\.\/)?(?:direct\/)?index\.html(?=\?|#|$)/, '/');
             cta.textContent = item.cta.label;
-            cta.addEventListener('click', () => setOpen(false));
+            cta.addEventListener('click', () => setOpen(false, { restoreFocus: false }));
             div.appendChild(cta);
           }
         }
@@ -478,7 +499,28 @@ if (root) {
       }
     };
 
-    const setOpen = (open) => {
+    const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])';
+    const getFocusableElements = (container) => {
+      if (!container) return [];
+      return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((el) => {
+        if (el.hidden) return false;
+        let node = el;
+        while (node && node !== container) {
+          if (node.hidden) return false;
+          node = node.parentElement;
+        }
+        if (typeof window.getComputedStyle === 'function') {
+          const style = window.getComputedStyle(el);
+          if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+        }
+        return true;
+      });
+    };
+
+    let openFocusTimer = null;
+    const setOpen = (open, { restoreFocus = true } = {}) => {
+      const wasOpen = !drawer.hidden;
+      clearTimeout(openFocusTimer);
       drawer.hidden = !open;
       fab.setAttribute('aria-expanded', open ? 'true' : 'false');
       root.classList.toggle('is-open', open);
@@ -487,7 +529,18 @@ if (root) {
         setAvatarState('idle');
         renderThread();
         void checkGuestReplies();
-        setTimeout(() => input?.focus(), 40);
+        openFocusTimer = setTimeout(() => {
+          if (!drawer.hidden && (!safetyPopover || safetyPopover.hidden)) {
+            input?.focus();
+          }
+        }, 40);
+      } else {
+        if (safetyPopover && !safetyPopover.hidden) {
+          setSafetyOpen(false, { restoreFocus: false });
+        }
+        if (wasOpen && restoreFocus && fab.isConnected !== false) {
+          fab.focus();
+        }
       }
     };
 
@@ -496,16 +549,15 @@ if (root) {
     const pepperBookLink = root.querySelector('.pepper-book');
     if (pepperBookLink) {
       pepperBookLink.addEventListener('click', (ev) => {
-        setOpen(false);
-        const onDirectIndex = /^\/direct(?:\/(?:index\.html)?)?$/i.test(location.pathname);
-        if (onDirectIndex) {
-          const target = document.querySelector('#availability');
-          if (target) {
-            ev.preventDefault();
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            const firstInput = target.querySelector('#direct-in, input[name="arrival"]');
-            if (firstInput) setTimeout(() => firstInput.focus({ preventScroll: true }), 250);
-          }
+        const target = document.querySelector('#availability');
+        if (target) {
+          ev.preventDefault();
+          setOpen(false, { restoreFocus: false });
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          const firstInput = target.querySelector('#direct-in, input[name="arrival"]');
+          if (firstInput) setTimeout(() => firstInput.focus({ preventScroll: true }), 250);
+        } else {
+          setOpen(false, { restoreFocus: false });
         }
       });
     }
@@ -543,7 +595,7 @@ if (root) {
     });
     window.addEventListener('pointerup', () => { resizing = false; });
     const clampDrawerOnResize = () => {
-      if (window.innerWidth < 640) {
+      if (window.innerWidth <= 720) {
         drawer.style.width = '';
         drawer.style.height = '';
       }
@@ -576,16 +628,26 @@ if (root) {
       }
 
       // Smart multi-turn stay/date/duration booking engine (deterministic, instant, with one-click Reserve CTA)
-      const stayResult = parseStayIntent(text, pendingStay, new Date());
+      const fallbackUnitId = (!mentioned && pagePropertyId && currentPropertyId && UNIT_CATALOG?.[currentPropertyId])
+        ? currentPropertyId
+        : null;
+      const seededStay = fallbackUnitId
+        ? {
+            ...(pendingStay || {}),
+            unitId: pendingStay?.unitId || fallbackUnitId,
+            unitSlug: pendingStay?.unitSlug || UNIT_CATALOG[fallbackUnitId].slug,
+          }
+        : pendingStay;
+      const stayResult = parseStayIntent(text, seededStay, new Date());
       if (stayResult.matched) {
-        pendingStay = stayResult.stay;
+        pendingStay = normalizeStayState(stayResult.stay, fallbackUnitId);
         savePendingStay(pendingStay);
         if (pendingStay?.unitId && knowledge.properties?.[pendingStay.unitId]) {
           currentPropertyId = pendingStay.unitId;
         }
         await new Promise(r => setTimeout(r, reducedMotion ? 20 : 180));
         const built = buildStayReply(pendingStay, livePricing, { basePath: getBookingBasePath() });
-        const safe = safeReply(built.text, built.allowedAmounts || []);
+        const safe = safeReply(normalizeStayCopy(built.text), built.allowedAmounts || []);
         history.push({
           role: 'assistant',
           text: safe,
@@ -910,10 +972,18 @@ if (root) {
     const safetyBtn = root.querySelector('.pepper-safety-btn');
     const safetyPopover = root.querySelector('#pepper-safety-popover');
     const safetyClose = root.querySelector('.pepper-safety-close');
-    const setSafetyOpen = (open) => {
+    const setSafetyOpen = (open, { restoreFocus = true } = {}) => {
       if (!safetyPopover || !safetyBtn) return;
+      const wasOpen = !safetyPopover.hidden;
       safetyPopover.hidden = !open;
       safetyBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) {
+        clearTimeout(openFocusTimer);
+        const firstFocusable = safetyClose || getFocusableElements(safetyPopover)[0];
+        firstFocusable?.focus();
+      } else if (wasOpen && restoreFocus && safetyBtn.isConnected !== false) {
+        safetyBtn.focus();
+      }
     };
     safetyBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -922,12 +992,31 @@ if (root) {
     safetyClose?.addEventListener('click', () => setSafetyOpen(false));
     document.addEventListener('click', (e) => {
       if (safetyPopover && !safetyPopover.hidden && safetyWrap && !safetyWrap.contains(e.target)) {
-        setSafetyOpen(false);
+        setSafetyOpen(false, { restoreFocus: false });
       }
     });
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !drawer.hidden) {
+      if (drawer.hidden) return;
+      if (e.key === 'Tab') {
+        const activeDialog = safetyPopover && !safetyPopover.hidden ? safetyPopover : drawer;
+        const focusables = getFocusableElements(activeDialog);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !activeDialog.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !activeDialog.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
         if (safetyPopover && !safetyPopover.hidden) setSafetyOpen(false);
         else if (!hostPanel.hidden) setHostOpen(false);
         else setOpen(false);
