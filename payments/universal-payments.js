@@ -348,7 +348,8 @@ export async function mountUniversalCheckout({
     elements: null,
     paymentElement: null,
     activeBookingRef: null,
-    activeDepositRef: null
+    activeDepositRef: null,
+    serverQuote: null
   };
 
   if (!Number.isInteger(state.guests) || state.guests < 1 || state.guests > 6) {
@@ -479,6 +480,7 @@ export async function mountUniversalCheckout({
 
             <dl class="up-breakdown" data-up-breakdown>
               <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
+              <div data-up-discount-row hidden><dt data-up-discount-label>Length-of-stay discount</dt><dd class="up-free" data-up-discount>-$0.00</dd></div>
               <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
               <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
               <div data-up-points-row hidden>
@@ -1150,6 +1152,23 @@ export async function mountUniversalCheckout({
     });
   };
 
+  const getQuoteSignature = () => [
+    state.checkoutMode,
+    state.propertyId,
+    state.arrival,
+    state.departure,
+    state.guests,
+    state.redeemRewards ? '1' : '0',
+    state.explicitDepositAmountCents || ''
+  ].join('|');
+
+  const getMatchingServerQuote = () => {
+    if (!state.serverQuote || state.serverQuote.signature !== getQuoteSignature()) {
+      return null;
+    }
+    return state.serverQuote.quote || null;
+  };
+
   const renderQuote = () => {
     const quote = computeQuote();
     const prop = PROPERTIES[state.propertyId];
@@ -1163,10 +1182,15 @@ export async function mountUniversalCheckout({
 
     syncFallbackLinks();
 
+    const discountRow = root.querySelector('[data-up-discount-row]');
+    const discountLabel = root.querySelector('[data-up-discount-label]');
+    const discountEl = root.querySelector('[data-up-discount]');
+
     if (!quote.ok) {
       if (!isDepositOnly) {
         root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
         root.querySelector('[data-up-subtotal]').textContent = '\u2014';
+        if (discountRow) discountRow.hidden = true;
         root.querySelector('[data-up-tax]').textContent = '\u2014';
       }
       root.querySelector('[data-up-deposit]').textContent = '\u2014';
@@ -1184,25 +1208,60 @@ export async function mountUniversalCheckout({
       msgEl.className = 'up-form-msg';
     }
 
+    const serverQuote = getMatchingServerQuote();
+    const hasServerTotal = Boolean(serverQuote && Number.isFinite(Number(serverQuote.totalCents)));
+    const effectiveNights = hasServerTotal && Number.isFinite(Number(serverQuote.nights)) && Number(serverQuote.nights) > 0
+      ? Number(serverQuote.nights)
+      : quote.nights;
+    const effectiveNightlyRateCents = hasServerTotal && Number.isFinite(Number(serverQuote.nightlyRateCents))
+      ? Number(serverQuote.nightlyRateCents)
+      : Number(quote.nightlyRateCents || 0);
+    const effectiveLodgingSubtotalCents = hasServerTotal && Number.isFinite(Number(serverQuote.lodgingSubtotalCents))
+      ? Number(serverQuote.lodgingSubtotalCents)
+      : Number(quote.lodgingSubtotalCents || 0);
+    const effectiveStayDiscountCents = hasServerTotal && Number.isFinite(Number(serverQuote.stayDiscountCents))
+      ? Number(serverQuote.stayDiscountCents)
+      : Number(quote.stayDiscountCents || 0);
+    const effectiveRawLodgingCents = hasServerTotal && Number.isFinite(Number(serverQuote.rawLodgingSubtotalCents))
+      ? Number(serverQuote.rawLodgingSubtotalCents)
+      : Number(quote.rawLodgingSubtotalCents ?? (effectiveLodgingSubtotalCents + effectiveStayDiscountCents));
+    const effectiveStayDiscountLabel = hasServerTotal && serverQuote.stayDiscountLabel
+      ? String(serverQuote.stayDiscountLabel)
+      : quote.stayDiscountLabel;
+    const effectiveEstimatedTaxCents = hasServerTotal && Number.isFinite(Number(serverQuote.estimatedTaxCents))
+      ? Number(serverQuote.estimatedTaxCents)
+      : Number(quote.estimatedTaxCents || 0);
+    const effectiveDepositCents = hasServerTotal && Number.isFinite(Number(serverQuote.depositAmountCents))
+      ? Number(serverQuote.depositAmountCents)
+      : Number(quote.depositAmountCents || 0);
+    const effectiveDepositRule = (hasServerTotal && serverQuote.depositRule) ? serverQuote.depositRule : quote.depositRule;
+
     if (!isDepositOnly) {
-      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} \u00d7 ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
-      root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
-      root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
+      root.querySelector('[data-up-rate-label]').textContent = `${formatUsd(effectiveNightlyRateCents)} \u00d7 ${effectiveNights} ${effectiveNights === 1 ? 'night' : 'nights'}`;
+      root.querySelector('[data-up-subtotal]').textContent = formatUsd(effectiveStayDiscountCents > 0 ? effectiveRawLodgingCents : effectiveLodgingSubtotalCents);
+      if (discountRow) discountRow.hidden = effectiveStayDiscountCents <= 0;
+      if (discountLabel && effectiveStayDiscountCents > 0) {
+        discountLabel.textContent = effectiveStayDiscountLabel || 'Length-of-stay discount';
+      }
+      if (discountEl) {
+        discountEl.textContent = `-${formatUsd(effectiveStayDiscountCents)}`;
+      }
+      root.querySelector('[data-up-tax]').textContent = formatUsd(effectiveEstimatedTaxCents);
     }
 
     const depositRow = root.querySelector('[data-up-deposit-row]');
     const depositLabel = root.querySelector('[data-up-deposit-label]');
     const depositCard = root.querySelector('[data-up-deposit-card]');
-    const showDeposit = (quote.depositAmountCents || 0) > 0;
+    const showDeposit = effectiveDepositCents > 0;
     if (depositRow) depositRow.hidden = !showDeposit;
     if (depositCard) depositCard.hidden = !showDeposit;
-    if (depositLabel) depositLabel.textContent = formatDepositRowLabel(quote.depositRule);
-    root.querySelector('[data-up-deposit]').textContent = quote.formatted.securityDeposit || '$0.00';
+    if (depositLabel) depositLabel.textContent = formatDepositRowLabel(effectiveDepositRule);
+    root.querySelector('[data-up-deposit]').textContent = formatUsd(effectiveDepositCents);
     if (depositCard && showDeposit) {
-      depositCard.textContent = formatDepositPolicyNote(quote.depositAmountCents, quote.depositRule);
+      depositCard.textContent = formatDepositPolicyNote(effectiveDepositCents, effectiveDepositRule);
     }
     if (isDepositOnly && heroLeadEl && showDeposit) {
-      const amtStr = formatWholeOrUsd(quote.depositAmountCents);
+      const amtStr = formatWholeOrUsd(effectiveDepositCents);
       heroLeadEl.textContent = `Refundable ${amtStr} security deposit released after checkout inspection \u00b7 No cleaning fees, ever`;
     }
 
@@ -1211,7 +1270,10 @@ export async function mountUniversalCheckout({
     const pointsDiscountEl = root.querySelector('[data-up-points-discount]');
     let appliedDiscountCents = 0;
     let appliedPoints = 0;
-    if (!isDepositOnly && state.redeemRewards && state.pointsBalance >= 2000) {
+    if (hasServerTotal && Number.isFinite(Number(serverQuote.pointsDiscountCents))) {
+      appliedDiscountCents = Math.max(0, Number(serverQuote.pointsDiscountCents));
+      appliedPoints = Math.max(0, Number(serverQuote.pointsRedeemed || 0));
+    } else if (!isDepositOnly && state.redeemRewards && state.pointsBalance >= 2000) {
       const maxCentsFromPts = Math.floor((state.pointsBalance * 100) / 2000);
       const staySubtotalCents = Number(quote.stayTotalCents || 0);
       appliedDiscountCents = Math.min(staySubtotalCents, maxCentsFromPts);
@@ -1223,11 +1285,49 @@ export async function mountUniversalCheckout({
     if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
     if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
 
-    const effectiveTotalCents = Math.max(0, Number(quote.totalCents || 0) - appliedDiscountCents);
+    const effectiveTotalCents = hasServerTotal
+      ? Math.max(0, Number(serverQuote.totalCents))
+      : Math.max(0, Number(quote.totalCents || 0) - appliedDiscountCents);
     const effectiveTotalStr = formatUsd(effectiveTotalCents);
     root.querySelector('[data-up-total]').textContent = effectiveTotalStr;
     if (btnTotal) btnTotal.textContent = effectiveTotalStr;
-    return { ...quote, pointsRedeemed: appliedPoints, pointsDiscountCents: appliedDiscountCents, totalCents: effectiveTotalCents, formatted: { ...quote.formatted, total: effectiveTotalStr } };
+    return {
+      ...quote,
+      nights: effectiveNights,
+      nightlyRateCents: effectiveNightlyRateCents,
+      rawLodgingSubtotalCents: effectiveRawLodgingCents,
+      stayDiscountCents: effectiveStayDiscountCents,
+      stayDiscountLabel: effectiveStayDiscountLabel,
+      lodgingSubtotalCents: effectiveLodgingSubtotalCents,
+      estimatedTaxCents: effectiveEstimatedTaxCents,
+      depositAmountCents: effectiveDepositCents,
+      depositRule: effectiveDepositRule,
+      pointsRedeemed: appliedPoints,
+      pointsDiscountCents: appliedDiscountCents,
+      totalCents: effectiveTotalCents,
+      serverVerified: hasServerTotal,
+      formatted: {
+        ...quote.formatted,
+        nightlyRate: formatUsd(effectiveNightlyRateCents),
+        rawLodgingSubtotal: formatUsd(effectiveRawLodgingCents),
+        stayDiscount: formatUsd(effectiveStayDiscountCents),
+        lodgingSubtotal: formatUsd(effectiveLodgingSubtotalCents),
+        estimatedTax: formatUsd(effectiveEstimatedTaxCents),
+        securityDeposit: formatUsd(effectiveDepositCents),
+        total: effectiveTotalStr
+      }
+    };
+  };
+
+  const hydrateQuoteFromServer = (serverQuote) => {
+    if (!serverQuote || typeof serverQuote !== 'object' || !Number.isFinite(Number(serverQuote.totalCents))) {
+      return renderQuote();
+    }
+    state.serverQuote = {
+      signature: getQuoteSignature(),
+      quote: serverQuote
+    };
+    return renderQuote();
   };
 
   const validateGuestInputs = () => {
@@ -1312,6 +1412,7 @@ export async function mountUniversalCheckout({
   };
 
   const scheduleStripeRefresh = (delayMs = 300) => {
+    state.serverQuote = null;
     if (!validation.readyForStripe) return;
     if (stayRefreshTimer) clearTimeout(stayRefreshTimer);
     state.stripeReady = false;
@@ -1423,6 +1524,7 @@ export async function mountUniversalCheckout({
 
       state.activeBookingRef = data.bookingRef || null;
       state.activeDepositRef = data.depositRef || null;
+      const activeQuote = data.quote ? hydrateQuoteFromServer(data.quote) : quote;
       const appearance = buildStripeAppearance(brandTokens || {});
       const elements = stripe.elements({
         clientSecret: data.clientSecret,
@@ -1535,7 +1637,7 @@ export async function mountUniversalCheckout({
       selectPaymentMethod(state.selectedMethod || 'card');
 
       if (validation.capabilities.paypalSdkReady) {
-        await mountPaypalVenmoButtons(quote);
+        await mountPaypalVenmoButtons(activeQuote);
       }
     } catch (err) {
       if (myGen !== stripeInitGen) return;

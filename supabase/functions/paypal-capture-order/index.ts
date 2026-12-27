@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture: fail-closed Lodgify availability check BEFORE capture,
 // server-side Oilgate ID JWT verification, authoritative total/deposit tier check,
 // payer hydration, dynamic sandbox/live mode, idempotent ovr_bookings insert,
@@ -14,6 +14,10 @@ import {
   cleanGuestPhone,
   type OvrBookingRow
 } from '../_shared/lodgify.ts';
+import {
+  DEFAULT_TAX_RATE,
+  calculateDirectStayPricing
+} from '../_shared/pricing.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -25,11 +29,6 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
-const NIGHTLY_RATES_CENTS: Record<string, number> = {
-  '603326': 11302,
-  '603323': 11674,
-  '728474': 11738
-};
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 
@@ -149,14 +148,21 @@ Deno.serve(async (req: Request) => {
   if (!paypalClientId || !paypalClientSecret) return jsonResponse({ error: 'PayPal server credentials are not configured.' }, 500, origin);
   if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ error: 'Supabase configuration missing.' }, 500, origin);
 
-  // Authoritative server-side expected pricing + 3-tier deposit
-  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
-  const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
-  const nightlyCents = NIGHTLY_RATES_CENTS[propertyId] || 0;
+  // Authoritative server-side expected pricing + length-of-stay discount + single tax + 3-tier deposit
+  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || String(DEFAULT_TAX_RATE));
+  const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : DEFAULT_TAX_RATE;
   const expectedDepositCents = checkoutMode === 'stay_only' ? 0 : getTierDepositCents(nights);
-  const expectedSubtotalCents = checkoutMode === 'security_deposit_only' ? 0 : nightlyCents * nights;
-  const expectedTaxCents = checkoutMode === 'security_deposit_only' ? 0 : Math.round(expectedSubtotalCents * taxRate);
-  const expectedTotalCents = expectedSubtotalCents + expectedTaxCents + expectedDepositCents;
+  const pricing = calculateDirectStayPricing({
+    propertyId,
+    nights,
+    taxRate,
+    checkoutMode,
+    depositAmountCents: expectedDepositCents
+  });
+  const nightlyCents = pricing.nightlyRateCents;
+  const expectedSubtotalCents = pricing.lodgingSubtotalCents;
+  const expectedTaxCents = pricing.estimatedTaxCents;
+  const expectedTotalCents = pricing.totalCents;
 
   // Fail-closed live Lodgify availability check BEFORE capturing payment
   if (checkoutMode === 'stay_with_deposit' || checkoutMode === 'stay_only') {

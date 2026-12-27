@@ -106,7 +106,7 @@ export const PROPERTIES = Object.freeze({
     streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
     subtitle: '3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests',
     location: 'Akron, Ohio',
-    fallbackNightlyUsd: 113.02,
+    fallbackNightlyUsd: 125,
     baseNightlyUsd: 125,
     cleaningFeeUsd: 0,
     securityDepositUsd: 100,
@@ -123,7 +123,7 @@ export const PROPERTIES = Object.freeze({
     streetAddress: '205 Oakdale Ave, Unit 2, Akron, OH 44302',
     subtitle: '3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests',
     location: 'Akron, Ohio',
-    fallbackNightlyUsd: 116.74,
+    fallbackNightlyUsd: 130,
     baseNightlyUsd: 130,
     cleaningFeeUsd: 0,
     securityDepositUsd: 100,
@@ -140,8 +140,8 @@ export const PROPERTIES = Object.freeze({
     streetAddress: '1535 Parkgate Ave, Akron, OH 44313',
     subtitle: '3 Bedrooms · 3 Beds · 1 Bathroom · Up to 6 guests',
     location: 'Akron, Ohio',
-    fallbackNightlyUsd: 117.38,
-    baseNightlyUsd: 133,
+    fallbackNightlyUsd: 130,
+    baseNightlyUsd: 130,
     cleaningFeeUsd: 0,
     securityDepositUsd: 100,
     securityDepositCents: 10000,
@@ -289,16 +289,56 @@ export function parseIsoDateUtc(value) {
 }
 
 /**
- * Resolve the effective nightly rate (in cents) for a property from prices.json or fallback.
+ * Resolve length-of-stay discount tier for direct bookings:
+ * - 1–6 nights: 0%
+ * - 7–27 nights: 20% weekly discount
+ * - 28+ nights: 35% monthly discount
+ */
+export function getLengthOfStayDiscount(nights) {
+  const safeNights = Number.isFinite(Number(nights)) ? Math.max(0, Math.round(Number(nights))) : 0;
+  if (safeNights >= 28) {
+    return {
+      discountRate: 0.35,
+      discountPercent: 35,
+      discountLabel: 'Monthly discount (35% off)'
+    };
+  }
+  if (safeNights >= 7) {
+    return {
+      discountRate: 0.20,
+      discountPercent: 20,
+      discountLabel: 'Weekly discount (20% off)'
+    };
+  }
+  return {
+    discountRate: 0,
+    discountPercent: 0,
+    discountLabel: null
+  };
+}
+
+/**
+ * Resolve the pre-tax base nightly rate (in cents) for a property from prices.json
+ * (`baseRate` entries, never tax-inclusive `averageNightly`) or canonical fallback.
  */
 export function resolveNightlyRateCents(propertyId, pricesData = null) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) return null;
-  const liveDirect = pricesData?.properties?.[prop.id]?.channels?.direct?.averageNightly;
-  const rateUsd =
-    typeof liveDirect === 'number' && Number.isFinite(liveDirect) && liveDirect > 0
-      ? liveDirect
-      : prop.fallbackNightlyUsd;
+  const directChannel = pricesData?.properties?.[prop.id]?.channels?.direct;
+  let rateUsd = null;
+  if (typeof directChannel?.baseRate === 'number' && Number.isFinite(directChannel.baseRate) && directChannel.baseRate > 0) {
+    rateUsd = directChannel.baseRate;
+  } else if (Array.isArray(directChannel?.nightlyPrices) && directChannel.nightlyPrices.length > 0) {
+    const baseRates = directChannel.nightlyPrices
+      .map((entry) => Number(entry?.baseRate))
+      .filter((val) => Number.isFinite(val) && val > 0);
+    if (baseRates.length > 0) {
+      rateUsd = Math.min(...baseRates);
+    }
+  }
+  if (rateUsd === null) {
+    rateUsd = prop.baseNightlyUsd ?? prop.fallbackNightlyUsd;
+  }
   return Math.round(rateUsd * 100);
 }
 
@@ -346,7 +386,10 @@ export function calculateStayQuote({
   }
 
   const nightlyRateCents = resolveNightlyRateCents(prop.id, pricesData);
-  const lodgingSubtotalCents = nightlyRateCents * nights;
+  const rawLodgingSubtotalCents = nightlyRateCents * nights;
+  const stayDiscount = getLengthOfStayDiscount(nights);
+  const stayDiscountCents = Math.round(rawLodgingSubtotalCents * stayDiscount.discountRate);
+  const lodgingSubtotalCents = rawLodgingSubtotalCents - stayDiscountCents;
   const cleaningFeeCents = 0;
   const safeTaxRate = Number.isFinite(Number(taxRate)) && Number(taxRate) >= 0 ? Number(taxRate) : DEFAULT_TAX_RATE;
   const estimatedTaxCents = Math.round(lodgingSubtotalCents * safeTaxRate);
@@ -391,6 +434,11 @@ export function calculateStayQuote({
     guests: guestCount,
     currency: 'usd',
     nightlyRateCents,
+    rawLodgingSubtotalCents,
+    stayDiscountRate: stayDiscount.discountRate,
+    stayDiscountPercent: stayDiscount.discountPercent,
+    stayDiscountLabel: stayDiscount.discountLabel,
+    stayDiscountCents,
     lodgingSubtotalCents,
     cleaningFeeCents,
     taxRate: safeTaxRate,
@@ -401,6 +449,8 @@ export function calculateStayQuote({
     totalCents,
     formatted: {
       nightlyRate: formatUsd(nightlyRateCents),
+      rawLodgingSubtotal: formatUsd(rawLodgingSubtotalCents),
+      stayDiscount: formatUsd(stayDiscountCents),
       lodgingSubtotal: formatUsd(lodgingSubtotalCents),
       cleaningFee: formatUsd(cleaningFeeCents),
       estimatedTax: formatUsd(estimatedTaxCents),

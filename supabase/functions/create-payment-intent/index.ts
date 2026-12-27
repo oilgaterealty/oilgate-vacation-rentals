@@ -1,4 +1,5 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
+import { DEFAULT_TAX_RATE, PROPERTIES, calculateDirectStayPricing } from '../_shared/pricing.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -14,12 +15,6 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:3000',
   'http://localhost:3000'
 ]);
-
-const PROPERTIES: Record<string, { name: string; streetAddress: string; nightlyCents: number; maxGuests: number }> = {
-  '603326': { name: 'Oakdale / Unit 1', streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302', nightlyCents: 11302, maxGuests: 6 },
-  '603323': { name: 'Oakdale / Unit 2', streetAddress: '205 Oakdale Ave, Unit 2, Akron, OH 44302', nightlyCents: 11674, maxGuests: 6 },
-  '728474': { name: 'Oilgate at Parkgate', streetAddress: '1535 Parkgate Ave, Akron, OH 44313', nightlyCents: 11738, maxGuests: 6 }
-};
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
 const VALID_CHANNELS = new Set(['direct', 'airbnb', 'vrbo', 'booking_com', 'lodgify']);
@@ -421,10 +416,15 @@ Deno.serve(async (req: Request) => {
   const arrival = String(body.checkinDate || body.checkin_date || body.arrival || '').trim();
   const departure = String(body.checkoutDate || body.checkout_date || body.departure || '').trim();
   const autoRefundDelayHours = resolveAutoRefundDelayHours(body.autoRefundDelayHours ?? body.auto_refund_delay_hours);
-  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
-  const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
+  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || String(DEFAULT_TAX_RATE));
+  const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : DEFAULT_TAX_RATE;
   let nights = 0;
   let guests = Number(body.guests || 2);
+  let rawLodgingSubtotalCents = 0;
+  let stayDiscountRate = 0;
+  let stayDiscountPercent = 0;
+  let stayDiscountLabel: string | null = null;
+  let stayDiscountCents = 0;
   let lodgingSubtotalCents = 0;
   const cleaningFeeCents = 0;
   let estimatedTaxCents = 0;
@@ -502,15 +502,26 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    lodgingSubtotalCents = prop.nightlyCents * nights;
-    estimatedTaxCents = Math.round(lodgingSubtotalCents * taxRate);
-    const stayTotalWithTaxCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
     if (checkoutMode === 'stay_with_deposit') {
       const calc = calculateSecurityDepositCents(nights, loadedTiers.tiers, loadedTiers.source);
       depositAmountCents = calc.depositAmountCents;
       depositRule = calc.depositRule;
     }
-    totalCents = stayTotalWithTaxCents + depositAmountCents;
+    const pricing = calculateDirectStayPricing({
+      propertyId,
+      nights,
+      taxRate,
+      checkoutMode,
+      depositAmountCents
+    });
+    rawLodgingSubtotalCents = pricing.rawLodgingSubtotalCents;
+    stayDiscountRate = pricing.stayDiscountRate;
+    stayDiscountPercent = pricing.stayDiscountPercent;
+    stayDiscountLabel = pricing.stayDiscountLabel;
+    stayDiscountCents = pricing.stayDiscountCents;
+    lodgingSubtotalCents = pricing.lodgingSubtotalCents;
+    estimatedTaxCents = pricing.estimatedTaxCents;
+    totalCents = pricing.totalCents;
   }
 
   const guestName = normalizeGuestName(body.guestName);
@@ -780,6 +791,11 @@ Deno.serve(async (req: Request) => {
     quote: {
       nights,
       nightlyRateCents: checkoutMode === 'security_deposit_only' ? 0 : prop.nightlyCents,
+      rawLodgingSubtotalCents,
+      stayDiscountRate,
+      stayDiscountPercent,
+      stayDiscountLabel,
+      stayDiscountCents,
       lodgingSubtotalCents,
       cleaningFeeCents: 0,
       estimatedTaxCents,
