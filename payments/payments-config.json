@@ -62,8 +62,8 @@
     "paypal": true,
     "venmo": true,
     "amazonPay": true,
-    "usBankAccount": true,
-    "bankTransfer": true
+    "usBankAccount": false,
+    "bankTransfer": false
   },
   "paypalVenmo": {
     "enabled": true,

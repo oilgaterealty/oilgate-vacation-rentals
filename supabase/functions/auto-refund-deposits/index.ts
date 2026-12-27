@@ -458,7 +458,7 @@ async function runSafetySweep(opts: {
         const isPendingOnly = pendingOnlyOrders.has(orderId);
         let bk = procBookingsByOrder.get(orderId) || null;
         const opRow = opByOrder.get(orderId) || null;
-        if (!bk && isPendingOnly) {
+        if (!bk) {
           const pbkRes = await sb.fetchImpl(
             `${sb.supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&limit=1`,
             { headers: sb.dbHeaders }

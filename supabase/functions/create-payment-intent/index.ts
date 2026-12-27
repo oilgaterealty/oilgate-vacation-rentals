@@ -5,7 +5,7 @@ import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, relea
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 // Supabase Edge Function: create-payment-intent
-// Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
+// Server-authoritative Stripe PaymentIntent creation with immediate payment methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
 // Stay pricing comes strictly from Lodgify /v2/quote via _shared/stay-price.ts
 // (never hardcoded or averaged rates). Always uses capture_method=automatic.
@@ -1253,8 +1253,9 @@ export async function handleCreatePaymentIntent(
   formParams.set('currency', 'usd');
   // Option A: Standard immediate capture (never expiring 5-day card pre-auth holds)
   formParams.set('capture_method', 'automatic');
-  formParams.set('automatic_payment_methods[enabled]', 'true');
-  formParams.set('automatic_payment_methods[allow_redirects]', 'always');
+  for (const method of ['card', 'link', 'cashapp', 'amazon_pay']) {
+    formParams.append('payment_method_types[]', method);
+  }
   formParams.set('description', description);
   if (customerId) formParams.set('customer', customerId);
   if (saveCard && customerId) formParams.set('setup_future_usage', 'off_session');

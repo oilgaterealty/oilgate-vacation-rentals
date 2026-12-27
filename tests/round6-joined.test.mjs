@@ -146,6 +146,44 @@ test('R7-A4 preflight errors and definite refusals are distinct from uncertain c
   }
 });
 
+test('R7-B9 no delayed payment options at checkout or on Stripe', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness();
+  const transport = h.fetchImpl;
+  let methods;
+  h.fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/payment_intents')) methods = new URLSearchParams(init.body);
+    return transport(url, init);
+  };
+  assert.equal((await r7Post(handleCreatePaymentIntent, h, r7Cart())).status, 200);
+  const { wallets } = JSON.parse(fs.readFileSync(path.join(REPO, 'payments/payments-config.json')));
+  assert.deepEqual([wallets.usBankAccount, wallets.bankTransfer], [false, false]);
+  assert.equal(methods.has('automatic_payment_methods[enabled]'), false);
+  assert.deepEqual(methods.getAll('payment_method_types[]'), ['card', 'link', 'cashapp', 'amazon_pay']);
+});
+
+async function r7Sweep(h, data = {}) {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const res = await r7Post(handleAutoRefundDeposits, h, data, { Authorization: 'Bearer ' + CRON_SECRET });
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+test('R7-B4 processing journal recovers the deposit of an already paid booking', async () => {
+  const h = createJoinedHarness();
+  const { capture, orderId } = await r7Paypal(h);
+  h.hooks.onDbFetch = (url, init) => url.includes('/ovr_security_deposits') && init.method === 'PATCH'
+    ? new Response('', { status: 503 }) : null;
+  assert.equal((await capture()).status, 202);
+  h.hooks.onDbFetch = null;
+  const op = h.db.tables.ovr_payment_events.find(row => row.stripe_event_id === 'op:paypal:' + orderId);
+  op.event_type = 'op_paypal:processing';
+  h.advanceMs(15 * 60000);
+  await r7Sweep(h);
+  assert.equal(h.db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+  assert.equal(h.db.tables.ovr_payment_events.find(row => row.stripe_event_id === op.stripe_event_id).event_type, 'op_paypal:paid');
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
