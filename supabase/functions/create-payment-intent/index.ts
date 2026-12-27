@@ -1,6 +1,7 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
+import { releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -720,6 +721,45 @@ export async function handleCreatePaymentIntent(
 
   const idempotencyKey = `ovr4-${bookingRef || depositRef || 'dep'}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
 
+  // Atomically reserve loyalty points BEFORE creating Stripe PI (Finding 10).
+  // Two unpaid checkouts can never both spend the same balance.
+  const ptsDbHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json'
+  };
+  let reservedPoints = false;
+  if (pointsRedeemed > 0 && bookingRef && ogUser?.id) {
+    const rsv = await reservePoints(
+      { supabaseUrl, dbHeaders: ptsDbHeaders, fetchImpl },
+      {
+        bookingRef,
+        oilgateUserId: ogUser.id,
+        points: pointsRedeemed,
+        discountCents: pointsDiscountCents,
+        provider: 'stripe',
+        nowIso: now.toISOString()
+      }
+    );
+    if (!rsv.ok) {
+      return jsonResponse(
+        safeErrorPayload(rsv.code, rsv.status === 409 ? 'Your reward points balance changed. Please refresh and try again.' : 'Unable to reserve reward points right now.'),
+        rsv.status,
+        origin
+      );
+    }
+    reservedPoints = true;
+  }
+
+  const releaseReservedPointsIfAny = async (reason: string) => {
+    if (!reservedPoints || !bookingRef || !ogUser?.id) return;
+    reservedPoints = false;
+    await releasePointsReservation(
+      { supabaseUrl, dbHeaders: ptsDbHeaders, fetchImpl },
+      { bookingRef, oilgateUserId: ogUser.id, reason, nowIso: now.toISOString() }
+    );
+  };
+
   const stripeRes = await fetchImpl('https://api.stripe.com/v1/payment_intents', {
     method: 'POST',
     headers: {
@@ -732,6 +772,7 @@ export async function handleCreatePaymentIntent(
 
   const stripeJson = await stripeRes.json().catch(() => null);
   if (!stripeRes.ok || !stripeJson?.client_secret) {
+    await releaseReservedPointsIfAny('stripe_create_failed');
     safeLog('error', { op: 'stripe_pi_create', status: stripeRes.status, code: 'stripe_pi_create_failed' });
     return jsonResponse(
       safeErrorPayload('stripe_pi_create_failed', 'Unable to initialize payment. Please try again.'),
@@ -741,6 +782,7 @@ export async function handleCreatePaymentIntent(
   }
 
   const cancelStripeIntentBestEffort = async (piId: string) => {
+    await releaseReservedPointsIfAny('db_persist_failed');
     await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}/cancel`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${stripeSecret}` }

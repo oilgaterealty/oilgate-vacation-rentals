@@ -23,6 +23,7 @@ import {
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
 import { readOp, transitionOp } from '../_shared/op-journal.ts';
+import { finalizePointsRedemption, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -180,52 +181,23 @@ async function commitLoyaltyAndReferral(opts: {
   const { supabaseUrl, dbHeaders, bookingRef, pointsRedeemed, oilgateUserId, guestEmail, referralCode, fetchImpl, nowIso } = opts;
 
   if (pointsRedeemed > 0 && bookingRef) {
-    const existingRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&entry_type=eq.redemption&limit=1`,
-      { headers: dbHeaders }
-    );
-    await assertDbOk(existingRes, 'check_existing_redemption');
-    const existingRows = (await existingRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-    if (!existingRows.length) {
-      const acctFilter = oilgateUserId
-        ? `oilgate_user_id=eq.${encodeURIComponent(oilgateUserId)}`
-        : (guestEmail ? `guest_email=eq.${encodeURIComponent(guestEmail)}` : '');
-      if (acctFilter) {
-        const acctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?${acctFilter}&limit=1`, { headers: dbHeaders });
-        await assertDbOk(acctRes, 'fetch_loyalty_account');
-        const accts = (await acctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-        const acct = accts[0];
-        if (acct && acct.id && acct.oilgate_user_id) {
-          const curBal = Number(acct.points_balance || 0);
-          const actualDeduct = Math.min(curBal, pointsRedeemed);
-          if (actualDeduct > 0) {
-            const dollarVal = (actualDeduct / POINTS_PER_DOLLAR_REDEEM).toFixed(2);
-            const usdValueCents = -Math.round((actualDeduct / POINTS_PER_DOLLAR_REDEEM) * 100);
-            const ledgerRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
-              method: 'POST',
-              headers: { ...dbHeaders, Prefer: 'return=minimal' },
-              body: JSON.stringify({
-                oilgate_user_id: String(oilgateUserId || acct.oilgate_user_id),
-                booking_ref: bookingRef,
-                entry_type: 'redemption',
-                points_delta: -actualDeduct,
-                usd_value_cents: usdValueCents,
-                status: 'redeemed',
-                note: `Redeemed ${actualDeduct} pts (-$${dollarVal}) on booking ${bookingRef}`
-              })
-            });
-            await assertDbOk(ledgerRes, 'insert_loyalty_redemption_ledger');
-
-            const newBal = Math.max(0, curBal - actualDeduct);
-            const patchAcctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
-              method: 'PATCH',
-              headers: { ...dbHeaders, Prefer: 'return=minimal' },
-              body: JSON.stringify({ points_balance: newBal, updated_at: nowIso })
-            });
-            await assertDbOk(patchAcctRes, 'deduct_loyalty_account_balance');
-          }
-        }
+    // Strictly use stored bound oilgateUserId; never fall back to payer email (Finding 10 & 11).
+    if (!oilgateUserId) {
+      throw new SafeOperationError('paypal_points_owner', 'points_owner_missing', 500);
+    }
+    const ptsRes = await finalizePointsRedemption(
+      { supabaseUrl, dbHeaders, fetchImpl },
+      {
+        bookingRef,
+        oilgateUserId,
+        points: pointsRedeemed,
+        discountCents: Math.round((pointsRedeemed / POINTS_PER_DOLLAR_REDEEM) * 100),
+        provider: 'paypal',
+        nowIso
       }
+    );
+    if (!ptsRes.ok) {
+      throw new SafeOperationError('paypal_points_finalize', ptsRes.code, ptsRes.retryable ? 503 : ptsRes.status);
     }
   }
 
@@ -579,11 +551,11 @@ export async function handlePaypalCaptureOrder(
   }
 
   // Parse signed depositAmountCents & pointsDiscountCents from custom_id
-  // Format: v1|m|prop|arr|dep|guests|tot|depC|ptsC|resTag|USD~mac
+  // Format: v2|m|prop|arr|dep|guests|tot|depC|ptsC|resTag|userTag|USD~mac (12 parts)
   const customParts = orderCustomId.includes('~') ? orderCustomId.slice(0, orderCustomId.lastIndexOf('~')).split('|') : [];
   let signedDepositCents = 0;
   let pointsDiscountCents = 0;
-  if (customParts.length === 11) {
+  if (customParts.length === 12 || customParts.length === 11) {
     const parsedDep = Number(customParts[7]);
     if (Number.isInteger(parsedDep) && parsedDep >= 0) signedDepositCents = parsedDep;
     const parsedPts = Number(customParts[8]);
@@ -622,6 +594,9 @@ export async function handlePaypalCaptureOrder(
     guests = 0;
   }
 
+  const boundOwnerId = (pendingBookingRow?.oilgate_user_id ? String(pendingBookingRow.oilgate_user_id) : null)
+    || (opSummary?.oilgate_user_id ? String(opSummary.oilgate_user_id) : null);
+
   const verifyBindingWith = (depositCents: number) => verifyOrderBinding(
     orderCustomId,
     {
@@ -634,6 +609,7 @@ export async function handlePaypalCaptureOrder(
       depositAmountCents: depositCents,
       pointsDiscountCents,
       lodgifyReservationId,
+      oilgateUserId: boundOwnerId,
       currency: 'USD'
     },
     signingSecret
@@ -758,7 +734,7 @@ export async function handlePaypalCaptureOrder(
     }
 
     // 4. All pre-capture checks passed — require pre-persisted pending record/op (Finding 2 & 23),
-    //    then capture with fixed PayPal-Request-Id per order.
+    //    verify bound account & reserve points BEFORE capture (Finding 10 & 11).
     if (!opRead.row && !pendingBookingRow && !pendingDepositRow) {
       return jsonResponse(
         {
@@ -768,6 +744,39 @@ export async function handlePaypalCaptureOrder(
         409,
         origin
       );
+    }
+    let reservedPaypalPoints = false;
+    const preCapPts = Math.round((pointsDiscountCents / 100) * POINTS_PER_DOLLAR_REDEEM);
+    if (preCapPts > 0) {
+      if (!boundOwnerId) {
+        return jsonResponse(safeErrorPayload('points_owner_missing', 'Order rewards owner is missing. No payment was taken.'), 403, origin);
+      }
+      if (!verifiedUserId) {
+        return jsonResponse(safeErrorPayload('auth_required', 'Please sign in with the account that applied these points. No payment was taken.'), 401, origin);
+      }
+      if (verifiedUserId !== boundOwnerId) {
+        return jsonResponse(safeErrorPayload('account_mismatch', 'This order belongs to a different Oilgate account. No payment was taken.'), 403, origin);
+      }
+      const rsv = await reservePoints(
+        { supabaseUrl, dbHeaders, fetchImpl },
+        {
+          bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef),
+          oilgateUserId: boundOwnerId,
+          points: preCapPts,
+          discountCents: pointsDiscountCents,
+          paymentId: `paypal-order:${orderId}`,
+          provider: 'paypal',
+          nowIso
+        }
+      );
+      if (!rsv.ok) {
+        return jsonResponse(
+          safeErrorPayload(rsv.code, rsv.status === 409 ? 'Your reward points balance is no longer available. No payment was taken.' : 'Unable to reserve reward points. No payment was taken.'),
+          rsv.status,
+          origin
+        );
+      }
+      reservedPaypalPoints = true;
     }
     if (orderStatus === 'APPROVED') {
       const capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
@@ -791,6 +800,12 @@ export async function handlePaypalCaptureOrder(
           }
         }
         if (orderStatus !== 'COMPLETED') {
+          if (reservedPaypalPoints && boundOwnerId && capRes.status >= 400 && capRes.status < 500 && !capErrText.includes('ORDER_ALREADY_CAPTURED')) {
+            await releasePointsReservation(
+              { supabaseUrl, dbHeaders, fetchImpl },
+              { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: 'paypal_capture_failed', nowIso }
+            );
+          }
           safeLog('error', { op: 'paypal_capture', status: capRes.status, code: 'paypal_capture_failed', id: orderId });
           return jsonResponse(safeErrorPayload('paypal_capture_failed', 'PayPal capture failed. Please try again or contact us before paying again.'), 400, origin);
         }
@@ -1107,7 +1122,7 @@ export async function handlePaypalCaptureOrder(
         dbHeaders,
         bookingRef: String(bookingRow.booking_ref || bookingRef),
         pointsRedeemed: Math.max(0, Math.floor(Number(bookingRow.points_redeemed ?? pointsRedeemed))),
-        oilgateUserId: verifiedUserId || (bookingRow.oilgate_user_id ? String(bookingRow.oilgate_user_id) : null),
+        oilgateUserId: (bookingRow.oilgate_user_id ? String(bookingRow.oilgate_user_id) : null) || boundOwnerId,
         guestEmail: guestEmail || bookingRow.guest_email || null,
         referralCode: normalizeReferralCode(bookingRow.referral_code) || referralCode,
         fetchImpl,

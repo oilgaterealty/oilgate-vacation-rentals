@@ -184,8 +184,15 @@ function makeFakeBackendFetch({
           { tier_code: 'monthly_stay', min_nights: 28, max_nights: null, deposit_cents: 100000, label: '28+ nights', description: '$1,000 refundable security deposit', active: true }
         ]);
       }
-      if (u.pathname === '/rest/v1/ovr_loyalty_accounts') {
+      if (u.pathname === '/rest/v1/ovr_loyalty_accounts' && method === 'GET') {
         return createJsonResponse(loyaltyBalance > 0 ? [{ points_balance: loyaltyBalance }] : []);
+      }
+      if (u.pathname === '/rest/v1/ovr_loyalty_accounts' && method === 'PATCH') {
+        const patch = JSON.parse(String(init.body || '{}'));
+        return createJsonResponse([{ points_balance: Number(patch.points_balance ?? 0) }]);
+      }
+      if (u.pathname === '/rest/v1/ovr_loyalty_ledger') {
+        return createJsonResponse([{ id: 'led-fake-1' }], method === 'POST' ? 201 : 200);
       }
       if (u.pathname === '/rest/v1/guest_payment_profiles') {
         return createJsonResponse([]);

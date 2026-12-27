@@ -11,6 +11,7 @@ export interface OrderBindingFields {
   depositAmountCents: number;
   pointsDiscountCents: number;
   lodgifyReservationId?: string | null;
+  oilgateUserId?: string | null;
   currency: 'USD';
 }
 
@@ -71,8 +72,11 @@ export async function buildCanonicalPayload(fields: OrderBindingFields): Promise
   const depC = Math.round(Number(fields.depositAmountCents) || 0);
   const ptsC = Math.round(Number(fields.pointsDiscountCents) || 0);
   const resTag = await hashReservationTag(fields.lodgifyReservationId || '');
+  const userTag = fields.oilgateUserId
+    ? (await hashReservationTag(`ogid:${fields.oilgateUserId}`)).slice(0, 8)
+    : '-';
   const cur = String(fields.currency || 'USD').toUpperCase();
-  return `v1|${m}|${prop}|${arr}|${dep}|${guests}|${tot}|${depC}|${ptsC}|${resTag}|${cur}`;
+  return `v2|${m}|${prop}|${arr}|${dep}|${guests}|${tot}|${depC}|${ptsC}|${resTag}|${userTag}|${cur}`;
 }
 
 export async function signOrderBinding(fields: OrderBindingFields, secret: string): Promise<string> {

@@ -389,6 +389,7 @@ export async function handlePaypalCreateOrder(
       depositAmountCents,
       pointsDiscountCents,
       lodgifyReservationId: lodgifyReservationId || null,
+      oilgateUserId: verifiedOgUserId,
       currency: 'USD'
     },
     signingSecret

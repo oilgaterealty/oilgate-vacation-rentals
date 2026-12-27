@@ -43,7 +43,7 @@ test('stripe-webhook asserts DB ok, hydrates ovr_security_deposits, uses /2000 r
   assert.match(src, /assertDbOk/);
   assert.match(src, /ovr_security_deposits/);
   assert.match(src, /resolution=ignore-duplicates/);
-  assert.match(src, /actualDeduct\s*\/\s*2000/);
+  assert.match(src, /finalizePointsRedemption/);
   assert.match(src, /deposit_released_at/);
   assert.match(src, /status:\s*500/);
 });

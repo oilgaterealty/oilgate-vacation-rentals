@@ -1465,3 +1465,373 @@ test('Finding 3c: stale crashed op_lodgify:creating reconciles via lookup or par
   assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'needs_review');
   assert.equal(db.tables.ovr_bookings[0].payment_status, 'paid');
 });
+
+// ============================================================
+// Findings 10 & 11: Atomic points reserve/deduct/release & PayPal bound account
+// ============================================================
+
+test('Finding 10a (CONCURRENT): two overlapping Stripe webhooks with points deduct EXACTLY ONCE (deterministic ledger ID)', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{
+        id: 'la-10a', oilgate_user_id: 'og-10a', guest_email: 'p10a@example.com', referral_code: 'REF10A', points_balance: 20000
+      }],
+      ovr_bookings: [{
+        id: 'bk-10a', booking_ref: 'OVR-10A', oilgate_user_id: 'og-10a', property_id: '603326',
+        arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2,
+        guest_name: 'Pat Guest', guest_email: 'p10a@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594,
+        points_redeemed: 10000, points_discount_cents: 500, total_cents: 51594,
+        deposit_amount_cents: 10000, deposit_status: 'pending', stripe_payment_intent_id: 'pi_10a',
+        payment_status: 'pending_payment', lodgify_sync_status: 'synced', lodgify_booking_id: '940001'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-10a', deposit_ref: 'DEP-10A', booking_id: 'bk-10a', booking_ref: 'OVR-10A',
+        property_id: '603326', guest_name: 'Pat Guest', guest_email: 'p10a@example.com',
+        deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_10a'
+      }]
+    }
+  });
+  const barrier = createAsyncBarrier(2);
+  let passed = false;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) {
+      if (u.includes('/rest/v1/ovr_loyalty_ledger') && (!init?.method || init.method === 'GET') && !passed) {
+        await barrier();
+        passed = true;
+      }
+      return db.handleRequest(url, init);
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  const body = JSON.stringify({
+    id: 'evt_10a', type: 'payment_intent.succeeded',
+    data: { object: { id: 'pi_10a', amount: 51594, amount_received: 51594, currency: 'usd', latest_charge: 'ch_10a', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-10A', oilgate_user_id: 'og-10a', points_redeemed: '10000', points_pending_deduction: 'true' } } }
+  });
+  const ts = Math.floor(now().getTime() / 1000);
+  const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${body}`).digest('hex');
+  const makeReq = () => new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` }, body });
+
+  await Promise.all([
+    handleStripeWebhook(makeReq(), { env, now, fetchImpl }),
+    handleStripeWebhook(makeReq(), { env, now, fetchImpl })
+  ]);
+  const redemptions = db.tables.ovr_loyalty_ledger.filter((r) => r.entry_type === 'redemption');
+  assert.equal(redemptions.length, 1, 'must insert EXACTLY ONE redemption ledger row');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000, 'balance must drop from 20,000 to 10,000 ONCE');
+});
+
+test('Finding 10b: account PATCH failure after ledger insert finishes deduction ONCE on retry', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    failOnce: [{ method: 'PATCH', table: 'ovr_loyalty_accounts', status: 500 }],
+    seed: {
+      ovr_loyalty_accounts: [{
+        id: 'la-10b', oilgate_user_id: 'og-10b', guest_email: 'p10b@example.com', referral_code: 'REF10B', points_balance: 20000
+      }],
+      ovr_bookings: [{
+        id: 'bk-10b', booking_ref: 'OVR-10B', oilgate_user_id: 'og-10b', property_id: '603326',
+        arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2,
+        guest_name: 'Pat Guest', guest_email: 'p10b@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594,
+        points_redeemed: 10000, points_discount_cents: 500, total_cents: 51594,
+        deposit_amount_cents: 10000, deposit_status: 'pending', stripe_payment_intent_id: 'pi_10b',
+        payment_status: 'pending_payment', lodgify_sync_status: 'synced', lodgify_booking_id: '940002'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-10b', deposit_ref: 'DEP-10B', booking_id: 'bk-10b', booking_ref: 'OVR-10B',
+        property_id: '603326', guest_name: 'Pat Guest', guest_email: 'p10b@example.com',
+        deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_10b'
+      }]
+    }
+  });
+  const body = JSON.stringify({
+    id: 'evt_10b', type: 'payment_intent.succeeded',
+    data: { object: { id: 'pi_10b', amount: 51594, amount_received: 51594, currency: 'usd', latest_charge: 'ch_10b', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-10B', oilgate_user_id: 'og-10b', points_redeemed: '10000', points_pending_deduction: 'true' } } }
+  });
+  const ts = Math.floor(now().getTime() / 1000);
+  const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${body}`).digest('hex');
+  const makeReq = () => new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` }, body });
+  const fetchImpl = async (url, init) => db.handleRequest(url, init);
+
+  const r1 = await handleStripeWebhook(makeReq(), { env, now, fetchImpl });
+  assert.ok(r1.status >= 500, 'failed balance PATCH must return retryable 5xx');
+
+  const r2 = await handleStripeWebhook(makeReq(), { env, now, fetchImpl });
+  assert.equal(r2.status, 200);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000, 'retry must finish balance deduction to 10,000');
+  assert.equal(db.tables.ovr_loyalty_ledger.filter((r) => r.entry_type === 'redemption').length, 1);
+});
+
+test('Finding 11: PayPal binds verified OG-ID account, rejects sessionless pre-capture, and finishes post-capture retry using stored owner', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{
+        id: 'la-11', oilgate_user_id: 'og-user-11', guest_email: 'owner11@example.com', referral_code: 'REF11', points_balance: 20000
+      }]
+    }
+  });
+  const ppOrders = new Map();
+  let ppCapCount = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('qapbcjvcslablonfpuyd.supabase.co/auth/v1/user')) {
+      const auth = new Headers(init?.headers || {}).get('authorization') || '';
+      if (auth === 'Bearer tok-11') return new Response(JSON.stringify({ id: 'og-user-11', email: 'owner11@example.com' }), { status: 200 });
+      if (auth === 'Bearer tok-other') return new Response(JSON.stringify({ id: 'og-other', email: 'other@example.com' }), { status: 200 });
+      return new Response('{}', { status: 401 });
+    }
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP-F11-BOUND-123456', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      ppOrders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F11-BOUND-123456') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(ppOrders.get('PP-F11-BOUND-123456')), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F11-BOUND-123456/capture') && init?.method === 'POST') {
+      ppCapCount += 1;
+      const ord = ppOrders.get('PP-F11-BOUND-123456');
+      ord.status = 'COMPLETED';
+      ord.purchase_units[0].payments.captures = [{ id: 'CAP-F11-1', status: 'COMPLETED', amount: { currency_code: 'USD', value: '515.94' } }];
+      ord.payer = { name: { given_name: 'Pat', surname: 'Guest' }, email_address: 'different-payer@example.com' };
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') return new Response(JSON.stringify({ id: 940011 }), { status: 201 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const cRes = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-11' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 10000, expectedTotalCents: 51594 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(cRes.status, 200);
+  const { orderId } = await cRes.json();
+
+  // Attempt capture with NO session -> MUST be rejected BEFORE capture!
+  const rNoAuth = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.ok(rNoAuth.status === 401 || rNoAuth.status === 403, `sessionless pre-capture must be refused, got ${rNoAuth.status}`);
+  assert.equal(ppCapCount, 0);
+
+  // Attempt capture with WRONG user -> MUST be rejected BEFORE capture!
+  const rWrong = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-other' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rWrong.status, 403);
+  assert.equal(ppCapCount, 0);
+
+  // Legitimate owner captures
+  const rOk = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-11' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rOk.status, 200);
+  assert.equal(ppCapCount, 1);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000);
+
+  // Post-capture retry with NO session still completes cleanly using stored owner ONLY
+  const rRetry = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rRetry.status, 200);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000);
+  assert.equal(db.tables.ovr_bookings[0].oilgate_user_id, 'og-user-11');
+});
+
+test('Finding 10c: two unpaid Card checkouts cannot both spend 10,000 points; canceling first releases points back', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{
+        id: 'la-10c', oilgate_user_id: 'og-10c', guest_email: 'p10c@example.com', referral_code: 'REF10C', points_balance: 10000
+      }]
+    }
+  });
+  let piSeq = 1;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('qapbcjvcslablonfpuyd.supabase.co/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'og-10c', email: 'p10c@example.com' }), { status: 200 });
+    }
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      const id = `pi_10c_${piSeq++}`;
+      return new Response(JSON.stringify({ id, client_secret: `${id}_secret` }), { status: 200 });
+    }
+    if (u.includes('/cancel') && init?.method === 'POST') return new Response(JSON.stringify({ status: 'canceled' }), { status: 200 });
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  // First card checkout reserves all 10,000 pts -> balance becomes 0
+  const r1 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-10c' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 10000, expectedTotalCents: 51594 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0, 'card intent creation must reserve points immediately');
+
+  // Second card checkout trying to redeem 10,000 pts sees 0 available -> refused or no discount!
+  const r2 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-10c' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 10000, expectedTotalCents: 51594 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(r2.status, 409, 'second unpaid card checkout MUST NOT reuse reserved points');
+
+  // Cancel first intent via webhook -> releases 10,000 pts back!
+  const cancelBody = JSON.stringify({
+    id: 'evt_10c_cancel', type: 'payment_intent.canceled',
+    data: { object: { id: j1.paymentIntentId, metadata: { booking_ref: j1.bookingRef, oilgate_user_id: 'og-10c' } } }
+  });
+  const ts = Math.floor(now().getTime() / 1000);
+  const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${cancelBody}`).digest('hex');
+  const rw = await handleStripeWebhook(
+    new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` }, body: cancelBody }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rw.status, 200);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000, 'canceling first intent must release points back');
+});
+
+test('Finding 10d: two unpaid PayPal checkouts for 10,000 pts refuse second BEFORE capture', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{
+        id: 'la-10d', oilgate_user_id: 'og-10d', guest_email: 'p10d@example.com', referral_code: 'REF10D', points_balance: 10000
+      }]
+    }
+  });
+  const ppOrders = new Map();
+  let ppSeq = 1;
+  let ppCapCalls = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('qapbcjvcslablonfpuyd.supabase.co/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'og-10d', email: 'p10d@example.com' }), { status: 200 });
+    }
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: `PP-10D-ORD-${ppSeq++}`, status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      ppOrders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    const getM = /\/v2\/checkout\/orders\/([^/]+)$/.exec(u);
+    if (getM && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(ppOrders.get(decodeURIComponent(getM[1]))), { status: 200 });
+    }
+    const capM = /\/v2\/checkout\/orders\/([^/]+)\/capture$/.exec(u);
+    if (capM && init?.method === 'POST') {
+      ppCapCalls += 1;
+      const ord = ppOrders.get(decodeURIComponent(capM[1]));
+      ord.status = 'COMPLETED';
+      ord.purchase_units[0].payments.captures = [{ id: `CAP-10D-${ppCapCalls}`, status: 'COMPLETED', amount: { currency_code: 'USD', value: '515.94' } }];
+      ord.payer = { name: { given_name: 'Pat', surname: 'Guest' }, email_address: 'p10d@example.com' };
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') return new Response(JSON.stringify({ id: 940010 + ppCapCalls }), { status: 201 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const c1 = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-10d' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 10000, expectedTotalCents: 51594 })
+    }), { env, now, fetchImpl }
+  );
+  const c2 = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-10d' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 10000, expectedTotalCents: 51594 })
+    }), { env, now, fetchImpl }
+  );
+  assert.equal(c1.status, 200);
+  assert.equal(c2.status, 200);
+  const o1 = (await c1.json()).orderId;
+  const o2 = (await c2.json()).orderId;
+
+  const cap1 = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-10d' },
+      body: JSON.stringify({ orderId: o1, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }), { env, now, fetchImpl }
+  );
+  assert.equal(cap1.status, 200);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  const cap2 = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-10d' },
+      body: JSON.stringify({ orderId: o2, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }), { env, now, fetchImpl }
+  );
+  assert.equal(cap2.status, 409, 'second PayPal order MUST be refused BEFORE capture when points are gone');
+  assert.equal(ppCapCalls, 1, 'PayPal must NOT capture the second order');
+});

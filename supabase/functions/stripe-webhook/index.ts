@@ -1,5 +1,6 @@
 import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone, type OvrBookingRow } from '../_shared/lodgify.ts';
 import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
+import { finalizePointsRedemption, releasePointsReservation } from '../_shared/loyalty-redemption.ts';
 // Supabase Edge Function: stripe-webhook
 // Verifies Stripe-Signature HMAC-SHA256, checks completed stripe_event_id first
 // (recording ovr_payment_events ONLY after all work succeeds so retries finish half-finished events),
@@ -199,51 +200,26 @@ async function commitDeferredLoyaltyAndReferral(
   const oilgateUserId = String(meta.oilgate_user_id || booking.oilgate_user_id || '').trim() || null;
 
   if (pendingPts > 0 && bookingRef) {
-    const existingRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&entry_type=eq.redemption&limit=1`,
-      { headers: dbHeaders }
-    );
-    await assertDbOk(existingRes, 'check_existing_redemption');
-    const existingRows = (await existingRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-    if (!existingRows.length) {
-      const acctFilter = oilgateUserId
-        ? `oilgate_user_id=eq.${encodeURIComponent(oilgateUserId)}`
-        : (guestEmail ? `guest_email=eq.${encodeURIComponent(guestEmail)}` : '');
-      if (acctFilter) {
-        const acctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?${acctFilter}&limit=1`, { headers: dbHeaders });
-        await assertDbOk(acctRes, 'fetch_loyalty_account');
-        const accts = (await acctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-        const acct = accts[0];
-        if (acct && acct.id && acct.oilgate_user_id) {
-          const curBal = Number(acct.points_balance || 0);
-          const actualDeduct = Math.min(curBal, pendingPts);
-          if (actualDeduct > 0) {
-            const dollarVal = (actualDeduct / 2000).toFixed(2);
-            const usdValueCents = -Math.round((actualDeduct / 2000) * 100);
-            const ledgerRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
-              method: 'POST',
-              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-              body: JSON.stringify({
-                oilgate_user_id: String(oilgateUserId || acct.oilgate_user_id),
-                booking_ref: bookingRef,
-                entry_type: 'redemption',
-                points_delta: -actualDeduct,
-                usd_value_cents: usdValueCents,
-                status: 'redeemed',
-                note: `Redeemed ${actualDeduct} pts (-$${dollarVal}) on booking ${bookingRef}`,
-              }),
-            });
-            await assertDbOk(ledgerRes, 'insert_loyalty_redemption_ledger');
-
-            const newBal = Math.max(0, curBal - actualDeduct);
-            const patchAcctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
-              method: 'PATCH',
-              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-              body: JSON.stringify({ points_balance: newBal, updated_at: nowIso }),
-            });
-            await assertDbOk(patchAcctRes, 'deduct_loyalty_account_balance');
-          }
+    // Use stored booking owner first; never guess by payer email when owner is bound (Finding 10 & 11).
+    const storedOwnerId = String(booking.oilgate_user_id || oilgateUserId || '').trim();
+    if (storedOwnerId) {
+      const ptsRes = await finalizePointsRedemption(
+        { supabaseUrl, dbHeaders, fetchImpl },
+        {
+          bookingRef,
+          oilgateUserId: storedOwnerId,
+          points: pendingPts,
+          discountCents: Math.max(0, Math.floor(Number(booking.points_discount_cents || Math.round((pendingPts / 2000) * 100)))),
+          paymentId: String(booking.stripe_payment_intent_id || '') || null,
+          provider: 'stripe',
+          nowIso
         }
+      );
+      if (!ptsRes.ok && ptsRes.retryable) {
+        throw new SafeOperationError('stripe_webhook_points', ptsRes.code, 503);
+      }
+      if (!ptsRes.ok) {
+        safeLog('error', { op: 'stripe_webhook_points', status: ptsRes.status, code: ptsRes.code, id: bookingRef });
       }
     }
   }
@@ -551,6 +527,7 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           }
         );
         await assertDbOk(failRes, 'patch_ovr_bookings_failed');
+        const transitionedRows = (await failRes.json().catch(() => [])) as Array<Record<string, unknown>>;
         const failDepRes = await fetchImpl(
           `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(piId)}&deposit_status=eq.pending`,
           {
@@ -560,6 +537,15 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           }
         );
         await assertDbOk(failDepRes, 'patch_ovr_security_deposits_failed');
+        // Release reserved points ONLY if booking transitioned out of pending/processing (or canceled event on unpaid).
+        const relRef = String(transitionedRows[0]?.booking_ref || cleanStr(meta.booking_ref, 80) || '').trim();
+        const relOwner = String(transitionedRows[0]?.oilgate_user_id || cleanStr(meta.oilgate_user_id, 120) || '').trim();
+        if (transitionedRows.length > 0 && relRef) {
+          await releasePointsReservation(
+            { supabaseUrl, dbHeaders, fetchImpl },
+            { bookingRef: relRef, oilgateUserId: relOwner || null, reason: nextStatus, nowIso }
+          );
+        }
       }
     } else if (eventType === 'charge.refunded' || eventType === 'charge.refund.updated') {
       const isRefundObj = eventType === 'charge.refund.updated';
