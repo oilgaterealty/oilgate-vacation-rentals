@@ -2740,3 +2740,229 @@ test('Finding 21: formatStayNightsLabel shows rate x nights ONLY when exact, els
     '7 nights'
   );
 });
+
+// ============================================================
+// Live DB partial unique index enforcement (42P10) & PayPal 409 readback
+// ============================================================
+
+test('Partial unique A: strict-fake-db returns 400 (42P10) for on_conflict on partial-only or non-unique columns', async () => {
+  const db = createStrictFakeSupabase();
+
+  const ppRes = db.handleRequest(
+    `${SUPABASE_URL}/rest/v1/ovr_bookings?on_conflict=paypal_order_id`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation,resolution=ignore-duplicates'
+      },
+      body: JSON.stringify({
+        booking_ref: 'OVR-42P10-1',
+        property_id: '603326',
+        arrival: '2027-02-01',
+        departure: '2027-02-04',
+        nights: 3,
+        guests: 2,
+        guest_name: 'Fake Guest',
+        guest_email: 'guest@example.invalid',
+        nightly_rate_cents: 12500,
+        lodging_subtotal_cents: 37500,
+        total_cents: 52094,
+        paypal_order_id: 'PP-42P10-ORD-1'
+      })
+    }
+  );
+  assert.equal(ppRes.status, 400);
+  const ppErr = await ppRes.json();
+  assert.equal(ppErr.code, '42P10');
+
+  const ledRes = db.handleRequest(
+    `${SUPABASE_URL}/rest/v1/ovr_loyalty_ledger?on_conflict=booking_ref`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation,resolution=ignore-duplicates'
+      },
+      body: JSON.stringify({
+        oilgate_user_id: 'user-1',
+        booking_ref: 'OVR-LED-1',
+        entry_type: 'redemption',
+        points_delta: -100
+      })
+    }
+  );
+  assert.equal(ledRes.status, 400);
+  const ledErr = await ledRes.json();
+  assert.equal(ledErr.code, '42P10');
+});
+
+test('Partial unique B: ovr_bookings.paypal_order_id rejects duplicate non-empty values (23505) and allows multiple null/empty values', async () => {
+  const db = createStrictFakeSupabase();
+  const baseRow = (ref, ppId) => ({
+    booking_ref: ref,
+    property_id: '603326',
+    arrival: '2027-02-01',
+    departure: '2027-02-04',
+    nights: 3,
+    guests: 2,
+    guest_name: 'Fake Guest',
+    guest_email: 'guest@example.invalid',
+    nightly_rate_cents: 12500,
+    lodging_subtotal_cents: 37500,
+    total_cents: 52094,
+    paypal_order_id: ppId
+  });
+
+  // First non-empty paypal_order_id succeeds
+  const r1 = db.handleRequest(`${SUPABASE_URL}/rest/v1/ovr_bookings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    body: JSON.stringify(baseRow('OVR-PART-1', 'PP-DUP-ORDER-1'))
+  });
+  assert.equal(r1.status, 201);
+
+  // Second row with different booking_ref but SAME non-empty paypal_order_id -> 409 (23505)
+  const r2 = db.handleRequest(`${SUPABASE_URL}/rest/v1/ovr_bookings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    body: JSON.stringify(baseRow('OVR-PART-2', 'PP-DUP-ORDER-1'))
+  });
+  assert.equal(r2.status, 409);
+  const e2 = await r2.json();
+  assert.equal(e2.code, '23505');
+
+  // Multiple rows with null or empty string paypal_order_id succeed
+  for (const [ref, val] of [['OVR-NULL-1', null], ['OVR-NULL-2', null], ['OVR-EMPTY-1', ''], ['OVR-EMPTY-2', '']]) {
+    const res = db.handleRequest(`${SUPABASE_URL}/rest/v1/ovr_bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+      body: JSON.stringify(baseRow(ref, val))
+    });
+    assert.equal(res.status, 201, `Expected 201 for ${ref} with paypal_order_id=${JSON.stringify(val)}`);
+  }
+});
+
+test('Partial unique C: paypal-create-order handles 409 by verifying matching existing row (200) and rejecting mismatched row (503)', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { derivePaypalRefs } = await import('../supabase/functions/_shared/paypal-binding.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const ORDER_ID = 'PP-409-VERIFY-ORDER-001';
+  const { bookingRef } = await derivePaypalRefs(ORDER_ID);
+
+  const runWithSeed = async (seedBookings) => {
+    const db = createStrictFakeSupabase({ seed: { ovr_bookings: seedBookings } });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v2/availability/')) {
+        return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+      }
+      if (u.includes('/v2/quote/')) {
+        return new Response(JSON.stringify([{
+          property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+          room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+        }]), { status: 200 });
+      }
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+        const b = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ id: ORDER_ID, status: 'CREATED', purchase_units: b.purchase_units }), { status: 201 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    };
+    const res = await handlePaypalCreateOrder(
+      new Request('https://fake.local/pp-create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+          guests: 2, expectedTotalCents: 52094
+        })
+      }),
+      { env, now, fetchImpl }
+    );
+    return { res, db };
+  };
+
+  // Matching existing row -> 200 and reuses existing bookingRef
+  const matchingSeed = [{
+    booking_ref: bookingRef,
+    property_id: '603326',
+    arrival: '2027-02-01',
+    departure: '2027-02-04',
+    nights: 3,
+    guests: 2,
+    guest_name: 'Pending Guest Details',
+    guest_email: 'pending@example.invalid',
+    nightly_rate_cents: 12500,
+    lodging_subtotal_cents: 37500,
+    estimated_tax_cents: 4594,
+    deposit_amount_cents: 10000,
+    points_discount_cents: 0,
+    total_cents: 52094,
+    paypal_order_id: ORDER_ID
+  }];
+  const okRun = await runWithSeed(matchingSeed);
+  assert.equal(okRun.res.status, 200);
+  const okBody = await okRun.res.json();
+  assert.equal(okBody.bookingRef, bookingRef);
+
+  // Mismatched total_cents -> 503
+  const mismatchCents = [{ ...matchingSeed[0], total_cents: 52093 }];
+  const badCents = await runWithSeed(mismatchCents);
+  assert.equal(badCents.res.status, 503);
+  const badCentsBody = await badCents.res.json();
+  assert.equal(badCentsBody.code, 'booking_persist_failed');
+
+  // Mismatched property_id -> 503
+  const mismatchProp = [{ ...matchingSeed[0], property_id: '603323' }];
+  const badProp = await runWithSeed(mismatchProp);
+  assert.equal(badProp.res.status, 503);
+
+  // Mismatched dates -> 503
+  const mismatchDate = [{ ...matchingSeed[0], departure: '2027-02-05', nights: 4 }];
+  const badDate = await runWithSeed(mismatchDate);
+  assert.equal(badDate.res.status, 503);
+});
+
+test('Partial unique D: every on_conflict target in supabase/functions targets a full unique/PK constraint in LIVE_DB_SCHEMA', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { LIVE_DB_SCHEMA } = await import('./fixtures/strict-fake-db.mjs');
+  const fnRoot = path.resolve('supabase/functions');
+
+  const tsFiles = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.name.endsWith('.ts')) tsFiles.push(full);
+    }
+  };
+  walk(fnRoot);
+
+  const re = /\/rest\/v1\/([a-z0-9_]+)\?on_conflict=([a-z0-9_,]+)/gi;
+  let checked = 0;
+  for (const file of tsFiles) {
+    const src = fs.readFileSync(file, 'utf8');
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const table = m[1];
+      const cols = m[2].split(',').map((s) => s.trim()).filter(Boolean).sort();
+      const schema = LIVE_DB_SCHEMA[table];
+      assert.ok(schema, `Unknown table ${table} in on_conflict at ${path.relative(process.cwd(), file)}`);
+      const matchesFullUnique = (schema.unique || []).some((uCols) => {
+        const sorted = [...uCols].sort();
+        return sorted.length === cols.length && sorted.every((v, i) => v === cols[i]);
+      });
+      assert.ok(
+        matchesFullUnique,
+        `on_conflict(${cols.join(',')}) on ${table} at ${path.relative(process.cwd(), file)} does NOT match any full unique/PK constraint in LIVE_DB_SCHEMA`
+      );
+      checked += 1;
+    }
+  }
+  assert.ok(checked >= 10, `Expected at least 10 on_conflict sites checked, got ${checked}`);
+});

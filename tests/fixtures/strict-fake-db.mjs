@@ -189,7 +189,14 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'lodging_subtotal_cents',
       'total_cents'
     ],
-    unique: [['id'], ['booking_ref'], ['stripe_payment_intent_id'], ['paypal_order_id']],
+    unique: [['id'], ['booking_ref'], ['stripe_payment_intent_id']],
+    partialUnique: [
+      {
+        name: 'ovr_bookings_paypal_order_id_uniq',
+        cols: ['paypal_order_id'],
+        where: (row) => row.paypal_order_id !== null && row.paypal_order_id !== undefined && row.paypal_order_id !== ''
+      }
+    ],
     defaults: () => {
       const now = new Date().toISOString();
       return {
@@ -365,7 +372,14 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'completed_at'
     ],
     required: ['referrer_user_id', 'referral_code'],
-    unique: [['id'], ['booking_ref']],
+    unique: [['id']],
+    partialUnique: [
+      {
+        name: 'idx_ovr_referrals_booking_ref_unique',
+        cols: ['booking_ref'],
+        where: (row) => row.booking_ref !== null && row.booking_ref !== undefined
+      }
+    ],
     defaults: () => ({
       id: crypto.randomUUID(),
       status: 'clicked',
@@ -642,7 +656,20 @@ function findUniqueConflicts(schema, rows, candidate, ignoreIdx = -1) {
       if (i === ignoreIdx) continue;
       const r = rows[i];
       if (keyCols.every((c) => r[c] === candidate[c])) {
-        conflicts.push({ index: i, keyCols });
+        conflicts.push({ index: i, keyCols, partial: false });
+        break;
+      }
+    }
+  }
+  for (const idx of schema.partialUnique || []) {
+    if (idx.where && !idx.where(candidate)) continue;
+    const keyCols = idx.cols;
+    for (let i = 0; i < rows.length; i += 1) {
+      if (i === ignoreIdx) continue;
+      const r = rows[i];
+      if (idx.where && !idx.where(r)) continue;
+      if (keyCols.every((c) => r[c] === candidate[c])) {
+        conflicts.push({ index: i, keyCols, partial: true });
         break;
       }
     }
@@ -819,10 +846,10 @@ export function createStrictFakeSupabase({ seed = {}, failOnce = [] } = {}) {
         const conflicts = findUniqueConflicts(schema, rows, merged);
         if (conflicts.length > 0) {
           const matchedTarget = onConflictCols
-            ? conflicts.find((c) => sameKeyCols(c.keyCols, onConflictCols))
+            ? conflicts.find((c) => !c.partial && sameKeyCols(c.keyCols, onConflictCols))
             : null;
           const otherConflict = onConflictCols
-            ? conflicts.find((c) => !sameKeyCols(c.keyCols, onConflictCols))
+            ? conflicts.find((c) => c.partial || !sameKeyCols(c.keyCols, onConflictCols))
             : conflicts[0];
 
           if (otherConflict) {

@@ -577,9 +577,9 @@ export async function handlePaypalCreateOrder(
     const depAutoRefundAt = depositAmountCents > 0
       ? new Date(Date.parse(`${departure}T16:00:00Z`) + 48 * 3600000).toISOString()
       : null;
-    const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?on_conflict=paypal_order_id`, {
+    const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
       method: 'POST',
-      headers: { ...dbHeaders, Prefer: 'return=representation,resolution=ignore-duplicates' },
+      headers: { ...dbHeaders, Prefer: 'return=representation' },
       body: JSON.stringify({
         booking_ref: bookingRef,
         oilgate_user_id: verifiedOgUserId,
@@ -616,23 +616,38 @@ export async function handlePaypalCreateOrder(
         updated_at: nowIso
       })
     }).catch(() => null);
-    if (!bRes || !bRes.ok) {
+    if (!bRes || (!bRes.ok && bRes.status !== 409)) {
       safeLog('error', { op: 'paypal_persist_pending_booking', status: bRes?.status || 503, code: 'db_unavailable', id: orderId });
       return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
     }
-    const bRows = (await bRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-    if (Array.isArray(bRows) && bRows[0]?.id) {
+    const bRows = bRes.ok ? ((await bRes.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+    if (bRes.ok && Array.isArray(bRows) && bRows[0]?.id) {
       createdBookingId = String(bRows[0].id);
     } else {
       const checkB = await fetchImpl(
-        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,total_cents&limit=1`,
+        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,paypal_order_id,property_id,arrival,departure,total_cents,lodging_subtotal_cents,estimated_tax_cents,deposit_amount_cents,points_discount_cents&limit=1`,
         { headers: dbHeaders }
       ).catch(() => null);
       const existingB = checkB?.ok ? ((await checkB.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
-      if (!existingB[0]?.id || Number(existingB[0].total_cents) !== totalCents) {
+      const existingRow = existingB[0];
+      const matchesOrder = Boolean(
+        existingRow?.id &&
+        String(existingRow.paypal_order_id || '') === orderId &&
+        String(existingRow.booking_ref || '') === bookingRef &&
+        String(existingRow.property_id || '') === propertyId &&
+        String(existingRow.arrival || '').slice(0, 10) === arrival &&
+        String(existingRow.departure || '').slice(0, 10) === departure &&
+        Number(existingRow.total_cents) === totalCents &&
+        Number(existingRow.lodging_subtotal_cents ?? 0) === lodgingSubtotalCents &&
+        Number(existingRow.estimated_tax_cents ?? 0) === taxCents &&
+        Number(existingRow.deposit_amount_cents ?? 0) === depositAmountCents &&
+        Number(existingRow.points_discount_cents ?? 0) === pointsDiscountCents
+      );
+      if (!matchesOrder) {
+        safeLog('error', { op: 'paypal_verify_existing_booking', status: bRes.status === 409 ? 409 : 503, code: 'booking_conflict_mismatch', id: orderId });
         return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
       }
-      createdBookingId = String(existingB[0].id);
+      createdBookingId = String(existingRow.id);
     }
   }
 
