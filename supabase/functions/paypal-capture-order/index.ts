@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture: fail-closed Lodgify availability check BEFORE capture,
 // server-side Oilgate ID JWT verification, authoritative total/deposit tier check,
 // payer hydration, dynamic sandbox/live mode, idempotent ovr_bookings insert,
@@ -14,6 +14,7 @@ import {
   cleanGuestPhone,
   type OvrBookingRow
 } from '../_shared/lodgify.ts';
+import { signConfirmationToken } from '../_shared/confirmation-token.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -262,6 +263,7 @@ Deno.serve(async (req: Request) => {
         currency: 'usd',
         stripe_mode: paypalMode,
         payment_status: 'paid',
+        status: 'confirmed',
         payment_method_type: fundingSource,
         paypal_order_id: orderId,
         agreed_terms_at: nowIso,
@@ -314,12 +316,19 @@ Deno.serve(async (req: Request) => {
     );
   }
 
+  const confirmationTokenSecret = Deno.env.get('OVR_CONFIRMATION_TOKEN_SECRET') || serviceRoleKey || '';
+  const finalBookingRef = bookingRow?.booking_ref || null;
+  const confirmationToken = finalBookingRef && confirmationTokenSecret
+    ? await signConfirmationToken(finalBookingRef, confirmationTokenSecret)
+    : null;
+
   return jsonResponse({
     ok: true,
     orderId,
     status: orderStatus,
     mode: paypalMode,
-    bookingRef: bookingRow?.booking_ref || null,
+    bookingRef: finalBookingRef,
+    confirmationToken,
     totalCents: capturedCents,
     depositAmountCents: expectedDepositCents,
     lodgifySync

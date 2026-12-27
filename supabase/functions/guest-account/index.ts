@@ -39,12 +39,17 @@ function jsonResponse(body: unknown, status: number, origin: string | null): Res
   });
 }
 
-async function verifyOilgateToken(authHeader: string | null) {
+export type GuestAccountDeps = {
+  env?: (key: string) => string | undefined;
+  fetchFn?: typeof fetch;
+};
+
+async function verifyOilgateToken(authHeader: string | null, fetchFn: typeof fetch = fetch) {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
   try {
-    const res = await fetch(`${OGID_SUPABASE_URL}/auth/v1/user`, {
+    const res = await fetchFn(`${OGID_SUPABASE_URL}/auth/v1/user`, {
       headers: { 'Authorization': `Bearer ${token}`, 'apikey': OGID_ANON_KEY }
     });
     if (!res.ok) return null;
@@ -55,7 +60,7 @@ async function verifyOilgateToken(authHeader: string | null) {
     let avatarUrl = typeof meta.avatar_url === 'string' ? meta.avatar_url : null;
     let avatarColor = typeof meta.avatar_color === 'string' ? meta.avatar_color : null;
     try {
-      const meRes = await fetch(`${OGID_SUPABASE_URL}/functions/v1/oilgate-id/me`, {
+      const meRes = await fetchFn(`${OGID_SUPABASE_URL}/functions/v1/oilgate-id/me`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (meRes.ok) {
@@ -88,10 +93,10 @@ function generateReferralCode(seedName: string): string {
   return prefix.length >= 2 ? `OG-${prefix}${suffix.slice(0, 4)}` : `OG-${suffix}`;
 }
 
-async function listSavedCards(stripeSecret: string, customerId: string) {
+async function listSavedCards(stripeSecret: string, customerId: string, fetchFn: typeof fetch = fetch) {
   if (!stripeSecret || !customerId) return [];
   try {
-    const res = await fetch(
+    const res = await fetchFn(
       `https://api.stripe.com/v1/payment_methods?customer=${encodeURIComponent(customerId)}&type=card&limit=10`,
       { headers: { 'Authorization': `Bearer ${stripeSecret}` } }
     );
@@ -111,7 +116,9 @@ async function listSavedCards(stripeSecret: string, customerId: string) {
     return [];
   }
 }
-Deno.serve(async (req: Request) => {
+export async function handleGuestAccount(req: Request, deps: GuestAccountDeps = {}): Promise<Response> {
+  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
+  const fetchFn = deps.fetchFn || fetch;
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -120,14 +127,14 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Method not allowed' }, 405, origin);
   }
 
-  const ogUser = await verifyOilgateToken(req.headers.get('authorization'));
+  const ogUser = await verifyOilgateToken(req.headers.get('authorization'), fetchFn);
   if (!ogUser) {
     return jsonResponse({ error: 'Valid Oilgate ID session required.' }, 401, origin);
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
+  const supabaseUrl = getEnv('SUPABASE_URL') || '';
+  const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
   if (!supabaseUrl || !serviceRoleKey) {
     return jsonResponse({ error: 'Database configuration unavailable.' }, 503, origin);
   }
@@ -139,7 +146,7 @@ Deno.serve(async (req: Request) => {
   };
 
   let profileRow: Record<string, unknown> | null = null;
-  const profRes = await fetch(
+  const profRes = await fetchFn(
     `${supabaseUrl}/rest/v1/guest_payment_profiles?ogid_user_id=eq.${encodeURIComponent(ogUser.id)}&select=*`,
     { headers: dbHeaders }
   );
@@ -148,7 +155,7 @@ Deno.serve(async (req: Request) => {
     if (Array.isArray(rows) && rows[0]) profileRow = rows[0];
   }
   if (!profileRow) {
-    const upsertProf = await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?on_conflict=ogid_user_id`, {
+    const upsertProf = await fetchFn(`${supabaseUrl}/rest/v1/guest_payment_profiles?on_conflict=ogid_user_id`, {
       method: 'POST',
       headers: { ...dbHeaders, 'Prefer': 'return=representation,resolution=merge-duplicates' },
       body: JSON.stringify({
@@ -168,7 +175,7 @@ Deno.serve(async (req: Request) => {
   }
 
   let loyaltyRow: Record<string, unknown> | null = null;
-  const loyRes = await fetch(
+  const loyRes = await fetchFn(
     `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}&select=*`,
     { headers: dbHeaders }
   );
@@ -179,7 +186,7 @@ Deno.serve(async (req: Request) => {
   if (!loyaltyRow) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const code = generateReferralCode(ogUser.fullName || ogUser.email.split('@')[0]);
-      const createRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts`, {
+      const createRes = await fetchFn(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts`, {
         method: 'POST',
         headers: { ...dbHeaders, 'Prefer': 'return=representation' },
         body: JSON.stringify({
@@ -197,7 +204,7 @@ Deno.serve(async (req: Request) => {
         const rows = await createRes.json().catch(() => []);
         if (Array.isArray(rows) && rows[0]) { loyaltyRow = rows[0]; break; }
       }
-      const retryRes = await fetch(
+      const retryRes = await fetchFn(
         `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}&select=*`,
         { headers: dbHeaders }
       );
@@ -213,12 +220,12 @@ Deno.serve(async (req: Request) => {
   const idVerifFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`;
   // Backfill oilgate_user_id onto authenticated email-matched rows missing it
   await Promise.all([
-    fetch(`${supabaseUrl}/rest/v1/ovr_bookings?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
+    fetchFn(`${supabaseUrl}/rest/v1/ovr_bookings?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
       method: 'PATCH',
       headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
       body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
     }).catch((e) => console.warn('[guest-account] booking user backfill failed:', e)),
-    fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
+    fetchFn(`${supabaseUrl}/rest/v1/guest_id_verifications?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
       method: 'PATCH',
       headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
       body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
@@ -226,24 +233,24 @@ Deno.serve(async (req: Request) => {
   ]);
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
-    fetch(
+    fetchFn(
       `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&order=arrival.desc&limit=30&select=booking_ref,property_id,unit_name,property_address,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,deposit_released_at,deposit_refund_id,refunded_at,points_redeemed,points_discount_cents,referral_code,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
       { headers: dbHeaders }
     ),
-    fetch(
+    fetchFn(
       `${supabaseUrl}/rest/v1/guest_id_verifications?${idVerifFilter}&order=created_at.desc&limit=30&select=booking_ref,status,verified_at,didit_url,door_code_eligible`,
       { headers: dbHeaders }
     ),
-    fetch(
+    fetchFn(
       `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}&order=created_at.desc&limit=25&select=id,booking_ref,entry_type,points_delta,usd_value_cents,status,note,created_at`,
       { headers: dbHeaders }
     ),
-    fetch(
+    fetchFn(
       `${supabaseUrl}/rest/v1/ovr_referrals?referrer_user_id=eq.${encodeURIComponent(ogUser.id)}&order=created_at.desc&limit=50&select=id,referral_code,referred_email,booking_ref,status,reward_points,created_at,completed_at`,
       { headers: dbHeaders }
     ),
     profileRow?.stripe_customer_id
-      ? listSavedCards(stripeSecret, String(profileRow.stripe_customer_id))
+      ? listSavedCards(stripeSecret, String(profileRow.stripe_customer_id), fetchFn)
       : Promise.resolve([])
   ]);
 
@@ -286,8 +293,8 @@ Deno.serve(async (req: Request) => {
     const rawDepStatus = String(b.deposit_status || '').trim().toLowerCase();
     const depositStatus = depositCents === 0 && (!rawDepStatus || rawDepStatus === 'not_applicable') ? 'none' : (rawDepStatus || (depositCents > 0 ? 'held' : 'none'));
     const depositReleasedAt = (b.deposit_released_at as string | null) || (b.refunded_at as string | null) || null;
-    const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'confirmed');
-    const isPaid = b.payment_status === 'paid' || stayStatus === 'confirmed' || stayStatus === 'completed';
+    const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'pending_payment');
+    const isPaid = b.payment_status === 'paid';
     const verifiedStreetAddress = idVerified && isPaid
       ? (String(b.property_address || (meta as { streetAddress?: string }).streetAddress || '').trim() || null)
       : null;
@@ -381,4 +388,8 @@ Deno.serve(async (req: Request) => {
       items: referralsList
     }
   }, 200, origin);
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve((req: Request) => handleGuestAccount(req));
+}

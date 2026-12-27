@@ -344,6 +344,7 @@ Deno.serve(async (req: Request) => {
 
         const bookingPatch: Record<string, unknown> = {
           payment_status: 'paid',
+          status: 'confirmed',
           guest_name: hydratedName,
           guest_email: hydratedEmail,
           guest_phone: hydratedPhone,

@@ -1,4 +1,5 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
+import { signConfirmationToken } from '../_shared/confirmation-token.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -757,10 +758,16 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  const confirmationTokenSecret = Deno.env.get('OVR_CONFIRMATION_TOKEN_SECRET') || serviceRoleKey || '';
+  const confirmationToken = bookingRef && confirmationTokenSecret
+    ? await signConfirmationToken(bookingRef, confirmationTokenSecret)
+    : null;
+
   return jsonResponse({
     clientSecret: stripeJson.client_secret,
     paymentIntentId: stripeJson.id,
     bookingRef,
+    confirmationToken,
     depositRef,
     checkoutMode,
     captureMethod: 'automatic',

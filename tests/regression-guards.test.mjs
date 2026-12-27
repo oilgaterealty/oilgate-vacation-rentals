@@ -518,13 +518,14 @@ test('24. Didit post-payment photo ID verification (pre-payment disclosure, SMS 
 });
 
 
-test('25. Post-checkout confirmed screen hides checkout form, handles status=Approved + preview_confirmed, and uses lead-first SMS copy', () => {
+test('25. Post-checkout confirmed screen hides checkout form, verifies backend status on didit_return + preview_confirmed, and uses lead-first SMS copy', () => {
   const up = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   const css = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.css'), 'utf8');
   const fnCreate = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-create-session/index.ts'), 'utf8');
   assert.ok(up.includes('is-confirmed-view'), 'universal-payments.js must toggle is-confirmed-view to hide checkout form');
   assert.ok(up.includes('preview_confirmed'), 'universal-payments.js must support ?preview_confirmed=pending|verified');
-  assert.ok(up.includes("normUrlStatus === 'approved'"), 'didit_return=1 must immediately honor status=Approved');
+  assert.equal(up.includes("normUrlStatus === 'approved'"), false, 'didit_return=1 must NOT trust client-supplied ?status=approved without backend confirmation');
+  assert.ok(up.includes("rawDbStatus === 'approved' || data.doorCodeEligible || b?.doorCodeEligible"), 'didit_return=1 must derive approved status strictly from backend response');
   assert.ok(up.includes('verificationSessionId'), 'didit_return=1 must forward verificationSessionId when polling');
   assert.ok(up.includes('You&#39;re all set!'), 'verified post-checkout screen must show You are all set confirmation');
   assert.ok(up.includes('Booking confirmed &middot; Photo ID Verified'), 'verified badge must appear in State B');
