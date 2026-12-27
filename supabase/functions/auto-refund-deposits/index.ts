@@ -178,6 +178,21 @@ function hasRealProofOfPayment(row: Record<string, unknown>): boolean {
   );
 }
 
+// Called only after a successful refund-history read. A refusal has no provider refund ID.
+function retryRefusedRefundKey(key: string, ops: OpJournalRow[], nowMs: number): string | null {
+  const last = ops.reduce<OpJournalRow | null>((latest, op) =>
+    Number(op.payload_summary?.seq || 0) > Number(latest?.payload_summary?.seq || 0) ? op : latest, null);
+  const summary = last?.payload_summary;
+  const prior = String(summary?.idempotency_key || '');
+  if (!last || last.event_type !== 'op_deposit_refund:failed' || last.refund_id || summary?.refund_id ||
+      !isDefiniteProviderRefusal(Number(summary?.http_status)) ||
+      (prior !== key && !prior.startsWith(key + '-s'))) return key;
+  const lastMs = latestTsMs(last);
+  if (!Number.isFinite(lastMs) || nowMs - lastMs < 86400000) return null;
+  const suffix = '-s' + (Number(summary?.seq) + 1);
+  return key.slice(0, 120 - suffix.length) + suffix;
+}
+
 function latestTsMs(row: OpJournalRow | null | undefined): number {
   if (!row) return NaN;
   const upd = row.payload_summary?.updated_at ? Date.parse(String(row.payload_summary.updated_at)) : NaN;
@@ -1274,6 +1289,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         let effectiveIdemp = effectiveReserved > 0
           ? `${baseIdempotencyKey}-${effectiveReserved + remainingCents}`.slice(0, 120)
           : baseIdempotencyKey;
+        if (ppHistory.refunds.length === 0 && knownIds.size === 0 && stuck.kind === 'none') {
+          const key = retryRefusedRefundKey(effectiveIdemp, opsRes.ops, nowMs);
+          if (!key) continue;
+          effectiveIdemp = key;
+        }
         if (opsRes.ops.some((o) => {
           const rid = String(o.refund_id || o.payload_summary?.refund_id || '').trim();
           return (
@@ -1378,7 +1398,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           });
           const ppRefund = await ppRes.json().catch(() => null);
           if (!ppRes.ok || !ppRefund?.id) {
-            if (isDefiniteProviderRefusal(ppRes.status)) {
+            if (isDefiniteProviderRefusal(ppRes.status) && !ppRefund?.id) {
               await transitionOp(sb, {
                 key: activeOpKey,
                 fromStates: ['op_deposit_refund:creating'],
@@ -1555,6 +1575,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       let effectiveIdemp = effectiveReserved > 0
         ? `${baseIdempotencyKey}-${effectiveReserved + remainingCents}`.slice(0, 120)
         : baseIdempotencyKey;
+      if (existingStripe.refunds.length === 0 && knownIds.size === 0 && stuckS.kind === 'none') {
+        const key = retryRefusedRefundKey(effectiveIdemp, opsResS.ops, nowMs);
+        if (!key) continue;
+        effectiveIdemp = key;
+      }
       if (opsResS.ops.some((o) => {
         const rid = String(o.refund_id || o.payload_summary?.refund_id || '').trim();
         return (
@@ -1677,7 +1702,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
 
         const stripeRefund = await stripeRes.json().catch(() => null);
         if (!stripeRes.ok || !stripeRefund?.id) {
-          if (isDefiniteProviderRefusal(stripeRes.status)) {
+          if (isDefiniteProviderRefusal(stripeRes.status) && !stripeRefund?.id) {
             await transitionOp(sb, {
               key: activeOpKey,
               fromStates: ['op_deposit_refund:creating'],

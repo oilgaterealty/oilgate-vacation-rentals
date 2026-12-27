@@ -321,6 +321,43 @@ test('R7-B6 temporary Lodgify outage before create retries once and uncertain PO
   assert.equal(sends, 1);
 });
 
+test('R7-B7 retry a definite refund refusal only after 24h and an empty live history', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness();
+  const { paymentIntentId } = await (await r7Post(handleCreatePaymentIntent, h, r7Cart(true))).json();
+  const pi = h.stripe.pis.get(paymentIntentId);
+  Object.assign(pi, { status: 'succeeded', amount_received: pi.amount, latest_charge: 'ch_r7' });
+  assert.equal((await r7Webhook(h, pi, 'succeeded')).status, 200);
+  h.setNow('2027-02-18T12:00:00Z');
+  const transport = h.fetchImpl;
+  const keys = [];
+  let lists = 0;
+  h.fetchImpl = async (url, init) => {
+    if (url.includes('/refunds') && init.method !== 'POST') lists++;
+    if (url.endsWith('/refunds') && init.method === 'POST') {
+      keys.push(new Headers(init.headers).get('Idempotency-Key'));
+      if (keys.length <= 2) return new Response('{}', { status: 422 });
+    }
+    return transport(url, init);
+  };
+  const run = () => r7Post(handleAutoRefundDeposits, h, {}, { Authorization: 'Bearer ' + CRON_SECRET });
+  await run();
+  assert.equal(keys.length, 1);
+  for (let seq = 2; seq <= 3; seq++) {
+    h.advanceMs(23 * 3600000);
+    await run();
+    assert.equal(keys.length, seq - 1);
+    h.advanceMs(3600000);
+    const before = lists;
+    await run();
+    assert.ok(lists > before);
+    assert.equal(keys.at(-1), keys[0] + '-s' + seq);
+  }
+  assert.equal(h.stripe.refunds.size, 1);
+  assert.equal(h.db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
