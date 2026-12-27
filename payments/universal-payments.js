@@ -288,10 +288,10 @@ export async function mountUniversalCheckout({
   const validation = validatePaymentsConfig(resolvedConfig);
   const urlParams = new URLSearchParams(window.location.search);
   const urlMode = parseCheckoutUrlMode(window.location.search);
-  const fallbackDates = defaultDates();
 
   const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
   const isDepositOnly = checkoutMode === 'security_deposit_only';
+  const fallbackDates = isDepositOnly ? { arrival: '', departure: '' } : defaultDates();
   const includeDeposit =
     checkoutMode !== 'stay_only' && resolvedConfig?.securityDeposit?.enabled !== false;
 
@@ -368,10 +368,6 @@ export async function mountUniversalCheckout({
     activeDepositRef: null,
     activePaymentIntentId: null
   };
-
-  if (!urlMode.hasInvalidParams && state.arrival && state.departure && state.departure <= state.arrival && isDepositOnly) {
-    state.departure = addDaysIso(state.arrival, 3);
-  }
 
   const OVR_REFERRAL_KEY = 'ovr_referral_code';
   const OVR_ATTEMPT_KEY = 'ovr_checkout_attempt_v1';

@@ -31,6 +31,28 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const checkoutSrc = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+function initialCheckout(search, initialSelection = null) {
+  const init = checkoutSrc.slice(checkoutSrc.indexOf('const urlParams = new URLSearchParams(window.location.search)'),
+    checkoutSrc.indexOf('const OVR_REFERRAL_KEY'));
+  return Function('window', 'parseCheckoutUrlMode', 'initialSelection', 'resolvedConfig', 'PROPERTIES',
+    'DEFAULT_DEPOSIT_CENTS', 'DEFAULT_AUTO_REFUND_DELAY_HOURS', 'defaultDates', 'addDaysIso',
+    init + '\nreturn state;')({ location: { search } }, parseCheckoutUrlMode, initialSelection, {}, PROPERTIES,
+    DEFAULT_DEPOSIT_CENTS, DEFAULT_AUTO_REFUND_DELAY_HOURS, () => ({ arrival: '2027-01-15', departure: '2027-01-18' }),
+    () => '2027-01-18');
+}
+
+test('R7-A2 documented checkout-only deposit links preserve departure and use the base tier', () => {
+  for (const days of [4, 24, 50, 114]) {
+    const checkout = new Date(Date.UTC(2027, 0, 1 + days)).toISOString().slice(0, 10);
+    const state = initialCheckout('?mode=deposit&reservation=R7&stay=603326&channel=airbnb&checkout=' + checkout);
+    assert.equal(state.arrival, '');
+    assert.equal(state.departure, checkout);
+    assert.equal(calculateDepositQuote({ ...state, prices: {} }).totalCents, 10000);
+  }
+  assert.equal(initialCheckout('?mode=deposit').departure, '');
+});
+
 function makeFakeServerQuote({ propertyId, arrival, departure, guests = 2, roomRateCents = 37500, discountCents = 0, taxCents = 4594 }) {
   return {
     propertyId,
