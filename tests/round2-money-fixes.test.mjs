@@ -240,6 +240,21 @@ function makeFakeStack({
         };
         return createJsonResponse(stored);
       }
+      const capGetMatch = u.pathname.match(/^\/v2\/payments\/captures\/([^/]+)$/);
+      if (capGetMatch && method === 'GET') {
+        const captureId = decodeURIComponent(capGetMatch[1]);
+        for (const ord of paypalOrders.values()) {
+          const caps = ord.purchase_units?.[0]?.payments?.captures || [];
+          const found = caps.find((c) => c.id === captureId);
+          if (found) {
+            return createJsonResponse({
+              ...found,
+              refunds: ord.purchase_units?.[0]?.payments?.refunds || []
+            });
+          }
+        }
+        return createJsonResponse({ id: captureId, status: 'COMPLETED', amount: { currency_code: 'USD', value: '100.00' }, refunds: [] });
+      }
       const capRefMatch = u.pathname.match(/^\/v2\/payments\/captures\/([^/]+)\/refund$/);
       if (capRefMatch && method === 'POST') {
         const captureId = decodeURIComponent(capRefMatch[1]);
@@ -247,7 +262,15 @@ function makeFakeStack({
         const rec = { captureId, body, requestId: headers.get('paypal-request-id') };
         calls.paypalRefundCreate.push(rec);
         if (paypalRefundCreate) return paypalRefundCreate(rec);
-        return createJsonResponse({ id: `PPREF${nextPpRef++}`, status: 'COMPLETED', amount: body.amount }, 201);
+        const created = { id: `PPREF${nextPpRef++}`, status: 'COMPLETED', amount: body.amount };
+        for (const ord of paypalOrders.values()) {
+          const payments = ord.purchase_units?.[0]?.payments;
+          if (payments?.captures?.some((c) => c.id === captureId)) {
+            payments.refunds = payments.refunds || [];
+            payments.refunds.push(created);
+          }
+        }
+        return createJsonResponse(created, 201);
       }
     }
 
