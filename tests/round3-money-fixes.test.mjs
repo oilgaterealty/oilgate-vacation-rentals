@@ -1286,3 +1286,182 @@ test('Finding 13: paid PayPal retry after transient PATCH failure preserves exac
   assert.equal(b.deposit_amount_cents, 10000);
   assert.equal(b.total_cents, 52094);
 });
+
+// ============================================================
+// Finding 3: Atomic single-booking Lodgify sync under concurrency, partial confirm, ID save failure, crash recovery
+// ============================================================
+
+function createAsyncBarrier(count) {
+  let arrived = 0;
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  return async () => {
+    arrived += 1;
+    if (arrived >= count) release();
+    await gate;
+  };
+}
+
+test('Finding 3a (CONCURRENT): two overlapping Stripe webhook deliveries create EXACTLY ONE Lodgify booking', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-f3a', booking_ref: 'OVR-F3A', property_id: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        nights: 3, guests: 2, guest_name: 'Pat Guest', guest_email: 'pat@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+        deposit_amount_cents: 10000, deposit_status: 'pending', stripe_payment_intent_id: 'pi_f3a', payment_status: 'pending_payment'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-f3a', deposit_ref: 'DEP-F3A', booking_id: 'bk-f3a', booking_ref: 'OVR-F3A',
+        property_id: '603326', guest_name: 'Pat Guest', guest_email: 'pat@example.com',
+        deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_f3a'
+      }]
+    }
+  });
+  const barrier = createAsyncBarrier(2);
+  let lodgifyCreates = 0;
+  let passedBarrier = false;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) {
+      if (u.includes('/rest/v1/ovr_payment_events') && (!init?.method || init.method === 'GET') && !passedBarrier) {
+        await barrier();
+        passedBarrier = true;
+      }
+      return db.handleRequest(url, init);
+    }
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') {
+      lodgifyCreates += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response(JSON.stringify({ id: 930001 }), { status: 201 });
+    }
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  const body = JSON.stringify({
+    id: 'evt_f3a_race', type: 'payment_intent.succeeded',
+    data: { object: { id: 'pi_f3a', amount: 52094, amount_received: 52094, currency: 'usd', latest_charge: 'ch_f3a', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-F3A' } } }
+  });
+  const ts = Math.floor(now().getTime() / 1000);
+  const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${body}`).digest('hex');
+  const makeReq = () => new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` }, body });
+
+  const [r1, r2] = await Promise.all([
+    handleStripeWebhook(makeReq(), { env, now, fetchImpl }),
+    handleStripeWebhook(makeReq(), { env, now, fetchImpl })
+  ]);
+  assert.equal(lodgifyCreates, 1, 'concurrent deliveries MUST produce EXACTLY ONE Lodgify create');
+  assert.ok([r1.status, r2.status].includes(200), 'at least one concurrent delivery must succeed 200');
+  assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'synced');
+});
+
+test('Finding 3b: create OK + confirm 503 saves ID immediately, returns retryable 503, and retry confirms SAME ID without second POST', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-f3b', booking_ref: 'OVR-F3B', property_id: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        nights: 3, guests: 2, guest_name: 'Pat Guest', guest_email: 'pat@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+        deposit_amount_cents: 10000, deposit_status: 'pending', stripe_payment_intent_id: 'pi_f3b', payment_status: 'pending_payment'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-f3b', deposit_ref: 'DEP-F3B', booking_id: 'bk-f3b', booking_ref: 'OVR-F3B',
+        property_id: '603326', guest_name: 'Pat Guest', guest_email: 'pat@example.com',
+        deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_f3b'
+      }]
+    }
+  });
+  let lodgifyCreates = 0;
+  let confirmAttempts = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') {
+      lodgifyCreates += 1;
+      return new Response(JSON.stringify({ id: 930002 }), { status: 201 });
+    }
+    if (u.endsWith('/930002/book') && init?.method === 'PUT') {
+      confirmAttempts += 1;
+      if (confirmAttempts === 1) return new Response('temp error', { status: 503 });
+      return new Response(null, { status: 204 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  const body = JSON.stringify({
+    id: 'evt_f3b', type: 'payment_intent.succeeded',
+    data: { object: { id: 'pi_f3b', amount: 52094, amount_received: 52094, currency: 'usd', latest_charge: 'ch_f3b', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-F3B' } } }
+  });
+  const ts = Math.floor(now().getTime() / 1000);
+  const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${body}`).digest('hex');
+  const makeReq = () => new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` }, body });
+
+  const r1 = await handleStripeWebhook(makeReq(), { env, now, fetchImpl });
+  assert.ok(r1.status >= 500, 'partial confirm 503 must return retryable 5xx');
+  assert.equal(db.tables.ovr_bookings[0].lodgify_booking_id, '930002', 'ID must be saved immediately after create');
+  assert.equal(db.tables.ovr_payment_events.filter((e) => e.stripe_event_id === 'evt_f3b').length, 0, 'event must NOT be marked done on partial confirm');
+
+  const r2 = await handleStripeWebhook(makeReq(), { env, now, fetchImpl });
+  assert.equal(r2.status, 200);
+  assert.equal(lodgifyCreates, 1, 'retry MUST NOT call create a second time');
+  assert.equal(confirmAttempts, 2, 'retry MUST confirm the saved ID');
+  assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'synced');
+});
+
+test('Finding 3c: stale crashed op_lodgify:creating reconciles via lookup or parks needs_review without double POST', async () => {
+  const { syncPaidBookingToLodgify } = await import('../supabase/functions/_shared/lodgify.ts');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-f3c', booking_ref: 'OVR-F3C', property_id: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        nights: 3, guests: 2, guest_name: 'Pat Guest', guest_email: 'pat@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+        deposit_amount_cents: 10000, payment_status: 'paid', lodgify_sync_status: 'pending'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:lodgify:OVR-F3C',
+        event_type: 'op_lodgify:creating',
+        payload_summary: { booking_ref: 'OVR-F3C', state: 'op_lodgify:creating', updated_at: '2026-12-27T05:00:00Z' },
+        received_at: '2026-12-27T05:00:00Z'
+      }]
+    }
+  });
+  let lodgifyCreates = 0;
+  const res = await syncPaidBookingToLodgify(
+    SUPABASE_URL,
+    { apikey: 'k', Authorization: 'Bearer k', 'Content-Type': 'application/json' },
+    db.tables.ovr_bookings[0],
+    'Stripe',
+    'fake-key',
+    async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/reservation/booking') && (!init?.method || init.method === 'GET')) {
+        return new Response('unavailable', { status: 503 });
+      }
+      if (u.includes('/v1/reservation/booking') && init?.method === 'POST') {
+        lodgifyCreates += 1;
+        return new Response(JSON.stringify({ id: 930099 }), { status: 201 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    },
+    { nowMs: Date.parse('2026-12-27T06:00:00Z') }
+  );
+  assert.equal(lodgifyCreates, 0, 'stale crashed creating op MUST NEVER blindly re-POST');
+  assert.equal(res.action, 'needs_review');
+  assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'needs_review');
+  assert.equal(db.tables.ovr_bookings[0].payment_status, 'paid');
+});

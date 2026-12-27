@@ -1,5 +1,6 @@
 ﻿// Shared Lodgify v1/v2 availability guard & idempotent booking push-back helper
 import { safeDbErrorCode, safeLog } from './safe-error.ts';
+import { isStaleOp, readOp, transitionOp, tryClaimOp } from './op-journal.ts';
 export interface LodgifyRoomMapping {
   propertyId: number;
   roomTypeId: number;
@@ -362,9 +363,66 @@ export interface OvrBookingRow {
 }
 
 export interface SyncBookingResult {
-  action: 'synced' | 'partial' | 'skipped_already_synced' | 'skipped_deposit_only' | 'failed';
+  action: 'synced' | 'partial' | 'skipped_already_synced' | 'skipped_deposit_only' | 'needs_review' | 'in_progress' | 'failed';
   lodgifyBookingId?: string;
+  retryable?: boolean;
   error?: string;
+}
+
+export async function confirmLodgifyBooking(
+  lodgifyBookingId: string,
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const bookRes = await fetchImpl(`https://api.lodgify.com/v1/reservation/booking/${encodeURIComponent(lodgifyBookingId)}/book`, {
+      method: 'PUT',
+      headers: { 'X-ApiKey': apiKey, 'Accept': 'application/json' }
+    });
+    if (bookRes.ok || bookRes.status === 204) {
+      return { ok: true };
+    }
+    const errCode = safeDbErrorCode('lodgify_confirm', bookRes.status);
+    safeLog('error', { op: 'lodgify_confirm', status: bookRes.status, code: errCode, id: lodgifyBookingId });
+    return { ok: false, error: errCode };
+  } catch {
+    safeLog('error', { op: 'lodgify_confirm', status: 503, code: 'lodgify_confirm_exception', id: lodgifyBookingId });
+    return { ok: false, error: 'lodgify_confirm_exception' };
+  }
+}
+
+export async function findLodgifyBookingByRef(
+  propertyId: string,
+  bookingRef: string,
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ status: 'found'; lodgifyBookingId: string } | { status: 'not_found' } | { status: 'unavailable' }> {
+  if (!apiKey || !bookingRef) return { status: 'unavailable' };
+  try {
+    const res = await fetchImpl(
+      `https://api.lodgify.com/v1/reservation/booking?property_id=${encodeURIComponent(String(propertyId))}&page=1&size=50`,
+      { method: 'GET', headers: { 'X-ApiKey': apiKey, 'Accept': 'application/json' } }
+    );
+    if (!res.ok) return { status: 'unavailable' };
+    const data = await res.json().catch(() => null);
+    const items: Array<Record<string, unknown>> = Array.isArray(data)
+      ? data
+      : (Array.isArray(data?.items) ? data.items : []);
+    for (const item of items) {
+      const hay = JSON.stringify({
+        notes: item?.notes,
+        source_text: item?.source_text,
+        external_id: item?.external_id,
+        id: item?.id
+      });
+      if (hay.includes(bookingRef) && item?.id != null) {
+        return { status: 'found', lodgifyBookingId: String(item.id) };
+      }
+    }
+    return { status: 'not_found' };
+  } catch {
+    return { status: 'unavailable' };
+  }
 }
 
 export async function syncPaidBookingToLodgify(
@@ -373,65 +431,308 @@ export async function syncPaidBookingToLodgify(
   booking: OvrBookingRow,
   paymentSource: string,
   apiKey: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  opts: { nowMs?: number; staleAfterMs?: number; skipAvailabilityCheck?: boolean } = {}
 ): Promise<SyncBookingResult> {
   const mode = String(booking.checkout_mode || '').trim();
   if (mode !== 'stay_with_deposit' && mode !== 'stay_only') {
     return { action: 'skipped_deposit_only' };
   }
+  const opKeyRef = String(booking.booking_ref || booking.id || '').trim();
+  const opJournalKey = `op:lodgify:${opKeyRef}`;
+  const nowMs = opts.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const sb = { supabaseUrl, dbHeaders, fetchImpl };
+
+  const patchBookingRow = async (fields: Record<string, unknown>): Promise<boolean> => {
+    try {
+      const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
+        method: 'PATCH',
+        headers: { ...dbHeaders, Prefer: 'return=representation' },
+        body: JSON.stringify({ ...fields, updated_at: nowIso })
+      });
+      if (!res.ok) {
+        safeLog('error', { op: 'lodgify_persist_status', status: res.status, code: 'db_unavailable', id: opKeyRef });
+        return false;
+      }
+      const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+      return Array.isArray(rows) && rows.length === 1;
+    } catch {
+      safeLog('error', { op: 'lodgify_persist_status', status: 503, code: 'db_exception', id: opKeyRef });
+      return false;
+    }
+  };
+
   if (booking.lodgify_booking_id && String(booking.lodgify_booking_id).trim() && booking.lodgify_sync_status === 'synced') {
     return { action: 'skipped_already_synced', lodgifyBookingId: String(booking.lodgify_booking_id).trim() };
   }
-  const nowIso = new Date().toISOString();
+  if (booking.lodgify_sync_status === 'needs_review') {
+    return { action: 'needs_review', error: 'lodgify_needs_review' };
+  }
+
+  // Helper: confirm an already-created Lodgify ID and durably persist synced status.
+  const finishConfirmWithSavedId = async (lodgifyBookingId: string): Promise<SyncBookingResult> => {
+    const savedPartial = await patchBookingRow({
+      lodgify_booking_id: lodgifyBookingId,
+      lodgify_reservation_id: booking.lodgify_reservation_id || lodgifyBookingId,
+      lodgify_sync_status: 'partial'
+    });
+    if (!savedPartial) {
+      return { action: 'partial', lodgifyBookingId, retryable: true, error: 'db_save_id_failed' };
+    }
+    const conf = await confirmLodgifyBooking(lodgifyBookingId, apiKey, fetchImpl);
+    if (!conf.ok) {
+      const errCode = safeDbErrorCode(conf.error || 'lodgify_confirm_failed');
+      await patchBookingRow({
+        lodgify_booking_id: lodgifyBookingId,
+        lodgify_reservation_id: booking.lodgify_reservation_id || lodgifyBookingId,
+        lodgify_sync_status: 'partial',
+        lodgify_sync_error: errCode
+      });
+      await transitionOp(sb, {
+        key: opJournalKey,
+        fromStates: ['op_lodgify:creating', 'op_lodgify:created', 'op_lodgify:reconciling'],
+        toState: 'op_lodgify:created',
+        summary: { booking_ref: opKeyRef, lodgify_booking_id: lodgifyBookingId, error_code: errCode },
+        nowIso
+      });
+      return { action: 'partial', lodgifyBookingId, retryable: true, error: errCode };
+    }
+    const savedSynced = await patchBookingRow({
+      lodgify_booking_id: lodgifyBookingId,
+      lodgify_reservation_id: booking.lodgify_reservation_id || lodgifyBookingId,
+      lodgify_sync_status: 'synced',
+      lodgify_sync_error: null,
+      lodgify_synced_at: nowIso
+    });
+    if (!savedSynced) {
+      return { action: 'partial', lodgifyBookingId, retryable: true, error: 'db_save_synced_failed' };
+    }
+    await transitionOp(sb, {
+      key: opJournalKey,
+      fromStates: ['op_lodgify:creating', 'op_lodgify:created', 'op_lodgify:reconciling'],
+      toState: 'op_lodgify:synced',
+      summary: { booking_ref: opKeyRef, lodgify_booking_id: lodgifyBookingId },
+      nowIso
+    });
+    return { action: 'synced', lodgifyBookingId };
+  };
+
+  // If booking row already has a saved ID (partial confirm recovery), confirm ONLY — never re-POST.
+  if (booking.lodgify_booking_id && String(booking.lodgify_booking_id).trim()) {
+    return finishConfirmWithSavedId(String(booking.lodgify_booking_id).trim());
+  }
+
+  // Atomically claim sync ownership in ovr_payment_events (zero schema changes).
+  let claim = await tryClaimOp(sb, {
+    key: opJournalKey,
+    state: 'op_lodgify:creating',
+    paymentIntentId: booking.stripe_payment_intent_id || booking.paypal_order_id || null,
+    summary: { booking_ref: opKeyRef, property_id: String(booking.property_id) },
+    nowIso
+  });
+
+  if (claim.error) {
+    return { action: 'failed', retryable: true, error: 'op_journal_unavailable' };
+  }
+
+  if (!claim.claimed) {
+    const existing = claim.row;
+    const state = String(existing?.event_type || '');
+    const savedId = existing?.payload_summary?.lodgify_booking_id
+      ? String(existing.payload_summary.lodgify_booking_id)
+      : '';
+    if (state === 'op_lodgify:synced') {
+      return { action: 'skipped_already_synced', ...(savedId ? { lodgifyBookingId: savedId } : {}) };
+    }
+    if (state === 'op_lodgify:needs_review') {
+      return { action: 'needs_review', error: String(existing?.payload_summary?.error_code || 'lodgify_needs_review') };
+    }
+    if (state === 'op_lodgify:created' && savedId) {
+      return finishConfirmWithSavedId(savedId);
+    }
+    if ((state === 'op_lodgify:creating' || state === 'op_lodgify:reconciling') && existing && isStaleOp(existing, nowMs, opts.staleAfterMs)) {
+      const reconClaim = await transitionOp(sb, {
+        key: opJournalKey,
+        fromStates: ['op_lodgify:creating', 'op_lodgify:reconciling'],
+        toState: 'op_lodgify:reconciling',
+        summary: { ...(existing.payload_summary || {}), booking_ref: opKeyRef },
+        nowIso
+      });
+      if (!reconClaim.ok) {
+        return { action: 'in_progress', retryable: true, error: 'lodgify_sync_in_progress' };
+      }
+      const lookup = await findLodgifyBookingByRef(String(booking.property_id), opKeyRef, apiKey, fetchImpl);
+      if (lookup.status === 'found') {
+        await transitionOp(sb, {
+          key: opJournalKey,
+          fromStates: ['op_lodgify:reconciling'],
+          toState: 'op_lodgify:created',
+          summary: { booking_ref: opKeyRef, lodgify_booking_id: lookup.lodgifyBookingId },
+          nowIso
+        });
+        return finishConfirmWithSavedId(lookup.lodgifyBookingId);
+      }
+      // Cannot prove create did not succeed -> park as needs_review, keep payment paid, NEVER double-POST.
+      await patchBookingRow({
+        lodgify_sync_status: 'needs_review',
+        lodgify_sync_error: 'lodgify_create_uncertain'
+      });
+      await transitionOp(sb, {
+        key: opJournalKey,
+        fromStates: ['op_lodgify:reconciling'],
+        toState: 'op_lodgify:needs_review',
+        summary: { booking_ref: opKeyRef, error_code: 'lodgify_create_uncertain' },
+        nowIso
+      });
+      return { action: 'needs_review', error: 'lodgify_create_uncertain' };
+    }
+    // Active concurrent worker holds the lock -> signal retryable in_progress.
+    return { action: 'in_progress', retryable: true, error: 'lodgify_sync_in_progress' };
+  }
+
+  // Re-check live availability right before creating (Finding 15 guard for paid bookings whose dates disappeared).
+  if (!opts.skipAvailabilityCheck && apiKey) {
+    const avail = await checkLodgifyAvailability(
+      String(booking.property_id),
+      String(booking.arrival).slice(0, 10),
+      String(booking.departure).slice(0, 10),
+      apiKey,
+      fetchImpl
+    );
+    if (!avail.available && !avail.degraded) {
+      safeLog('error', { op: 'lodgify_sync', status: 409, code: 'lodgify_dates_unavailable', id: opKeyRef });
+      await patchBookingRow({
+        lodgify_sync_status: 'needs_review',
+        lodgify_sync_error: 'lodgify_dates_unavailable'
+      });
+      await transitionOp(sb, {
+        key: opJournalKey,
+        fromStates: ['op_lodgify:creating'],
+        toState: 'op_lodgify:needs_review',
+        summary: { booking_ref: opKeyRef, error_code: 'lodgify_dates_unavailable' },
+        nowIso
+      });
+      return { action: 'needs_review', error: 'lodgify_dates_unavailable' };
+    }
+  }
+
+  // Create booking (without auto-retrying POST) and immediately record its returned ID.
   const paymentRef = booking.stripe_payment_intent_id || booking.paypal_order_id || null;
-  const result = await createLodgifyBooking({
-    propertyId: booking.property_id,
+  const mapping = LODGIFY_ROOM_TYPES[String(booking.property_id)];
+  if (!mapping || !apiKey) {
+    const code = !mapping ? 'lodgify_unknown_property' : 'lodgify_api_key_missing';
+    await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: code });
+    await transitionOp(sb, {
+      key: opJournalKey,
+      fromStates: ['op_lodgify:creating'],
+      toState: 'op_lodgify:needs_review',
+      summary: { booking_ref: opKeyRef, error_code: code },
+      nowIso
+    });
+    return { action: 'needs_review', error: code };
+  }
+
+  const cleanEmail = normalizeGuestEmail(booking.guest_email);
+  if (!isValidGuestEmail(cleanEmail)) {
+    const code = 'lodgify_invalid_guest_email';
+    await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: code });
+    await transitionOp(sb, {
+      key: opJournalKey,
+      fromStates: ['op_lodgify:creating'],
+      toState: 'op_lodgify:needs_review',
+      summary: { booking_ref: opKeyRef, error_code: code },
+      nowIso
+    });
+    return { action: 'needs_review', error: code };
+  }
+
+  const normalizedName = normalizeGuestName(booking.guest_name) || 'Direct Booking Guest';
+  const cleanPhone = cleanGuestPhone(booking.guest_phone);
+  const guestsCount = Math.max(1, Math.min(20, Math.round(Number(booking.guests) || 1)));
+  const totalCents = Math.max(0, Math.round(Number(booking.total_cents ?? 0)));
+  const depositCents = Math.max(0, Math.round(Number(booking.deposit_cents ?? booking.deposit_amount_cents ?? 0)));
+  const totalAmount = totalCents > 0 ? Number((totalCents / 100).toFixed(2)) : undefined;
+  const noteParts = [
+    booking.booking_ref ? `Ref: ${booking.booking_ref}` : null,
+    paymentSource ? `Paid via ${paymentSource}` : null,
+    paymentRef ? `Payment: ${paymentRef}` : null,
+    depositCents > 0 ? `Includes refundable deposit: $${(depositCents / 100).toFixed(2)}` : null
+  ].filter(Boolean);
+
+  const payload = {
+    guest: {
+      name: normalizedName,
+      email: cleanEmail,
+      ...(cleanPhone ? { phone: cleanPhone } : {})
+    },
+    property_id: mapping.propertyId,
     arrival: String(booking.arrival).slice(0, 10),
     departure: String(booking.departure).slice(0, 10),
-    guests: Number(booking.guests) || 1,
-    guestName: booking.guest_name,
-    guestEmail: booking.guest_email,
-    guestPhone: booking.guest_phone,
-    bookingRef: booking.booking_ref,
-    paymentSource,
-    paymentRef,
-    totalAmountCents: booking.total_cents ?? null,
-    depositAmountCents: booking.deposit_cents ?? booking.deposit_amount_cents ?? null,
-    apiKey
-  }, fetchImpl);
-  if (result.ok && result.lodgifyBookingId) {
-    const syncStatus = result.bookedConfirmed ? 'synced' : 'partial';
-    const syncError = result.bookedConfirmed ? null : safeDbErrorCode(result.bookError || 'lodgify_confirm_failed');
-    const patchRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
-      method: 'PATCH',
-      headers: dbHeaders,
-      body: JSON.stringify({
-        lodgify_booking_id: result.lodgifyBookingId,
-        lodgify_reservation_id: booking.lodgify_reservation_id || result.lodgifyBookingId,
-        lodgify_sync_status: syncStatus,
-        lodgify_sync_error: syncError,
-        lodgify_synced_at: result.bookedConfirmed ? nowIso : null,
-        updated_at: nowIso
-      })
-    }).catch(() => {
-      safeLog('error', { op: 'lodgify_persist_status', status: 503, code: 'db_exception', id: booking.booking_ref || booking.id });
-      return null;
+    rooms: [{ room_type_id: mapping.roomTypeId, people: guestsCount }],
+    source: 'website',
+    source_text: `Oilgate Direct${paymentSource ? ` - ${paymentSource}` : ''}`,
+    status: 'Booked',
+    origin: 'api',
+    ...(totalAmount !== undefined ? { total: totalAmount, currency_code: 'USD' } : {}),
+    notes: noteParts.join(' | ')
+  };
+
+  let createdId: string | null = null;
+  let createStatus = 503;
+  try {
+    const createRes = await fetchImpl('https://api.lodgify.com/v1/reservation/booking', {
+      method: 'POST',
+      headers: { 'X-ApiKey': apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(payload)
     });
-    if (!patchRes || !patchRes.ok) {
-      safeLog('error', { op: 'lodgify_persist_status', status: patchRes?.status || 503, code: 'db_unavailable', id: booking.booking_ref || booking.id });
+    createStatus = createRes.status;
+    const rawText = await createRes.text().catch(() => '');
+    if (!createRes.ok) {
+      const errCode = safeDbErrorCode('lodgify_create', createRes.status);
+      safeLog('error', { op: 'lodgify_create', status: createRes.status, code: errCode, id: opKeyRef });
+      await patchBookingRow({ lodgify_sync_status: 'failed', lodgify_sync_error: errCode });
+      // For ambiguous 5xx, keep creating timestamp so stale recovery looks up by ref first instead of double-POSTing.
+      if (createRes.status < 500) {
+        await transitionOp(sb, {
+          key: opJournalKey,
+          fromStates: ['op_lodgify:creating'],
+          toState: 'op_lodgify:needs_review',
+          summary: { booking_ref: opKeyRef, error_code: errCode, http_status: createRes.status },
+          nowIso
+        });
+        return { action: 'needs_review', error: errCode };
+      }
+      return { action: 'failed', retryable: true, error: errCode };
     }
-    return {
-      action: syncStatus,
-      lodgifyBookingId: result.lodgifyBookingId,
-      ...(syncError ? { error: syncError } : {})
-    };
+    createdId = extractLodgifyId(rawText);
+    if (!createdId) {
+      const errCode = safeDbErrorCode('lodgify_create_no_id', createStatus);
+      safeLog('error', { op: 'lodgify_create', status: createStatus, code: errCode, id: opKeyRef });
+      await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: errCode });
+      await transitionOp(sb, {
+        key: opJournalKey,
+        fromStates: ['op_lodgify:creating'],
+        toState: 'op_lodgify:needs_review',
+        summary: { booking_ref: opKeyRef, error_code: errCode },
+        nowIso
+      });
+      return { action: 'needs_review', error: errCode };
+    }
+  } catch {
+    safeLog('error', { op: 'lodgify_create', status: 503, code: 'lodgify_create_exception', id: opKeyRef });
+    await patchBookingRow({ lodgify_sync_status: 'failed', lodgify_sync_error: 'lodgify_create_exception' });
+    return { action: 'failed', retryable: true, error: 'lodgify_create_exception' };
   }
-  const errCode = safeDbErrorCode(result.error || 'lodgify_sync_failed');
-  safeLog('error', { op: 'lodgify_sync', code: errCode, id: booking.booking_ref || booking.id });
-  await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
-    method: 'PATCH',
-    headers: dbHeaders,
-    body: JSON.stringify({ lodgify_sync_status: 'failed', lodgify_sync_error: errCode, updated_at: nowIso })
-  }).catch(() => safeLog('error', { op: 'lodgify_persist_failed', status: 503, code: 'db_exception', id: booking.booking_ref || booking.id }));
-  return { action: 'failed', error: errCode };
+
+  // Persist created Lodgify ID IMMEDIATELY into op-journal before confirm/DB booking update!
+  await transitionOp(sb, {
+    key: opJournalKey,
+    fromStates: ['op_lodgify:creating'],
+    toState: 'op_lodgify:created',
+    summary: { booking_ref: opKeyRef, lodgify_booking_id: createdId },
+    nowIso
+  });
+
+  return finishConfirmWithSavedId(createdId);
 }

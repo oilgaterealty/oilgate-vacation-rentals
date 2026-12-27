@@ -26,7 +26,8 @@ test('lodgify.ts fails CLOSED on availability and rejects placeholder email', ()
   assert.match(src, /pending@example\.invalid/);
   assert.match(src, /let bookedConfirmed = false;/);
   assert.match(src, /total_amount/);
-  assert.match(src, /lodgify_sync_status:\s*syncStatus/);
+  assert.match(src, /lodgify_sync_status:\s*'synced'/);
+  assert.match(src, /lodgify_sync_status:\s*'partial'/);
 });
 
 test('create-payment-intent uses deterministic idempotency key and defers loyalty deduction', () => {

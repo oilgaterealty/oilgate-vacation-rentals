@@ -513,10 +513,11 @@ test('FIX 1: Full card E2E through strict DB, real ovr_payment_events columns, n
   assert.equal(stack.db.tables.ovr_security_deposits[0].deposit_status, 'collected');
   assert.equal(stack.db.tables.ovr_security_deposits[0].deposit_charge_id, 'ch_card_e2e_1');
   assert.equal(stack.calls.lodgifyCreateBooking.length, 1, 'exactly 1 Lodgify booking created');
-  assert.equal(stack.db.tables.ovr_payment_events.length, 1);
+  const stripeEvents = stack.db.tables.ovr_payment_events.filter((e) => !String(e.stripe_event_id).startsWith('op:'));
+  assert.equal(stripeEvents.length, 1);
 
-  // Verify payload_summary contains ZERO guest PII
-  const evSummaryStr = JSON.stringify(stack.db.tables.ovr_payment_events[0].payload_summary);
+  // Verify payload_summary contains ZERO guest PII across ALL event/journal rows
+  const evSummaryStr = JSON.stringify(stack.db.tables.ovr_payment_events.map((e) => e.payload_summary));
   assert.equal(evSummaryStr.includes('SecretName'), false, 'payload_summary must not contain guest name');
   assert.equal(evSummaryStr.includes('pat.secret@example.com'), false, 'payload_summary must not contain guest email');
   assert.equal(evSummaryStr.includes('555-0188'), false, 'payload_summary must not contain guest phone');

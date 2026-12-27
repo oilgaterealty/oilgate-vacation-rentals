@@ -489,9 +489,9 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
 
         const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
         const mergedBooking = { ...booking, ...bookingPatch } as OvrBookingRow;
-        const syncRes = await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', lodgifyApiKey, fetchImpl);
-        if (lodgifyApiKey && syncRes.action === 'failed') {
-          throw new SafeOperationError('stripe_webhook_lodgify', syncRes.error || 'lodgify_sync_failed', 503);
+        const syncRes = await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', lodgifyApiKey, fetchImpl, { nowMs: now.getTime() });
+        if (lodgifyApiKey && (syncRes.retryable || syncRes.action === 'failed' || syncRes.action === 'partial' || syncRes.action === 'in_progress')) {
+          throw new SafeOperationError('stripe_webhook_lodgify', syncRes.error || `lodgify_${syncRes.action}`, 503);
         }
       } else if (isExpectedStayCheckout) {
         // Known stay checkout with zero matching booking rows MUST be retried, never acked 200.
