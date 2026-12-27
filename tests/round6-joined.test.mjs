@@ -647,6 +647,27 @@ test('R8B-3 deposit dependency errors retry, live locks block and abandoned lock
   assert.equal(h.stripe.pis.size, 1);
 });
 
+test('R8B-6 a fully refunded deposit starts a fresh shared attempt, a partial refund still blocks', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness(), cart = r7Cart(true);
+  const card = () => r7Post(create, h, cart);
+  const first = (await (await card()).json()).paymentIntentId;
+  const deposit = h.db.tables.ovr_security_deposits[0];
+  h.stripe.pis.get(first).status = 'succeeded';
+  deposit.deposit_status = 'refunded_partial';
+  assert.equal((await card()).status, 409);
+  deposit.deposit_status = 'refunded_full';
+  const next = await card();
+  assert.equal(next.status, 200);
+  assert.notEqual((await next.json()).paymentIntentId, first);
+  const pp = await r7Paypal(h, cart);
+  assert.equal((await pp.capture()).status, 200);
+  assert.equal((await card()).status, 409);
+  h.db.tables.ovr_security_deposits.find(d => d.deposit_payment_intent_id === 'paypal-order:' + pp.orderId).deposit_status = 'refunded_full';
+  assert.notEqual((await r7Paypal(h, cart)).orderId, pp.orderId);
+  assert.equal((await card()).status, 200);
+});
+
 test('R8B-7 journal-less legacy PayPal deposit cannot capture or block a fresh payment', async () => {
   const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
   const h = createJoinedHarness(), cart = r7Cart(true);

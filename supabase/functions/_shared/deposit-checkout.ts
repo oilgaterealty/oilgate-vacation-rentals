@@ -60,6 +60,7 @@ export async function depositAvailable(sb: SupabaseCtx, property: string, reserv
   const rows = res?.ok ? await res.json().catch(() => null) : null;
   if (!Array.isArray(rows) || rows.length > 100) return unavailable;
   for (const row of rows) {
+    if (row.deposit_status === 'refunded_full') continue;
     if (!['pending', 'failed'].includes(row.deposit_status)) return busy;
     const id = String(row.deposit_payment_intent_id || '');
     if (id.startsWith('paypal-order:')) {

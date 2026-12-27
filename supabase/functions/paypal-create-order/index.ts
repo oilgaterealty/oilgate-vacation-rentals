@@ -224,6 +224,7 @@ export async function handlePaypalCreateOrder(
   let taxCents = 0;
   let stayTotalCents = 0;
   let depositAmountCents = 0;
+  let depositAttemptSuffix = '';
   let depositRule = null;
   let totalCents = 0;
 
@@ -236,6 +237,7 @@ export async function handlePaypalCreateOrder(
     const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
     if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
     if (existing === 'unknown') return jsonResponse(depositRetry, 503, origin);
+    depositAttemptSuffix = existing.attemptSuffix;
     const sb = { supabaseUrl, dbHeaders: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` }, fetchImpl };
     const available = await depositAvailable(sb, propertyId, lodgifyReservationId, getEnv('STRIPE_SECRET_KEY') || '', 'inspect');
     if (available !== true) return jsonResponse(available.body, available.status, origin);
@@ -312,7 +314,7 @@ export async function handlePaypalCreateOrder(
     ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
   const cartAttemptId = checkoutMode === 'security_deposit_only'
-    ? (await sha256Hex(`attempt:deposit:${propertyId}:${lodgifyReservationId}`)).slice(0, 32)
+    ? (await sha256Hex(`attempt:deposit:${propertyId}:${lodgifyReservationId}${depositAttemptSuffix}`)).slice(0, 32)
     : rawAttemptKey
     ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
     : '';
@@ -476,7 +478,7 @@ export async function handlePaypalCreateOrder(
       }
     }
     attemptHash = (await sha256Hex([
-      'paypal', rawAttemptKey, checkoutMode, propertyId, ...(checkoutMode === 'security_deposit_only' ? [lodgifyReservationId] : []), arrival || '', departure || '',
+      'paypal', rawAttemptKey, checkoutMode, propertyId, ...(checkoutMode === 'security_deposit_only' ? [lodgifyReservationId + depositAttemptSuffix] : []), arrival || '', departure || '',
       guests, totalCents, depositAmountCents, pointsRedeemed, verifiedOgUserId || ''
     ].join('|'))).slice(0, 24);
     attemptOpKey = `op:checkout:paypal:${attemptHash}`;

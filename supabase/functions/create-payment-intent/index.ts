@@ -847,6 +847,7 @@ export async function handleCreatePaymentIntent(
   let estimatedTaxCents = 0;
   let stayTotalCents = 0;
   let depositAmountCents = 0;
+  let depositAttemptSuffix = '';
   let depositRule: DepositRule | null = null;
   let totalCents = 0;
 
@@ -858,6 +859,7 @@ export async function handleCreatePaymentIntent(
     const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
     if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
     if (existing === 'unknown') return jsonResponse(depositRetry, 503, origin);
+    depositAttemptSuffix = existing.attemptSuffix;
     if (depDates.nights !== null) nights = depDates.nights;
     // SECURITY: Never accept arbitrary client depositAmountCents override;
     // always derive refundable security deposit strictly from server DB tiers.
@@ -967,7 +969,7 @@ export async function handleCreatePaymentIntent(
     ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
   const standalone = checkoutMode === 'security_deposit_only';
-  const rawAttemptKey = standalone ? `deposit:${propertyId}:${lodgifyReservationId}` : deviceKey;
+  const rawAttemptKey = standalone ? `deposit:${propertyId}:${lodgifyReservationId}${depositAttemptSuffix}` : deviceKey;
   const cartAttemptId = rawAttemptKey
     ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
     : '';
