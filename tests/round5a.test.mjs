@@ -590,7 +590,7 @@ test('R8B-1 delayed paid booking retries, check resumes POST, cached PayPal send
     assert.deepEqual(await post(legacy), { status: 'pending' });
     assert.equal((await post({ orderId: 'FAKEORDER' })).verificationUrl, 'https://example.test/id');
     assert.deepEqual(emails, ['payer@example.test']);
-    assert.deepEqual(requests, [{ email: 'payer@example.test', phone: '+13305550100', send_notification_emails: false }]);
+    assert.deepEqual(requests, [{ email: 'payer@example.test', phone: '+13305550100', send_notification_emails: true }]);
   } finally {
     globalThis.fetch = oldFetch;
     if (oldDeno === undefined) delete globalThis.Deno;
@@ -657,7 +657,7 @@ for (const [reason, reply] of [
     s.replies.push(reply);
     assert.equal((await s.post()).status, 'pending');
     assert.equal((await s.post()).verificationUrl, 'https://example.test/id/2');
-    assert.deepEqual([s.calls, s.texts, s.emails], [2, 1, 1]);
+    assert.deepEqual([s.calls, s.texts, s.emails], [2, 1, 3]);
   }));
 }
 
@@ -670,7 +670,7 @@ test('R8C a lost reply blocks a fresh retry and only one tab takes the stale cla
   const tabs = await Promise.all([s.post(), s.post()]);
   assert.equal(tabs.filter(t => t.verificationUrl).length, 1);
   assert.deepEqual(s.db.writes.filter(w => w.method === 'PATCH').map(w => w.matched).sort(), [0, 1]);
-  assert.deepEqual([s.calls, s.texts, s.emails], [2, 1, 1]);
+  assert.deepEqual([s.calls, s.texts, s.emails], [2, 1, 3]);
 }));
 
 test('R8C recover a pre-fix claim with only a booking pointer after two minutes', () => withDiditRetry(async s => {
@@ -680,7 +680,7 @@ test('R8C recover a pre-fix claim with only a booking pointer after two minutes'
   assert.deepEqual(await s.post(), { status: 'pending' });
   s.age();
   assert.equal((await s.post()).verificationUrl, 'https://example.test/id/1');
-  assert.deepEqual([s.calls, s.texts, s.emails], [1, 1, 1]);
+  assert.deepEqual([s.calls, s.texts, s.emails], [1, 1, 2]);
 }));
 
 test('R8C an unsaved session is retryable after two minutes', () => withDiditRetry(async s => {
@@ -691,7 +691,7 @@ test('R8C an unsaved session is retryable after two minutes', () => withDiditRet
   assert.deepEqual(await s.post(), { status: 'pending' });
   s.age();
   assert.equal((await s.post()).verificationUrl, 'https://example.test/id/2');
-  assert.deepEqual([s.calls, s.texts, s.emails], [2, 2, 2]);
+  assert.deepEqual([s.calls, s.texts, s.emails], [2, 2, 4]);
 }));
 
 test('R8C replace expired and abandoned sessions once with matching proof, never declined or in review', () => withDiditRetry(async s => {
@@ -712,7 +712,7 @@ test('R8C replace expired and abandoned sessions once with matching proof, never
     s.sessions[0].status = status;
     await s.post();
   }
-  assert.deepEqual([s.calls, s.texts, s.emails], [3, 3, 3]);
+  assert.deepEqual([s.calls, s.texts, s.emails], [3, 3, 6]);
 }));
 
 test('R8B-8 Didit diagnostics log only the booking reference', () => {

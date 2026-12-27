@@ -417,9 +417,8 @@ Deno.serve(async (req: Request) => {
     metadata: { booking_ref: bookingRef || null, guest_email: guestEmail || null, oilgate_user_id: oilgateUserId || null }
   };
   if (guestEmail || phoneE164) {
-    // Request provider emails only when we aren't sending our own.
     diditPayload.contact_details = {
-      ...(guestEmail ? { email: guestEmail, send_notification_emails: !Deno.env.get('RESEND_API_KEY') } : {}),
+      ...(guestEmail ? { email: guestEmail, send_notification_emails: true } : {}),
       ...(phoneE164 ? { phone: phoneE164 } : {})
     };
   }
