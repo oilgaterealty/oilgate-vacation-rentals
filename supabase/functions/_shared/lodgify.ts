@@ -406,6 +406,7 @@ export async function findLodgifyBookingByRef(
       );
       if (!res.ok) return { status: 'unavailable' };
       const data = await res.json().catch(() => null);
+      if (!Array.isArray(data) && !Array.isArray(data?.items)) return { status: 'unavailable' };
       const items: Array<Record<string, unknown>> = Array.isArray(data)
         ? data
         : (Array.isArray(data?.items) ? data.items : []);
@@ -425,7 +426,8 @@ export async function findLodgifyBookingByRef(
         return { status: 'not_found' };
       }
     }
-    return { status: 'not_found' };
+    // A full last page means the bounded lookup was inconclusive.
+    return { status: 'unavailable' };
   } catch {
     return { status: 'unavailable' };
   }
@@ -532,7 +534,7 @@ export async function syncPaidBookingToLodgify(
   // Atomically claim sync ownership in ovr_payment_events (zero schema changes).
   let claim = await tryClaimOp(sb, {
     key: opJournalKey,
-    state: 'op_lodgify:creating',
+    state: 'op_lodgify:checking',
     paymentIntentId: booking.stripe_payment_intent_id || booking.paypal_order_id || null,
     summary: { booking_ref: opKeyRef, property_id: String(booking.property_id) },
     nowIso
@@ -540,6 +542,17 @@ export async function syncPaidBookingToLodgify(
 
   if (claim.error) {
     return { action: 'failed', retryable: true, error: 'op_journal_unavailable' };
+  }
+
+  // No POST can start until checking -> creating succeeds for this lease.
+  if (!claim.claimed && claim.row?.event_type === 'op_lodgify:checking' && isStaleOp(claim.row, nowMs, opts.staleAfterMs)) {
+    const lease = await transitionOp(sb, {
+      key: opJournalKey, fromStates: ['op_lodgify:checking'], toState: 'op_lodgify:checking',
+      extraFilters: { received_at: `eq.${encodeURIComponent(String(claim.row.received_at))}` },
+      receivedAt: nowIso, summary: { booking_ref: opKeyRef }, nowIso
+    });
+    if (!lease.ok) return { action: 'in_progress', retryable: true, error: 'lodgify_sync_in_progress' };
+    claim = { ...claim, claimed: true, row: lease.row };
   }
 
   if (!claim.claimed) {
@@ -594,7 +607,10 @@ export async function syncPaidBookingToLodgify(
         });
         return finishConfirmWithSavedId(lookup.lodgifyBookingId);
       }
-      // Cannot prove create did not succeed -> park as needs_review, keep payment paid, NEVER double-POST.
+      if (lookup.status === 'unavailable') {
+        return { action: 'failed', retryable: true, error: 'lodgify_lookup_unavailable' };
+      }
+      // A prior POST may have succeeded. Never re-POST after a confirmed miss.
       await patchBookingRow({
         lodgify_sync_status: 'needs_review',
         lodgify_sync_error: 'lodgify_create_uncertain'
@@ -621,7 +637,8 @@ export async function syncPaidBookingToLodgify(
       apiKey,
       fetchImpl
     );
-    if (!avail.available && !avail.degraded) {
+    if (avail.degraded) return { action: 'failed', retryable: true, error: 'lodgify_availability_unavailable' };
+    if (!avail.available) {
       safeLog('error', { op: 'lodgify_sync', status: 409, code: 'lodgify_dates_unavailable', id: opKeyRef });
       await patchBookingRow({
         lodgify_sync_status: 'needs_review',
@@ -629,7 +646,7 @@ export async function syncPaidBookingToLodgify(
       });
       await transitionOp(sb, {
         key: opJournalKey,
-        fromStates: ['op_lodgify:creating'],
+        fromStates: ['op_lodgify:checking'],
         toState: 'op_lodgify:needs_review',
         summary: { booking_ref: opKeyRef, error_code: 'lodgify_dates_unavailable' },
         nowIso
@@ -646,7 +663,7 @@ export async function syncPaidBookingToLodgify(
     await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: code });
     await transitionOp(sb, {
       key: opJournalKey,
-      fromStates: ['op_lodgify:creating'],
+      fromStates: ['op_lodgify:checking'],
       toState: 'op_lodgify:needs_review',
       summary: { booking_ref: opKeyRef, error_code: code },
       nowIso
@@ -660,7 +677,7 @@ export async function syncPaidBookingToLodgify(
     await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: code });
     await transitionOp(sb, {
       key: opJournalKey,
-      fromStates: ['op_lodgify:creating'],
+      fromStates: ['op_lodgify:checking'],
       toState: 'op_lodgify:needs_review',
       summary: { booking_ref: opKeyRef, error_code: code },
       nowIso
@@ -701,6 +718,12 @@ export async function syncPaidBookingToLodgify(
     notes: noteText
   };
 
+  const sending = await transitionOp(sb, {
+    key: opJournalKey, fromStates: ['op_lodgify:checking'], toState: 'op_lodgify:creating',
+    extraFilters: { received_at: `eq.${encodeURIComponent(nowIso)}` },
+    summary: { booking_ref: opKeyRef, property_id: String(booking.property_id) }, nowIso
+  });
+  if (!sending.ok) return { action: 'in_progress', retryable: true, error: 'lodgify_sync_in_progress' };
   let createdId: string | null = null;
   let createStatus = 503;
   try {
@@ -733,15 +756,8 @@ export async function syncPaidBookingToLodgify(
     if (!createdId) {
       const errCode = safeDbErrorCode('lodgify_create_no_id', createStatus);
       safeLog('error', { op: 'lodgify_create', status: createStatus, code: errCode, id: opKeyRef });
-      await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: errCode });
-      await transitionOp(sb, {
-        key: opJournalKey,
-        fromStates: ['op_lodgify:creating'],
-        toState: 'op_lodgify:needs_review',
-        summary: { booking_ref: opKeyRef, error_code: errCode },
-        nowIso
-      });
-      return { action: 'needs_review', error: errCode };
+      await patchBookingRow({ lodgify_sync_status: 'failed', lodgify_sync_error: errCode });
+      return { action: 'failed', retryable: true, error: errCode };
     }
   } catch {
     safeLog('error', { op: 'lodgify_create', status: 503, code: 'lodgify_create_exception', id: opKeyRef });

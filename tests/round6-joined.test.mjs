@@ -289,6 +289,38 @@ test('R7-B11 paid deposit links stop before creating a card intent or PayPal ord
   }
 });
 
+test('R7-B6 temporary Lodgify outage before create retries once and uncertain POST never repeats', async () => {
+  const { syncPaidBookingToLodgify } = await import('../supabase/functions/_shared/lodgify.ts');
+  const h = createJoinedHarness();
+  const booking = { id: 'r7', booking_ref: 'BR7', checkout_mode: 'stay_with_deposit', property_id: '603326',
+    arrival: '2027-02-10', departure: '2027-02-13', guest_name: 'Test Guest', guest_email: 'guest@example.com', guests: 2 };
+  h.db.tables.ovr_bookings.push(booking);
+  let down = true, sends = 0, lookup = 503;
+  const fake = async (url, init) => {
+    if (url.includes('/availability/') && down) return new Response('', { status: 503 });
+    if (url.includes('/reservation/booking') && init.method === 'POST') {
+      sends++;
+      return new Response('', { status: 503 });
+    }
+    if (url.includes('/reservation/booking?')) return new Response('[]', { status: lookup });
+    return h.fetchImpl(url, init);
+  };
+  const sync = () => syncPaidBookingToLodgify(SUPABASE_URL, {}, booking, 'Stripe', LODGIFY_KEY, fake, { nowMs: +h.now() });
+  assert.equal((await sync()).retryable, true);
+  assert.equal(sends, 0);
+  down = false;
+  h.advanceMs(3600000);
+  assert.equal((await sync()).retryable, true);
+  assert.equal(sends, 1);
+  h.advanceMs(3600000);
+  assert.equal((await sync()).retryable, true);
+  assert.notEqual(h.db.tables.ovr_bookings[0].lodgify_sync_status, 'needs_review');
+  h.advanceMs(3600000);
+  lookup = 200;
+  assert.equal((await sync()).action, 'needs_review');
+  assert.equal(sends, 1);
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
