@@ -374,16 +374,29 @@
   const lightboxModal = document.getElementById('lightbox-modal');
   const allTriggers = [...document.querySelectorAll('[data-lightbox-src]')];
 
+  let lastAllPhotosTrigger = null;
+  const closeAllPhotos = () => {
+    if (!allPhotosModal || allPhotosModal.hidden) return;
+    allPhotosModal.hidden = true;
+    document.body.style.overflow = '';
+    const trigger = lastAllPhotosTrigger;
+    lastAllPhotosTrigger = null;
+    if (trigger && trigger.isConnected) trigger.focus();
+  };
+
   if (allPhotosModal) {
     document.querySelectorAll('[data-open-all-photos]').forEach(btn => {
       btn.addEventListener('click', () => {
+        lastAllPhotosTrigger = btn;
         allPhotosModal.hidden = false;
         document.body.style.overflow = 'hidden';
+        const closeBtn = allPhotosModal.querySelector('[data-close-modal]');
+        if (closeBtn && closeBtn.isConnected) closeBtn.focus();
       });
     });
-    allPhotosModal.querySelector('[data-close-modal]')?.addEventListener('click', () => {
-      allPhotosModal.hidden = true;
-      document.body.style.overflow = '';
+    allPhotosModal.querySelector('[data-close-modal]')?.addEventListener('click', closeAllPhotos);
+    allPhotosModal.addEventListener('click', (e) => {
+      if (e.target === allPhotosModal) closeAllPhotos();
     });
   }
 
@@ -404,6 +417,7 @@
     });
 
     let currentIdx = 0;
+    let lastLbTrigger = null;
     const renderLb = () => {
       const item = uniquePhotos[currentIdx];
       if (!item) return;
@@ -412,22 +426,28 @@
       lbCap.textContent = item.cat ? `${item.cat} — ${item.alt}` : item.alt;
       if (lbCount) lbCount.textContent = `${currentIdx + 1} / ${uniquePhotos.length}`;
     };
-    const openLb = (src) => {
+    const openLb = (src, triggerEl = null) => {
+      lastLbTrigger = triggerEl || document.activeElement;
       const idx = uniquePhotos.findIndex(p => p.src === src);
       currentIdx = idx >= 0 ? idx : 0;
       renderLb();
       lightboxModal.hidden = false;
       document.body.style.overflow = 'hidden';
+      const closeBtn = lightboxModal.querySelector('[data-lb-close]');
+      if (closeBtn && closeBtn.isConnected) closeBtn.focus();
     };
     const closeLb = () => {
       lightboxModal.hidden = true;
       if (!allPhotosModal || allPhotosModal.hidden) document.body.style.overflow = '';
+      const trigger = lastLbTrigger;
+      lastLbTrigger = null;
+      if (trigger && trigger.isConnected) trigger.focus();
     };
 
     document.addEventListener('click', (e) => {
       const trig = e.target.closest?.('[data-lightbox-src]');
       if (!trig) return;
-      openLb(trig.getAttribute('data-lightbox-src'));
+      openLb(trig.getAttribute('data-lightbox-src'), trig);
     });
 
     lightboxModal.querySelector('[data-lb-prev]')?.addEventListener('click', () => {
@@ -448,8 +468,13 @@
         else if (e.key === 'ArrowLeft') { currentIdx = (currentIdx - 1 + uniquePhotos.length) % uniquePhotos.length; renderLb(); }
         else if (e.key === 'ArrowRight') { currentIdx = (currentIdx + 1) % uniquePhotos.length; renderLb(); }
       } else if (allPhotosModal && !allPhotosModal.hidden && e.key === 'Escape') {
-        allPhotosModal.hidden = true;
-        document.body.style.overflow = '';
+        closeAllPhotos();
+      }
+    });
+  } else if (allPhotosModal) {
+    document.addEventListener('keydown', (e) => {
+      if (!allPhotosModal.hidden && e.key === 'Escape') {
+        closeAllPhotos();
       }
     });
   }
