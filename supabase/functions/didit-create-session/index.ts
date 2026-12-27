@@ -149,15 +149,14 @@ async function sendVerificationEmail(guestEmail: string, guestName: string, didi
         })
       });
       if (r.ok) return { sent: true, provider: 'resend' };
-      const errBody = await r.text().catch(() => '');
-      console.error('[didit-create-session] Resend failed', { status: r.status, guestEmail, bookingRef, err: errBody.slice(0, 200) });
+      console.error('[didit-create-session] Resend failed', { bookingRef });
       return { sent: false, provider: 'resend', error: 'resend_http_' + r.status };
-    } catch (err) {
-      console.error('[didit-create-session] Resend exception', { guestEmail, bookingRef, err: err instanceof Error ? err.message : String(err) });
+    } catch {
+      console.error('[didit-create-session] Resend exception', { bookingRef });
       return { sent: false, provider: 'resend', error: 'resend_exception' };
     }
   }
-  console.warn('[didit-create-session] Resend not configured or missing email', { hasKey: Boolean(resendKey), hasEmail: Boolean(guestEmail), bookingRef });
+  console.warn('[didit-create-session] Resend not configured or missing email', { bookingRef });
   return { sent: false, provider: 'unconfigured' };
 }
 function bookingDeposit(b: Record<string, unknown>): number | null {
@@ -375,8 +374,8 @@ Deno.serve(async (req: Request) => {
     if (!r.ok || !diditData.session_id || !diditData.url) {
       return jsonResponse({ configured: true, error: 'Unable to start verification session right now.', status: 'pending' }, 502, origin);
     }
-  } catch (err) {
-    console.error('[didit-create-session] Didit session request failed', { bookingRef, err: err instanceof Error ? err.message : String(err) });
+  } catch {
+    console.error('[didit-create-session] Didit session request failed', { bookingRef });
     return jsonResponse({ configured: true, error: 'Verification provider temporarily unreachable.', status: 'pending' }, 502, origin);
   }
 

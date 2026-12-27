@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { createStrictFakeSupabase } from './fixtures/strict-fake-db.mjs';
 
 const SUPABASE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co';
@@ -519,6 +520,13 @@ test('R8-2 empty browser return keeps an unknown deposit absent, real money visi
       assert.equal(request.paymentIntentId, 'pi_return');
     } finally { env.restore(); }
   }
+});
+
+test('R8B-8 Didit diagnostics log only the booking reference', () => {
+  const source = fs.readFileSync(new URL('../supabase/functions/didit-create-session/index.ts', import.meta.url), 'utf8');
+  const logs = source.match(/console\.(?:error|warn)\(.*$/gm);
+  assert.ok(logs?.length);
+  for (const log of logs) assert.match(log, /^console\.(?:error|warn)\('[^']+', \{ bookingRef \}\);$/);
 });
 
 test('R8-2 Didit resolves paid contact privately and returns nullable server cents', async () => {
