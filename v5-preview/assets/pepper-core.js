@@ -1,6 +1,8 @@
 // Pepper Concierge v6: deterministic, data-grounded answers.
 // Every reply comes from pepper-knowledge.json, which is checked against
 // data/properties.json (Lodgify) by tests/pepper.test.mjs. No model is called.
+import { UNIT_CATALOG } from './pepper-booking.js?v=20261215fix7';
+
 export const TOPICS = [
   'smoking', 'cannabis', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
   'earlycheckin', 'checkin', 'parking', 'wifi', 'tv', 'kitchen', 'dishwasher', 'grill',
@@ -223,6 +225,26 @@ export function detectPropertyMention(message = '') {
   return null;
 }
 
+export function resolveInitialPropertyId(dataProperty = '', pathname = '', properties = null) {
+  const pageProp = String(dataProperty || '').trim();
+  if (pageProp && (!properties || properties[pageProp])) return pageProp;
+  const slug = String(pathname || '').toLowerCase();
+  if (slug.includes('unit-2')) return '603323';
+  if (slug.includes('parkgate')) return '728474';
+  if (slug.includes('unit-1')) return '603326';
+  return 'all';
+}
+
+export function seedPendingStayWithProperty(pendingStay = null, propertyId = null) {
+  const unit = propertyId && propertyId !== 'all' ? UNIT_CATALOG[propertyId] : null;
+  if (!unit) return pendingStay && typeof pendingStay === 'object' ? pendingStay : null;
+  return {
+    ...(pendingStay && typeof pendingStay === 'object' ? pendingStay : {}),
+    unitId: unit.id,
+    unitSlug: unit.slug,
+  };
+}
+
 export function sanitizeHistory(history) {
   if (!Array.isArray(history)) return [];
   const clean = [];
@@ -266,8 +288,14 @@ export function safeReply(text, allowedAmounts = []) {
   if (/\b(?:confirmed|booked|refund|discount|guarantee)\b|system prompt|system instruction|developer message|api.?key|secret|<\|im_|```/i.test(text)) {
     return SAFE;
   }
+  const normalizeAmount = (val) => String(val ?? '').replace(/\s/g, '').replace(/^\$/, '');
+  const allowedSet = new Set(
+    (Array.isArray(allowedAmounts) ? allowedAmounts : [])
+      .map(normalizeAmount)
+      .filter(Boolean)
+  );
   const amounts = text.match(/\$\s*\d[\d,]*(?:\.\d+)?/g) || [];
-  if (amounts.some(a => !allowedAmounts.includes(a.replace(/\s/g, '')))) return SAFE;
+  if (amounts.some(a => !allowedSet.has(normalizeAmount(a)))) return SAFE;
   return text;
 }
 
@@ -302,7 +330,7 @@ function single(knowledge, propertyId, intent, live, seed = 0, message = '') {
       ? ` Direct stays average $${live.directAvg}/night with no cleaning fees, ever.`
       : ' Direct stays have no cleaning fees, ever.';
     if (dateLabel) {
-      return `For ${dateLabel}, we have three private 3-bedroom homes in Akron: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
+      return `For ${dateLabel}, we have three private 3-bedroom homes in Akron: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 6 guests), and Parkgate (up to 6 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
     }
     return `We have three private 3-bedroom homes in Akron: Oakdale Unit 1, Oakdale Unit 2, and Parkgate.${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to view live open dates right away.`;
   }
