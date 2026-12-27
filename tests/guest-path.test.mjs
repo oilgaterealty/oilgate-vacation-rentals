@@ -1730,7 +1730,7 @@ test('9. Property page tour photos use descriptive alt text and captions without
     // Every #all-photos-modal figure must keep data-lightbox-alt, img[alt], and figcaption aligned with the gallery.
     const modalMatch = html.match(/<div id="all-photos-modal"[\s\S]*?<div class="all-photos-grid">([\s\S]*?)<\/div>\s*<\/div>/i);
     assert.ok(modalMatch, `${page.file} must contain #all-photos-modal`);
-        const modalRe = /<figure\b[^>]*><button\b([^>]*)><img\b([^>]*)><figcaption><strong>([^<]*)<\/strong>\s*-\s*([\s\S]*?)<\/figcaption><\/button><\/figure>/gi;
+        const modalRe = /<figure\b[^>]*><button\b([^>]*)><img\b([^>]*)><figcaption><strong>([^<]*)<\/strong>\s*[·-]\s*([\s\S]*?)<\/figcaption><\/button><\/figure>/gi;
     let modalCount = 0;
     for (const m of modalMatch[1].matchAll(modalRe)) {
       modalCount += 1;
