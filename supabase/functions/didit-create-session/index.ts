@@ -3,7 +3,7 @@
 // skips repeat verified Oilgate ID guests, triggers SMS + Email notifications cleanly,
 // and supports GET status checks for ?didit_return=1 polling.
 
-import { tryClaimOp } from '../_shared/op-journal.ts';
+import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { derivePaypalRefs } from '../_shared/paypal-binding.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -13,6 +13,9 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:3000', 'http://localhost:3000'
 ]);
 const DIDIT_SESSION_ENDPOINT = 'https://verification.didit.me/v3/session/';
+const REQUESTED = 'op_didit:requested';
+const RETRYABLE = 'op_didit:retryable';
+const CLAIM_TTL_MS = 120_000;
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -279,6 +282,13 @@ Deno.serve(async (req: Request) => {
   let guestPhone = String(body.guestPhone || '').trim();
   let oilgateUserId = String(body.oilgateUserId || '').trim();
   let resolvedDepositCents: number | null = null;
+  let replacing = '';
+  const latestSession = async () => {
+    const res = await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?booking_ref=eq.${encodeURIComponent(bookingRef)}&didit_session_id=not.is.null&select=didit_session_id,didit_url,status&order=created_at.desc&limit=1`,
+      { headers: dbHeaders }).catch(() => null);
+    const rows = res?.ok ? await res.json().catch(() => null) : null;
+    return Array.isArray(rows) ? rows[0] || null : undefined;
+  };
   const returnUrl = bookingRef
     ? 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1&booking_ref=' + encodeURIComponent(bookingRef)
     : String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
@@ -295,9 +305,9 @@ Deno.serve(async (req: Request) => {
     if (b?.payment_status !== 'paid' || b.lodgify_sync_status === 'needs_review') return pending();
     // Stripe refs have only six random hex digits. Require a matching contact there.
     // Cached PayPal pages may have the typed email instead of the payer's email.
+    const sameEmail = guestEmail && guestEmail !== 'pending@example.invalid' &&
+      guestEmail === String(b.guest_email || '').trim().toLowerCase();
     if (legacy) {
-      const sameEmail = guestEmail && guestEmail !== 'pending@example.invalid' &&
-        guestEmail === String(b.guest_email || '').trim().toLowerCase();
       if (!sameEmail && !(guestEmail && b.paypal_order_id &&
           (await derivePaypalRefs(b.paypal_order_id)).bookingRef === bookingRef)) return pending();
     } else if (body.paymentIntentId ? body.paymentIntentId !== b.stripe_payment_intent_id
@@ -310,16 +320,17 @@ Deno.serve(async (req: Request) => {
     if (b.id_verification_status === 'approved') {
       return legacy ? pending() : jsonResponse({ status: 'approved', alreadyVerified: true, depositCents: resolvedDepositCents }, 200, origin);
     }
-    const prior = await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?booking_ref=eq.${encodeURIComponent(bookingRef)}&didit_session_id=not.is.null&select=didit_session_id,didit_url,status&order=created_at.desc&limit=1`,
-      { headers: dbHeaders }).catch(() => null);
-    const sessions = prior?.ok ? await prior.json().catch(() => null) : null;
-    if (!Array.isArray(sessions)) return pending();
-    const existing = sessions[0];
-    if (existing || b.didit_session_id) {
-      if (legacy || !existing || !['pending', 'in_progress', 'in_review', 'approved'].includes(existing.status)) return pending();
+    const existing = await latestSession();
+    if (existing === undefined) return pending();
+    if (existing && !['expired', 'abandoned'].includes(existing.status)) {
+      if (legacy || !['pending', 'in_progress', 'in_review', 'approved'].includes(existing.status)) return pending();
       return jsonResponse({ status: existing.status, sessionId: existing.didit_session_id,
         verificationUrl: existing.didit_url, depositCents: resolvedDepositCents }, 200, origin);
     }
+    if (['declined', 'in_review'].includes(b.id_verification_status)) return pending();
+    // The cached PayPal email exception is only for initial delivery.
+    if (legacy && !sameEmail && (existing || b.didit_session_id)) return pending();
+    replacing = existing?.didit_session_id || '';
   }
 
   if (!guestEmail && !oilgateUserId && !(bookingRef && normalizeUsPhone(guestPhone))) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);
@@ -366,13 +377,31 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ configured: false, status: 'pending_setup', error: 'ID verification provider is not configured.', smsStatus: phoneE164 ? 'queued_pending_didit_setup' : 'not_requested' }, 503, origin);
   }
 
+  const sb = { supabaseUrl, dbHeaders, fetchImpl: fetch };
+  const key = 'op:didit:' + bookingRef;
+  const lease = 'lease:didit:' + crypto.randomUUID();
   if (bookingRef) {
-    // A lost provider reply is ambiguous. Never send a second POST or notification
-    // for the same booking, even when two browser tabs both saw no prior session.
-    const claim = await tryClaimOp({ supabaseUrl, dbHeaders, fetchImpl: fetch }, {
-      key: 'op:didit:' + bookingRef, state: 'op_didit:requested'
-    });
-    if (!claim.claimed) return pending();
+    // Like deposit locks, use the journal's payment_intent_id as the CAS token.
+    const attempt = replacing ? await sha256Hex(replacing) : null;
+    const summary = { lease_token: lease, attempt_hash: attempt };
+    const claim = await tryClaimOp(sb, { key, state: REQUESTED, paymentIntentId: lease, summary });
+    if (!claim.claimed) {
+      const row = claim.row;
+      if (!row || ![REQUESTED, RETRYABLE].includes(row.event_type)) return pending();
+      // A newly expired session can be replaced immediately, but only once.
+      const firstReplacement = attempt && row.payload_summary?.attempt_hash !== attempt;
+      if (row.event_type === REQUESTED && !firstReplacement && !isStaleOp(row, Date.now(), CLAIM_TTL_MS)) return pending();
+      // A delayed tab may have read the old session before another tab saved its successor.
+      const current = await latestSession();
+      if (current === undefined || (current?.didit_session_id || '') !== replacing ||
+          (current && !['expired', 'abandoned'].includes(current.status))) return pending();
+      const takeover = await transitionOp(sb, {
+        key, fromStates: [row.event_type], toState: REQUESTED, paymentIntentId: lease, summary,
+        receivedAt: new Date().toISOString(),
+        extraFilters: { payment_intent_id: row.payment_intent_id ? 'eq.' + encodeURIComponent(row.payment_intent_id) : 'is.null' }
+      });
+      if (!takeover.ok) return pending();
+    }
   }
 
   const cbUrl = returnUrl.includes('didit_return=')
@@ -388,8 +417,9 @@ Deno.serve(async (req: Request) => {
     metadata: { booking_ref: bookingRef || null, guest_email: guestEmail || null, oilgate_user_id: oilgateUserId || null }
   };
   if (guestEmail || phoneE164) {
+    // Request provider emails only when we aren't sending our own.
     diditPayload.contact_details = {
-      ...(guestEmail ? { email: guestEmail, send_notification_emails: true } : {}),
+      ...(guestEmail ? { email: guestEmail, send_notification_emails: !Deno.env.get('RESEND_API_KEY') } : {}),
       ...(phoneE164 ? { phone: phoneE164 } : {})
     };
   }
@@ -398,11 +428,20 @@ Deno.serve(async (req: Request) => {
   try {
     const r = await fetch(DIDIT_SESSION_ENDPOINT, {
       method: 'POST',
+      signal: AbortSignal.timeout(CLAIM_TTL_MS),
       headers: { 'x-api-key': diditApiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify(diditPayload)
     });
-    diditData = await r.json().catch(() => ({}));
-    if (!r.ok || !diditData.session_id || !diditData.url) {
+    // A lost response leaves the lease in place until the two-minute timeout.
+    diditData = r.ok ? await r.json().catch(err => {
+      if (err instanceof SyntaxError) return {};
+      throw err;
+    }) : {};
+    if (!diditData?.session_id || !diditData?.url) {
+      if (bookingRef) await transitionOp(sb, {
+        key, fromStates: [REQUESTED], toState: RETRYABLE,
+        extraFilters: { payment_intent_id: 'eq.' + encodeURIComponent(lease) }
+      });
       return legacy ? pending() : jsonResponse({ configured: true, error: 'Unable to start verification session right now.', status: 'pending' }, 502, origin);
     }
   } catch {
@@ -435,7 +474,7 @@ Deno.serve(async (req: Request) => {
       if (Array.isArray(rows) && rows[0]?.id) insertedId = String(rows[0].id);
     }
 
-    if (bookingRef) {
+    if (bookingRef && insRes?.ok) {
       await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}`, {
         method: 'PATCH', headers: dbHeaders,
         body: JSON.stringify({ didit_session_id: sessionId, id_verification_status: 'pending', updated_at: nowIso })

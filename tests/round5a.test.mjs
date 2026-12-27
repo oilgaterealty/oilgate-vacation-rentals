@@ -590,13 +590,130 @@ test('R8B-1 delayed paid booking retries, check resumes POST, cached PayPal send
     assert.deepEqual(await post(legacy), { status: 'pending' });
     assert.equal((await post({ orderId: 'FAKEORDER' })).verificationUrl, 'https://example.test/id');
     assert.deepEqual(emails, ['payer@example.test']);
-    assert.deepEqual(requests, [{ email: 'payer@example.test', phone: '+13305550100', send_notification_emails: true }]);
+    assert.deepEqual(requests, [{ email: 'payer@example.test', phone: '+13305550100', send_notification_emails: false }]);
   } finally {
     globalThis.fetch = oldFetch;
     if (oldDeno === undefined) delete globalThis.Deno;
     else globalThis.Deno = oldDeno;
   }
 });
+
+async function withDiditRetry(run) {
+  const oldDeno = globalThis.Deno, oldFetch = globalThis.fetch;
+  const db = createStrictFakeSupabase();
+  const booking = { payment_status: 'paid', stripe_payment_intent_id: 'pi_retry', paypal_order_id: 'ORDER',
+    guest_email: 'stored@example.test', guest_phone: '3305550100' };
+  const state = { db, booking, sessions: [], replies: [], calls: 0, texts: 0, emails: 0 };
+  let handler;
+  try {
+    globalThis.Deno = { env: { get: makeEnv({ DIDIT_API_KEY: 'fake', DIDIT_WORKFLOW_ID: 'fake',
+      RESEND_API_KEY: 'fake', TWILIO_ACCOUNT_SID: 'fake', TWILIO_AUTH_TOKEN: 'fake', TWILIO_FROM_NUMBER: 'fake' }) },
+      serve: fn => { handler = fn; } };
+    globalThis.fetch = async (url, init) => {
+      if (url.includes('/ovr_payment_events')) return db.handleRequest(url, init);
+      if (url.includes('/ovr_bookings?')) {
+        if (init.method === 'PATCH') Object.assign(booking, JSON.parse(init.body));
+        return Response.json([booking]);
+      }
+      if (url.includes('/guest_id_verifications')) {
+        if (init.method === 'POST') {
+          if (state.failSave) return new Response(null, { status: 503 });
+          state.sessions.unshift(JSON.parse(init.body));
+        }
+        return Response.json(state.sessions.slice(0, 1));
+      }
+      if (url.includes('verification.didit.me')) {
+        const id = ++state.calls;
+        if (JSON.parse(init.body).contact_details.send_notification_emails) state.emails++;
+        const reply = state.replies.shift();
+        return reply ? reply() : Response.json({ session_id: 'sid' + id, url: 'https://example.test/id/' + id });
+      }
+      if (url.includes('twilio.com')) state.texts++;
+      if (url.includes('resend.com')) state.emails++;
+      return Response.json([]);
+    };
+    await import('../supabase/functions/didit-create-session/index.ts?retry=' + crypto.randomUUID());
+    state.post = async (proof = { paymentIntentId: 'pi_retry' }) => (await handler(new Request('https://fake.local', {
+      method: 'POST', body: JSON.stringify({ bookingRef: 'BR8C', ...proof })
+    }))).json();
+    state.age = () => {
+      const row = db.tables.ovr_payment_events[0];
+      row.received_at = row.payload_summary.updated_at = new Date(Date.now() - 121_000).toISOString();
+    };
+    await run(state);
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldDeno === undefined) delete globalThis.Deno;
+    else globalThis.Deno = oldDeno;
+  }
+}
+
+for (const [reason, reply] of [
+  ['HTTP 500', () => new Response(null, { status: 500 })],
+  ['missing ID', () => Response.json({ url: 'missing-id' })],
+  ['missing URL', () => Response.json({ session_id: 'missing-url' })]
+]) {
+  test(`R8C immediate retry after Didit ${reason} gives a link`, () => withDiditRetry(async s => {
+    s.replies.push(reply);
+    assert.equal((await s.post()).status, 'pending');
+    assert.equal((await s.post()).verificationUrl, 'https://example.test/id/2');
+    assert.deepEqual([s.calls, s.texts, s.emails], [2, 1, 1]);
+  }));
+}
+
+test('R8C a lost reply blocks a fresh retry and only one tab takes the stale claim', () => withDiditRetry(async s => {
+  s.replies.push(() => { throw new Error('timeout'); });
+  await s.post();
+  assert.deepEqual(await s.post(), { status: 'pending' });
+  assert.equal(s.calls, 1);
+  s.age();
+  const tabs = await Promise.all([s.post(), s.post()]);
+  assert.equal(tabs.filter(t => t.verificationUrl).length, 1);
+  assert.deepEqual(s.db.writes.filter(w => w.method === 'PATCH').map(w => w.matched).sort(), [0, 1]);
+  assert.deepEqual([s.calls, s.texts, s.emails], [2, 1, 1]);
+}));
+
+test('R8C recover a pre-fix claim with only a booking pointer after two minutes', () => withDiditRetry(async s => {
+  s.booking.didit_session_id = 'unsaved';
+  s.db.tables.ovr_payment_events.push({ stripe_event_id: 'op:didit:BR8C', event_type: 'op_didit:requested',
+    payment_intent_id: null, received_at: new Date().toISOString(), payload_summary: {} });
+  assert.deepEqual(await s.post(), { status: 'pending' });
+  s.age();
+  assert.equal((await s.post()).verificationUrl, 'https://example.test/id/1');
+  assert.deepEqual([s.calls, s.texts, s.emails], [1, 1, 1]);
+}));
+
+test('R8C an unsaved session is retryable after two minutes', () => withDiditRetry(async s => {
+  s.failSave = true;
+  await s.post();
+  assert.equal(s.booking.didit_session_id, undefined);
+  s.failSave = false;
+  assert.deepEqual(await s.post(), { status: 'pending' });
+  s.age();
+  assert.equal((await s.post()).verificationUrl, 'https://example.test/id/2');
+  assert.deepEqual([s.calls, s.texts, s.emails], [2, 2, 2]);
+}));
+
+test('R8C replace expired and abandoned sessions once with matching proof, never declined or in review', () => withDiditRetry(async s => {
+  await s.post();
+  s.sessions[0].status = 'expired';
+  for (const proof of [{ paymentIntentId: 'wrong' }, { orderId: 'wrong' }, { guestEmail: 'wrong@example.test' }]) {
+    assert.deepEqual(await s.post(proof), { status: 'pending' });
+  }
+  assert.equal(s.calls, 1);
+  const tabs = await Promise.all([s.post(), s.post({ orderId: 'ORDER' })]);
+  assert.ok(tabs.some(t => t.verificationUrl === 'https://example.test/id/2'));
+  assert.equal((await s.post({ orderId: 'ORDER' })).sessionId, 'sid2');
+  s.sessions[0].status = 'abandoned';
+  assert.deepEqual(await s.post({ guestEmail: 'STORED@example.test' }), { status: 'pending' });
+  assert.equal(s.sessions[0].didit_session_id, 'sid3');
+  s.age();
+  for (const status of ['declined', 'in_review']) {
+    s.sessions[0].status = status;
+    await s.post();
+  }
+  assert.deepEqual([s.calls, s.texts, s.emails], [3, 3, 3]);
+}));
 
 test('R8B-8 Didit diagnostics log only the booking reference', () => {
   const source = fs.readFileSync(new URL('../supabase/functions/didit-create-session/index.ts', import.meta.url), 'utf8');
