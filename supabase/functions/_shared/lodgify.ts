@@ -105,15 +105,63 @@ export async function checkLodgifyAvailability(
       };
     }
     const raw = await res.json().catch(() => null);
-    const items = Array.isArray(raw) ? raw : (raw ? [raw] : []);
-    for (const item of items) {
-      const periods = Array.isArray(item?.periods) ? item.periods : [];
+    if (!Array.isArray(raw) || raw.length === 0) {
+      safeLog('error', { op: 'lodgify_availability', status: 503, code: 'lodgify_availability_empty_or_invalid', id: String(propertyId) });
+      return {
+        available: false,
+        degraded: true,
+        error: 'lodgify_availability_empty_or_invalid',
+        reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.',
+        checkedRange: { start: arrival, end: lastNight }
+      };
+    }
+
+    const matchingItems = raw.filter((item) => item && typeof item === 'object' && String((item as Record<string, unknown>).property_id ?? '').trim() === String(mapping.propertyId));
+    if (matchingItems.length === 0) {
+      safeLog('error', { op: 'lodgify_availability', status: 503, code: 'lodgify_availability_property_mismatch', id: String(propertyId) });
+      return {
+        available: false,
+        degraded: true,
+        error: 'lodgify_availability_property_mismatch',
+        reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.',
+        checkedRange: { start: arrival, end: lastNight }
+      };
+    }
+
+    // Build exact set of every occupied night [arrival, lastNight] inclusive.
+    const requiredNights: string[] = [];
+    let cursor = arrival;
+    for (let guard = 0; guard < 3660 && cursor && cursor <= lastNight; guard += 1) {
+      requiredNights.push(cursor);
+      const next = addDaysIso(cursor, 1);
+      if (!next || next <= cursor) break;
+      cursor = next;
+    }
+    if (requiredNights.length === 0) {
+      return { available: false, degraded: true, error: 'lodgify_availability_bad_range', reason: 'Invalid check-in or check-out date range.', checkedRange: { start: arrival, end: lastNight } };
+    }
+
+    const coveredPositive = new Set<string>();
+    for (const item of matchingItems) {
+      const periods = Array.isArray((item as Record<string, unknown>).periods)
+        ? ((item as Record<string, unknown>).periods as Array<Record<string, unknown>>)
+        : [];
       for (const period of periods) {
-        const pStart = String(period?.start || '').slice(0, 10);
-        const pEnd = String(period?.end || '').slice(0, 10);
-        if (!pStart || !pEnd || pEnd < arrival || pStart > lastNight) continue;
-        const availCount = Number(period?.available ?? 0);
-        if (availCount < 1 || period?.closed_period != null) {
+        if (!period || typeof period !== 'object') {
+          return { available: false, degraded: true, error: 'lodgify_availability_malformed_period', reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.', checkedRange: { start: arrival, end: lastNight } };
+        }
+        const pStart = String(period.start || '').slice(0, 10);
+        const pEnd = String(period.end || '').slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(pStart) || !/^\d{4}-\d{2}-\d{2}$/.test(pEnd) || pEnd < pStart) {
+          return { available: false, degraded: true, error: 'lodgify_availability_malformed_dates', reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.', checkedRange: { start: arrival, end: lastNight } };
+        }
+        if (pEnd < arrival || pStart > lastNight) continue;
+        const rawAvail = period.available;
+        const availCount = typeof rawAvail === 'number' ? rawAvail : (typeof rawAvail === 'string' && rawAvail.trim() !== '' ? Number(rawAvail) : NaN);
+        if (!Number.isFinite(availCount) || !Number.isInteger(availCount)) {
+          return { available: false, degraded: true, error: 'lodgify_availability_invalid_count', reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.', checkedRange: { start: arrival, end: lastNight } };
+        }
+        if (availCount <= 0 || period.closed_period != null) {
           return {
             available: false,
             degraded: false,
@@ -121,8 +169,23 @@ export async function checkLodgifyAvailability(
             checkedRange: { start: arrival, end: lastNight }
           };
         }
+        for (const night of requiredNights) {
+          if (night >= pStart && night <= pEnd) coveredPositive.add(night);
+        }
       }
     }
+
+    if (coveredPositive.size !== requiredNights.length) {
+      safeLog('error', { op: 'lodgify_availability', status: 409, code: 'lodgify_availability_incomplete_coverage', id: String(propertyId) });
+      return {
+        available: false,
+        degraded: false,
+        error: 'lodgify_availability_incomplete_coverage',
+        reason: 'Selected dates are not fully available on the live property calendar. Please pick different dates.',
+        checkedRange: { start: arrival, end: lastNight }
+      };
+    }
+
     return { available: true, degraded: false, checkedRange: { start: arrival, end: lastNight } };
   } catch {
     safeLog('error', { op: 'lodgify_availability', status: 503, code: 'lodgify_availability_exception', id: String(propertyId) });

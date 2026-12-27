@@ -238,8 +238,13 @@ export async function fetchLodgifyStayPrice(params: {
     return unavailable('Missing room_types[0] breakdown');
   }
   const rt = roomTypes[0] as Record<string, unknown>;
-  if (rt.room_type_id != null && Number(rt.room_type_id) !== valid.roomTypeId) {
-    return unavailable(`Room type mismatch: expected ${valid.roomTypeId}, got ${String(rt.room_type_id)}`);
+  const rawRoomTypeId = rt.room_type_id ?? rt.id;
+  if (rawRoomTypeId == null || rawRoomTypeId === '' || !Number.isInteger(Number(rawRoomTypeId)) || Number(rawRoomTypeId) !== valid.roomTypeId) {
+    return unavailable('room_type_id_mismatch');
+  }
+  const rawPeople = rt.people;
+  if (rawPeople == null || rawPeople === '' || !Number.isInteger(Number(rawPeople)) || Number(rawPeople) !== valid.guests) {
+    return unavailable('quote_people_mismatch');
   }
 
   const priceTypes = Array.isArray(rt.price_types) ? rt.price_types : [];
@@ -285,7 +290,17 @@ export async function fetchLodgifyStayPrice(params: {
   }
 
   if (roomRateCents <= 0) {
-    return unavailable('Missing or non-positive room rate (type 0)');
+    return unavailable('non_positive_room_rate');
+  }
+
+  const lodgingSubtotalCents = roomRateCents + discountCents;
+  if (lodgingSubtotalCents <= 0) {
+    return unavailable('non_positive_lodging_subtotal');
+  }
+
+  const effectiveNightlyCents = Math.round(roomRateCents / valid.nights);
+  if (!Number.isInteger(effectiveNightlyCents) || effectiveNightlyCents <= 0) {
+    return unavailable('non_positive_nightly_rate');
   }
 
   const partsSumCents = roomRateCents + discountCents + feesCents + taxCents;
@@ -308,8 +323,8 @@ export async function fetchLodgifyStayPrice(params: {
     discountName,
     feesCents,
     taxCents,
-    lodgingSubtotalCents: roomRateCents + discountCents,
+    lodgingSubtotalCents,
     stayTotalCents,
-    effectiveNightlyCents: Math.round(roomRateCents / valid.nights)
+    effectiveNightlyCents
   };
 }

@@ -1,6 +1,6 @@
 // Supabase Edge Function: stay-quote
 // Read-only server-authoritative Lodgify quote endpoint for direct checkout.
-// Zero secrets in responses; light per-IP rate limit and short in-memory cache.
+// Zero secrets in responses; light per-IP rate limit and NO success cache (Cache-Control: no-store).
 
 import { checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
@@ -30,11 +30,9 @@ const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
   { tier_code: 'monthly_stay', min_nights: 28, max_nights: null, deposit_cents: 100000, label: '28+ nights', description: '$1,000 refundable security deposit', active: true }
 ];
 
-const CACHE_TTL_MS = 60_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 60;
 
-const quoteCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
 const ipHits = new Map<string, number[]>();
 
 function corsHeaders(origin: string | null): Record<string, string> {
@@ -52,6 +50,7 @@ function jsonResponse(body: unknown, status: number, origin: string | null, extr
     status,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
       ...corsHeaders(origin),
       ...extraHeaders
     }
@@ -187,14 +186,6 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     return jsonResponse({ ok: false, code: valid.code, error: valid.error }, valid.status, origin);
   }
 
-  const cacheKey = `${valid.propertyId}|${valid.arrival}|${valid.departure}|${valid.guests}|${includeDeposit ? 'dep' : 'nodep'}`;
-  if (!deps.bypassCache) {
-    const cached = quoteCache.get(cacheKey);
-    if (cached && cached.expiresAt > nowMs) {
-      return jsonResponse({ ...cached.payload, cached: true }, 200, origin, { 'Cache-Control': 'private, max-age=30' });
-    }
-  }
-
   const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
   const avail = await checkLodgifyAvailability(valid.propertyId, valid.arrival, valid.departure, lodgifyApiKey, fetchImpl);
   if (!avail.available) {
@@ -260,11 +251,7 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     totalCents: price.stayTotalCents + depositAmountCents
   };
 
-  if (!deps.bypassCache) {
-    quoteCache.set(cacheKey, { expiresAt: nowMs + CACHE_TTL_MS, payload });
-  }
-
-  return jsonResponse(payload, 200, origin, { 'Cache-Control': 'private, max-age=30' });
+  return jsonResponse(payload, 200, origin, { 'Cache-Control': 'no-store' });
 }
 
 if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {

@@ -548,3 +548,147 @@ test('Finding 18b: create-payment-intent, paypal-create-order, paypal-capture-or
     assertNoMarkers(logText, 'paypal-capture-order logs');
   }
 });
+
+// ============================================================
+// Finding 6 & 16 (+ Finding 2 zero-subtotal): strict availability, occupancy, room ID, currency, no cache
+// ============================================================
+
+test('Finding 6a: empty, unreadable, gapped, wrong-property, or non-positive-int availability fails closed', async () => {
+  const { checkLodgifyAvailability } = await import('../supabase/functions/_shared/lodgify.ts');
+  const badBodies = [
+    { label: 'empty array', res: () => new Response('[]', { status: 200 }) },
+    { label: 'unreadable json', res: () => new Response('{not-json', { status: 200 }) },
+    { label: 'wrong property_id', res: () => new Response(JSON.stringify([{ property_id: 999999, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 }) },
+    { label: 'gap missing middle night', res: () => new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-01', available: 1 }, { start: '2027-02-03', end: '2027-02-03', available: 1 }] }]), { status: 200 }) },
+    { label: 'available 0', res: () => new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 0 }] }]), { status: 200 }) },
+    { label: 'available null', res: () => new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: null }] }]), { status: 200 }) },
+    { label: 'available float', res: () => new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1.5 }] }]), { status: 200 }) },
+    { label: 'available negative', res: () => new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: -1 }] }]), { status: 200 }) }
+  ];
+  for (const tc of badBodies) {
+    const r = await checkLodgifyAvailability('603326', '2027-02-01', '2027-02-04', 'fake-key', async () => tc.res());
+    assert.equal(r.available, false, `expected unavailable for ${tc.label}`);
+  }
+  // Good coverage succeeds
+  const ok = await checkLodgifyAvailability('603326', '2027-02-01', '2027-02-04', 'fake-key', async () =>
+    new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 })
+  );
+  assert.equal(ok.available, true);
+});
+
+test('Finding 6b + 2-zero-subtotal: quote rejects missing/mismatched room_type_id, mismatched people, non-USD, and zero lodging subtotal', async () => {
+  const { fetchLodgifyStayPrice } = await import('../supabase/functions/_shared/stay-price.ts');
+  const now = new Date('2026-12-27T06:00:00Z');
+  const base = {
+    property_id: 603326,
+    date_arrival: '2027-02-01',
+    date_departure: '2027-02-04',
+    currency_code: 'USD',
+    amount_gross: 420.94,
+    room_types: [{
+      room_type_id: 670117,
+      people: 2,
+      price_types: [
+        { type: 0, subtotal: 375, prices: [{ amount: 375 }] },
+        { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }
+      ]
+    }]
+  };
+
+  const cases = [
+    { label: 'missing room_type_id', payload: [{ ...base, room_types: [{ ...base.room_types[0], room_type_id: undefined }] }] },
+    { label: 'mismatched room_type_id', payload: [{ ...base, room_types: [{ ...base.room_types[0], room_type_id: 999 }] }] },
+    { label: 'people mismatch (1 vs 2)', payload: [{ ...base, room_types: [{ ...base.room_types[0], people: 1 }] }] },
+    { label: 'missing people', payload: [{ ...base, room_types: [{ ...base.room_types[0], people: undefined }] }] },
+    { label: 'non-USD currency', payload: [{ ...base, currency_code: 'EUR' }] },
+    {
+      label: 'zero lodging subtotal after promo',
+      payload: [{
+        ...base,
+        amount_gross: 50,
+        room_types: [{
+          room_type_id: 670117,
+          people: 2,
+          price_types: [
+            { type: 0, subtotal: 100, prices: [{ amount: 100 }] },
+            { type: 1, subtotal: -100, prices: [{ amount: -100, description: 'Comp' }] },
+            { type: 2, subtotal: 50, prices: [{ amount: 50 }] }
+          ]
+        }]
+      }]
+    },
+    {
+      label: 'nightly rate rounds to zero',
+      payload: [{
+        property_id: 603326,
+        date_arrival: '2027-02-01',
+        date_departure: '2027-03-03',
+        currency_code: 'USD',
+        amount_gross: 50.05,
+        room_types: [{
+          room_type_id: 670117,
+          people: 2,
+          price_types: [
+            { type: 0, subtotal: 0.05, prices: [{ amount: 0.05 }] },
+            { type: 2, subtotal: 50, prices: [{ amount: 50 }] }
+          ]
+        }]
+      }],
+      departure: '2027-03-03'
+    }
+  ];
+
+  for (const tc of cases) {
+    const r = await fetchLodgifyStayPrice({
+      propertyId: '603326',
+      arrival: '2027-02-01',
+      departure: tc.departure || '2027-02-04',
+      guests: 2,
+      apiKey: 'fake-key',
+      now,
+      fetchImpl: async () => new Response(JSON.stringify(tc.payload), { status: 200 })
+    });
+    assert.equal(r.ok, false, `expected rejection for ${tc.label}`);
+  }
+});
+
+test('Finding 16: stay-quote never serves cached 200 during Lodgify outage and sets Cache-Control: no-store', async () => {
+  const { handleStayQuote } = await import('../supabase/functions/stay-quote/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  let down = false;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (down) return new Response('down', { status: 503 });
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.includes('/v2/quote/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326,
+        date_arrival: '2027-02-01',
+        date_departure: '2027-02-04',
+        currency_code: 'USD',
+        amount_gross: 420.94,
+        room_types: [{
+          room_type_id: 670117,
+          people: 2,
+          price_types: [
+            { type: 0, subtotal: 375, prices: [{ amount: 375 }] },
+            { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }
+          ]
+        }]
+      }]), { status: 200 });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+  const qUrl = 'https://fake.local/stay-quote?propertyId=603326&arrival=2027-02-01&departure=2027-02-04&guests=2';
+  const r1 = await handleStayQuote(new Request(qUrl), { env, now, fetchImpl, bypassRateLimit: true });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get('Cache-Control'), 'no-store');
+
+  down = true;
+  const r2 = await handleStayQuote(new Request(qUrl), { env, now, fetchImpl, bypassRateLimit: true });
+  assert.equal(r2.status, 503, 'must NOT serve cached 200 when Lodgify is down');
+  assert.equal(r2.headers.get('Cache-Control'), 'no-store');
+});
