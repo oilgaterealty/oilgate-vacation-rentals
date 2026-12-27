@@ -397,3 +397,238 @@ test('5. Stay picker without a matching option leaves hidden input[name="stay"] 
   assert.equal(state.arrivalInput.value, '2026-06-10', 'Date pre-fill must still work when target option is absent');
   assert.equal(state.departureInput.value, '2026-06-12', 'Check-out pre-fill must still work when target option is absent');
 });
+
+function createModalRuntime() {
+  let activeElement = null;
+  const makeEl = ({ id = '', attrs = {}, hidden = false } = {}) => {
+    const el = createElement({ id, attrs });
+    el.hidden = hidden;
+    el.isConnected = true;
+    el.focusCount = 0;
+    el.focus = () => {
+      if (!el.isConnected) throw new Error(`focus() called on detached element ${id}`);
+      el.focusCount += 1;
+      activeElement = el;
+    };
+    el.closest = (sel) => {
+      if (sel === '[data-lightbox-src]' && el.getAttribute('data-lightbox-src')) return el;
+      return null;
+    };
+    return el;
+  };
+
+  const openBtn = makeEl({ id: 'open-all-photos', attrs: { 'data-open-all-photos': '' } });
+  const closeAllBtn = makeEl({ id: 'close-all-photos', attrs: { 'data-close-modal': '' } });
+  const tileBtn1 = makeEl({
+    id: 'tile-1',
+    attrs: {
+      type: 'button',
+      'data-lightbox-src': 'v4-preview/photos/u1/01-exterior-01.webp',
+      'data-lightbox-alt': 'Front exterior',
+      'data-lightbox-cat': 'Exterior',
+      'aria-label': 'View Front exterior',
+    },
+  });
+  const tileBtn2 = makeEl({
+    id: 'tile-2',
+    attrs: {
+      type: 'button',
+      'data-lightbox-src': 'v4-preview/photos/u1/01-exterior-02.webp',
+      'data-lightbox-alt': 'Side exterior',
+      'data-lightbox-cat': 'Exterior',
+      'aria-label': 'View Side exterior',
+    },
+  });
+  const modalGrid = makeEl({ id: 'all-photos-grid' });
+
+  const allPhotosModal = makeEl({ id: 'all-photos-modal', hidden: true });
+  allPhotosModal.querySelector = (sel) => {
+    if (sel === '[data-close-modal]') return closeAllBtn;
+    return null;
+  };
+
+  const lbImg = makeEl({ id: 'lb-img' });
+  const lbCap = makeEl({ id: 'lb-cap' });
+  const lbCount = makeEl({ id: 'lb-count' });
+  const lbPrev = makeEl({ id: 'lb-prev' });
+  const lbNext = makeEl({ id: 'lb-next' });
+  const lbClose = makeEl({ id: 'lb-close' });
+
+  const lightboxModal = makeEl({ id: 'lightbox-modal', hidden: true });
+  lightboxModal.querySelector = (sel) => {
+    if (sel === '[data-lb-img]') return lbImg;
+    if (sel === '[data-lb-cap]') return lbCap;
+    if (sel === '[data-lb-count]') return lbCount;
+    if (sel === '[data-lb-prev]') return lbPrev;
+    if (sel === '[data-lb-next]') return lbNext;
+    if (sel === '[data-lb-close]') return lbClose;
+    return null;
+  };
+
+  const docListeners = new Map();
+  const document = {
+    get activeElement() { return activeElement; },
+    getElementById: (id) => {
+      if (id === 'all-photos-modal') return allPhotosModal;
+      if (id === 'lightbox-modal') return lightboxModal;
+      return null;
+    },
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel === '[data-open-all-photos]') return [openBtn];
+      if (sel === '[data-lightbox-src]') return [tileBtn1, tileBtn2];
+      return [];
+    },
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent: (event) => {
+      for (const fn of docListeners.get(event.type) || []) fn(event);
+    },
+    body: { style: { overflow: '' } },
+  };
+
+  const location = {
+    origin: 'https://vacationrentals.oilgaterealty.com',
+    pathname: '/unit-1-at-oilgate-at-oakdale.html',
+    search: '',
+    assign: () => {},
+  };
+
+  const windowObj = {
+    matchMedia: () => ({ matches: true }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    location,
+    addEventListener: () => {},
+  };
+
+  vm.runInNewContext(V5_JS_SRC, {
+    window: windowObj,
+    document,
+    location,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    encodeURIComponent,
+    fetch: async () => ({ ok: true, json: async () => ({ enabled: true }) }),
+    console,
+    setTimeout,
+    clearTimeout,
+  }, { filename: 'v5-preview/assets/v5.js' });
+
+  return {
+    document,
+    allPhotosModal,
+    lightboxModal,
+    openBtn,
+    closeAllBtn,
+    modalGrid,
+    tileBtn1,
+    tileBtn2,
+    lbClose,
+    lbCount,
+    pressKey: (key) => document.dispatchEvent({ type: 'keydown', key, preventDefault() {} }),
+    clickTile: (tile) => document.dispatchEvent({ type: 'click', target: tile, preventDefault() {} }),
+  };
+}
+
+test('6. All 107 #all-photos-modal tiles across property pages use native buttons with aria-label', () => {
+  const expectedCounts = {
+    'unit-1-at-oilgate-at-oakdale.html': 36,
+    'unit-2-at-oilgate-at-oakdale.html': 40,
+    'oilgate-at-parkgate.html': 31,
+  };
+
+  let totalTiles = 0;
+  for (const [file, expectedCount] of Object.entries(expectedCounts)) {
+    const html = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    const modalMatch = html.match(/<div id="all-photos-modal"[\s\S]*?<div class="all-photos-grid">([\s\S]*?)<\/div>\s*<\/div>/);
+    assert.ok(modalMatch, `${file} must contain #all-photos-modal with .all-photos-grid`);
+    const gridHtml = modalMatch[1];
+
+    assert.equal(
+      /<figure\b[^>]*\bdata-lightbox-src=/.test(gridHtml),
+      false,
+      `${file} #all-photos-modal must not have bare <figure data-lightbox-src> tiles`
+    );
+
+    const figures = [...gridHtml.matchAll(/<figure>([\s\S]*?)<\/figure>/g)];
+    assert.equal(figures.length, expectedCount, `${file} must have ${expectedCount} photo tiles in #all-photos-modal`);
+
+    for (const [idx, match] of figures.entries()) {
+      const inner = match[1];
+      const btnMatch = inner.match(/^<button\s+([^>]+)>[\s\S]*<\/button>$/);
+      assert.ok(btnMatch, `${file} tile #${idx + 1} must wrap content in <button>`);
+      const attrs = btnMatch[1];
+      assert.ok(/\btype="button"/.test(attrs), `${file} tile #${idx + 1} button must have type="button"`);
+      assert.ok(/\bdata-lightbox-src="[^"]+"/.test(attrs), `${file} tile #${idx + 1} button must have data-lightbox-src`);
+      assert.ok(/\bdata-lightbox-alt="[^"]+"/.test(attrs), `${file} tile #${idx + 1} button must have data-lightbox-alt`);
+      assert.ok(/\bdata-lightbox-cat="[^"]+"/.test(attrs), `${file} tile #${idx + 1} button must have data-lightbox-cat`);
+      assert.ok(/\baria-label="View [^"]+"/.test(attrs), `${file} tile #${idx + 1} button must have accessible aria-label`);
+    }
+
+    totalTiles += figures.length;
+  }
+
+  assert.equal(totalTiles, 107, 'All three property pages must total 107 button-wrapped modal tiles');
+});
+
+test('7. #all-photos-modal and #lightbox-modal manage focus, backdrop close, Escape order, and detached triggers', () => {
+  const rt = createModalRuntime();
+
+  // Open #all-photos-modal -> focus moves to [data-close-modal]
+  rt.openBtn.click();
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.body.style.overflow, 'hidden');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Opening #all-photos-modal must focus [data-close-modal]');
+
+  // Clicking non-backdrop child does not close modal
+  rt.allPhotosModal.dispatchEvent({ type: 'click', target: rt.modalGrid });
+  assert.equal(rt.allPhotosModal.hidden, false, 'Clicking inside modal grid must not close #all-photos-modal');
+
+  // Clicking backdrop closes modal and restores focus to trigger
+  rt.allPhotosModal.dispatchEvent({ type: 'click', target: rt.allPhotosModal });
+  assert.equal(rt.allPhotosModal.hidden, true, 'Backdrop click must close #all-photos-modal');
+  assert.equal(rt.document.body.style.overflow, '', 'Backdrop close must clear body overflow');
+  assert.equal(rt.document.activeElement, rt.openBtn, 'Backdrop close must restore focus to triggering button');
+
+  // Re-open #all-photos-modal and open #lightbox-modal from a tile button
+  rt.openBtn.click();
+  rt.clickTile(rt.tileBtn1);
+  assert.equal(rt.lightboxModal.hidden, false, 'Clicking tile button must open #lightbox-modal');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Opening #lightbox-modal must focus [data-lb-close]');
+  assert.equal(rt.lbCount.textContent, '1 / 2');
+
+  // Pressing Escape closes ONLY #lightbox-modal, keeps overflow hidden, and restores focus to tile button
+  rt.pressKey('Escape');
+  assert.equal(rt.lightboxModal.hidden, true, 'First Escape must close #lightbox-modal');
+  assert.equal(rt.allPhotosModal.hidden, false, 'First Escape must keep #all-photos-modal open');
+  assert.equal(rt.document.body.style.overflow, 'hidden', 'Body overflow must stay hidden while #all-photos-modal is open');
+  assert.equal(rt.document.activeElement, rt.tileBtn1, 'Closing #lightbox-modal must restore focus to triggering tile button');
+
+  // Second Escape closes #all-photos-modal, clears overflow, and restores focus to open trigger
+  rt.pressKey('Escape');
+  assert.equal(rt.allPhotosModal.hidden, true, 'Second Escape must close #all-photos-modal');
+  assert.equal(rt.document.body.style.overflow, '', 'Closing #all-photos-modal must clear body overflow');
+  assert.equal(rt.document.activeElement, rt.openBtn, 'Escape close must restore focus to [data-open-all-photos] trigger');
+
+  // Detached triggers (isConnected = false) must not throw on close
+  rt.openBtn.click();
+  rt.clickTile(rt.tileBtn2);
+  rt.tileBtn2.isConnected = false;
+  rt.openBtn.isConnected = false;
+  assert.doesNotThrow(() => rt.pressKey('Escape'), 'Closing #lightbox-modal with detached trigger must not throw');
+  assert.equal(rt.lightboxModal.hidden, true);
+  assert.doesNotThrow(() => rt.pressKey('Escape'), 'Closing #all-photos-modal with detached trigger must not throw');
+  assert.equal(rt.allPhotosModal.hidden, true);
+});
