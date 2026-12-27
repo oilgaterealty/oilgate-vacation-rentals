@@ -31,35 +31,53 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('calculateStayQuote computes exact totals with $0 cleaning fee across all 3 Akron homes', () => {
-  const pricesData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8'));
+function makeFakeServerQuote({ propertyId, arrival, departure, guests = 2, roomRateCents = 37500, discountCents = 0, taxCents = 4594 }) {
+  return {
+    propertyId,
+    arrival,
+    departure,
+    guests,
+    currency: 'USD',
+    roomRateCents,
+    discountCents,
+    feesCents: 0,
+    taxCents,
+    stayTotalCents: roomRateCents + discountCents + taxCents
+  };
+}
 
+test('calculateStayQuote computes exact totals with $0 cleaning fee across all 3 Akron homes', () => {
+  const fixedNow = new Date('2026-12-10T12:00:00Z');
   for (const id of ['603326', '603323', '728474']) {
+    const serverQuote = makeFakeServerQuote({ propertyId: id, arrival: '2026-12-15', departure: '2026-12-18', guests: 4, roomRateCents: 37500, taxCents: 4594 });
     const q = calculateStayQuote({
       propertyId: id,
       arrival: '2026-12-15',
       departure: '2026-12-18',
       guests: 4,
-      pricesData
+      serverQuote,
+      now: fixedNow
     });
     assert.equal(q.ok, true);
     assert.equal(q.nights, 3);
     assert.equal(q.cleaningFeeCents, 0);
-    assert.equal(q.lodgingSubtotalCents, q.nightlyRateCents * 3);
+    assert.equal(q.lodgingSubtotalCents, 37500);
     assert.equal(q.totalCents, q.lodgingSubtotalCents + q.estimatedTaxCents);
     assert.equal(q.formatted.cleaningFee, '$0.00');
   }
 });
 
 test('calculateStayQuote with includeDeposit adds collected refundable deposit and keeps $0 cleaning fee', () => {
-  const pricesData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8'));
+  const fixedNow = new Date('2026-12-10T12:00:00Z');
+  const serverQuote = makeFakeServerQuote({ propertyId: '603326', arrival: '2026-12-15', departure: '2026-12-18', guests: 2, roomRateCents: 37500, taxCents: 4594 });
   const q = calculateStayQuote({
     propertyId: '603326',
     arrival: '2026-12-15',
     departure: '2026-12-18',
     guests: 2,
-    pricesData,
-    includeDeposit: true
+    serverQuote,
+    includeDeposit: true,
+    now: fixedNow
   });
 
   assert.equal(q.ok, true);
@@ -141,7 +159,7 @@ test('parseCheckoutUrlMode parses standalone deposit query params and checkin/ch
   assert.equal(parsed.checkinDate, '2026-12-20');
   assert.equal(parsed.checkoutDate, '2026-12-24');
 
-  const defaultMode = parseCheckoutUrlMode('?stay=603323&arrival=2026-12-20&departure=2026-12-23&guests=4');
+  const defaultMode = parseCheckoutUrlMode('?stay=603323&arrival=2026-12-20&departure=2026-12-23&guests=4', { now: new Date('2026-12-10T12:00:00Z') });
   assert.equal(defaultMode.checkoutMode, 'stay_with_deposit');
   assert.equal(defaultMode.channelSource, 'direct');
   assert.equal(defaultMode.propertyId, '603323');
@@ -689,7 +707,8 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   ];
   for (const propId of ['603326', '603323', '728474']) {
     for (const [depDate, expectedNights, expectedCents, expectedTier, expectedFormatted] of stayCases) {
-      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, includeDeposit: true });
+      const serverQuote = makeFakeServerQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, roomRateCents: 12500 * expectedNights, taxCents: Math.round(12500 * expectedNights * 0.1225) });
+      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, includeDeposit: true, serverQuote });
       assert.equal(q.ok, true);
       assert.equal(q.nights, expectedNights);
       assert.equal(q.depositAmountCents, expectedCents, `${propId} ${expectedNights}n deposit must be ${expectedCents}`);

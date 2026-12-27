@@ -704,14 +704,252 @@ test('6. Reward points redemption and deposit-only links for Airbnb, Vrbo, Booki
   }
 });
 
-test('7. Confirmation & photo ID screens render without error (model.guestName regression)', () => {
+test('7. Confirmation & photo ID screens render without error (model.guestName regression)', async () => {
   const up = read('payments/universal-payments.js');
-  assert.equal(/model\.guestName/.test(up.slice(up.indexOf('function formatStaySummaryData'), up.indexOf('function enterConfirmedView'))), false, 'formatStaySummaryData must not reference undeclared model.guestName');
+  const renderBlock = up.slice(up.indexOf('function renderStaySummaryBlock'), up.indexOf('function renderCheckinGrid'));
+  assert.equal(/model\.guestName/.test(renderBlock), false, 'renderStaySummaryBlock must not reference undeclared model.guestName');
   assert.match(up, /guestName:\s*normalizeGuestName\(model\.guestName\s*\|\|\s*saved\.guestName/);
   assert.match(up, /Booking confirmed &middot; Photo ID Verified/);
   assert.match(up, /1 quick step before check-in: Verify your photo ID \(30 sec\)/);
   assert.doesNotMatch(up, /actions\.order\.create\(/, 'browser must not create PayPal order amount directly');
   assert.match(up, /We can't load your price right now\. Please try again\./);
+
+  // Runtime harness for mountUniversalCheckout (confirmation, photo ID, cleared date, late quote, failure)
+  function createFakeEl(tag = 'div') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      min: '',
+      href: '',
+      src: '',
+      alt: '',
+      textContent: '',
+      dataset: {},
+      style: {},
+      _innerHTML: '',
+      children: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (x) => classes.has(x),
+        toggle: (x, force) => (force === undefined ? (classes.has(x) ? classes.delete(x) : classes.add(x)) : (force ? classes.add(x) : classes.delete(x)))
+      },
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((x) => classes.add(x)); },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      addEventListener: (ev, fn) => { const arr = listeners.get(ev) || []; arr.push(fn); listeners.set(ev, arr); },
+      dispatchEvent: (ev) => { (listeners.get(ev.type || ev) || []).forEach((fn) => fn(ev)); },
+      focus: () => {},
+      scrollIntoView: () => {},
+      closest: () => null,
+      querySelector: () => createFakeEl('div'),
+      querySelectorAll: () => [],
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) { this._innerHTML = String(v || ''); }
+    };
+    return el;
+  }
+
+  function createFakeRoot(search = '') {
+    const bySelector = new Map();
+    const ensure = (sel, tag = 'div') => {
+      if (!bySelector.has(sel)) bySelector.set(sel, createFakeEl(tag));
+      return bySelector.get(sel);
+    };
+    const fallbackLink = createFakeEl('a');
+    fallbackLink.href = 'https://checkout.lodgify.com/en/ogr/603326/reservation';
+    ensure('[data-up-pay-btn]', 'button');
+    ensure('[data-up-express-wrap]', 'div');
+    ensure('#up-paypal-venmo-slot', 'div');
+    ensure('#up-arrival', 'input');
+    ensure('#up-departure', 'input');
+    ensure('#up-stay-select', 'select');
+    ensure('#up-guests', 'select');
+    ensure('#up-guest-name', 'input');
+    ensure('#up-guest-email', 'input');
+    ensure('#up-guest-phone', 'input');
+    ensure('#up-terms', 'input');
+    ensure('[data-up-form]', 'form');
+    ensure('[data-up-msg]', 'p');
+    ensure('[data-up-preview-btn]', 'button');
+    ensure('[data-up-preview-box]', 'div');
+    ensure('[data-up-stripe-area]', 'div');
+    ensure('[data-up-stripe-submit-row]', 'div');
+    ensure('[data-up-return-status]', 'div');
+    ensure('[data-up-didit-card]', 'div');
+    ensure('[data-up-prop-img]', 'img');
+    ensure('[data-up-prop-name]', 'strong');
+    ensure('[data-up-prop-meta]', 'span');
+    ensure('[data-up-rate-label]', 'dt');
+    ensure('[data-up-subtotal]', 'dd');
+    ensure('[data-up-discount-row]', 'div');
+    ensure('[data-up-discount-label]', 'dt');
+    ensure('[data-up-discount]', 'dd');
+    ensure('[data-up-tax]', 'dd');
+    ensure('[data-up-deposit-row]', 'div');
+    ensure('[data-up-deposit-label]', 'dt');
+    ensure('[data-up-deposit]', 'dd');
+    ensure('[data-up-deposit-card]', 'li');
+    ensure('[data-up-total]', 'dd');
+    ensure('[data-up-btn-total]', 'span');
+
+    const root = createFakeEl('div');
+    root.querySelector = (sel) => ensure(sel);
+    root.querySelectorAll = (sel) => (sel === '[data-up-fallback-link]' ? [fallbackLink] : []);
+
+    const storage = new Map();
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    globalThis.window = {
+      location: { search, href: `https://vacationrentals.oilgaterealty.com/direct/checkout.html${search}` },
+      localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
+      sessionStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
+      addEventListener: () => {},
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      matchMedia: () => ({ matches: false })
+    };
+    globalThis.document = {
+      querySelector: (sel) => (sel === '[data-universal-checkout]' ? null : createFakeEl('div')),
+      querySelectorAll: () => [],
+      head: { appendChild: () => {} },
+      createElement: (tag) => createFakeEl(tag)
+    };
+
+    return {
+      root,
+      fallbackLink,
+      bySelector,
+      restore: () => { globalThis.window = origWindow; globalThis.document = origDocument; }
+    };
+  }
+
+  const baseCfg = {
+    enabled: true,
+    mode: 'test',
+    stripePublishableKey: '',
+    paymentIntentEndpoint: '',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+    paypalVenmo: { enabled: false, clientId: '' }
+  };
+
+  // Install a minimal stub document before importing universal-payments.js
+  // (its module tail checks document.querySelector('[data-universal-checkout]')).
+  const origDocForImport = globalThis.document;
+  globalThis.document = { querySelector: () => null, querySelectorAll: () => [], head: { appendChild: () => {} }, createElement: (tag) => createFakeEl(tag) };
+  let mountUniversalCheckout;
+  try {
+    ({ mountUniversalCheckout } = await import('../payments/universal-payments.js'));
+  } finally {
+    globalThis.document = origDocForImport;
+  }
+
+  // 7a. Confirmation & photo ID pending screen
+  const hPending = createFakeRoot('?preview_confirmed=pending&stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2&guest_name=Jane+Guest');
+  try {
+    await mountUniversalCheckout({ root: hPending.root, config: baseCfg, pricesData: {} });
+    const cardHtml = hPending.root.querySelector('[data-up-didit-card]').innerHTML;
+    assert.match(cardHtml, /Booking confirmed/);
+    assert.match(cardHtml, /Jane Guest/);
+    assert.match(cardHtml, /2027-02-01/);
+    assert.match(cardHtml, /Verify your photo ID/);
+    assert.match(cardHtml, /Verify Photo ID Now/);
+  } finally {
+    hPending.restore();
+  }
+
+  // 7b. Confirmation & photo ID verified screen
+  const hVerified = createFakeRoot('?preview_confirmed=verified&stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2&guest_name=Jane+Guest');
+  try {
+    await mountUniversalCheckout({ root: hVerified.root, config: baseCfg, pricesData: {} });
+    const cardHtml = hVerified.root.querySelector('[data-up-didit-card]').innerHTML;
+    assert.match(cardHtml, /Booking confirmed &middot; Photo ID Verified/);
+    assert.match(cardHtml, /Jane Guest/);
+  } finally {
+    hVerified.restore();
+  }
+
+  // 7c. Failure (503 price_unavailable) shows exact message, disables pay buttons, keeps partner link
+  const hFail = createFakeRoot('?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2');
+  try {
+    await mountUniversalCheckout({
+      root: hFail.root,
+      config: baseCfg,
+      pricesData: {},
+      quoteFetcher: async () => createJsonResponse({ ok: false, code: 'price_unavailable', error: "We can't load your price right now. Please try again." }, 503)
+    });
+    assert.equal(hFail.root.querySelector('[data-up-total]').textContent, '\u2014');
+    assert.equal(hFail.root.querySelector('[data-up-pay-btn]').disabled, true);
+    assert.equal(hFail.root.querySelector('[data-up-express-wrap]').style.pointerEvents, 'none');
+    assert.equal(hFail.root.querySelector('#up-paypal-venmo-slot').style.pointerEvents, 'none');
+    assert.equal(hFail.root.querySelector('[data-up-msg]').textContent, "We can't load your price right now. Please try again.");
+    assert.match(hFail.fallbackLink.href, /checkout\.lodgify\.com\/en\/ogr\/603326\/reservation/);
+  } finally {
+    hFail.restore();
+  }
+
+  // 7d. Clearing check-in date clears old total to — and disables pay buttons
+  const hClear = createFakeRoot('?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2');
+  try {
+    const stay = CANONICAL_18_STAYS[0];
+    const mounted = await mountUniversalCheckout({
+      root: hClear.root,
+      config: baseCfg,
+      pricesData: {},
+      quoteFetcher: async () => createJsonResponse({ ok: true, ...stay, totalCents: stay.stayTotalCents + stay.depositCents, depositAmountCents: stay.depositCents, currency: 'USD' }, 200)
+    });
+    assert.equal(hClear.root.querySelector('[data-up-total]').textContent, '$520.94');
+    const arrEl = hClear.root.querySelector('#up-arrival');
+    arrEl.value = '';
+    arrEl.dispatchEvent({ type: 'change' });
+    await mounted.fetchStayQuote();
+    assert.equal(mounted.state.arrival, '');
+    assert.equal(hClear.root.querySelector('[data-up-total]').textContent, '\u2014');
+    assert.equal(hClear.root.querySelector('[data-up-pay-btn]').disabled, true);
+  } finally {
+    hClear.restore();
+  }
+
+  // 7e. Late response for old dates is ignored when newer date selection resolves first
+  const hRace = createFakeRoot('?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2');
+  try {
+    const sOld = CANONICAL_18_STAYS[0]; // 3n = 42094 + 10000 = 52094
+    const sNew = CANONICAL_18_STAYS[1]; // 7n = 78575 + 50000 = 128575
+    let resolveOld;
+    const oldPromise = new Promise((r) => { resolveOld = r; });
+    let callIdx = 0;
+    const mounted = await mountUniversalCheckout({
+      root: hRace.root,
+      config: baseCfg,
+      pricesData: {},
+      quoteFetcher: async (url) => {
+        callIdx += 1;
+        if (callIdx === 1) return createJsonResponse({ ok: true, ...sOld, totalCents: sOld.stayTotalCents + sOld.depositCents, depositAmountCents: sOld.depositCents, currency: 'USD' }, 200);
+        if (String(url).includes('departure=2027-02-05')) return oldPromise;
+        return createJsonResponse({ ok: true, ...sNew, totalCents: sNew.stayTotalCents + sNew.depositCents, depositAmountCents: sNew.depositCents, currency: 'USD' }, 200);
+      }
+    });
+    mounted.state.departure = '2027-02-05';
+    const pSlow = mounted.fetchStayQuote();
+    mounted.state.departure = '2027-02-08';
+    await mounted.fetchStayQuote();
+    assert.equal(hRace.root.querySelector('[data-up-total]').textContent, '$1,285.75');
+    // Now resolve the stale older response — total MUST stay $1,285.75
+    resolveOld(createJsonResponse({ ok: true, ...sOld, departure: '2027-02-05', totalCents: 99999, depositAmountCents: 10000, currency: 'USD' }, 200));
+    await pSlow;
+    assert.equal(hRace.root.querySelector('[data-up-total]').textContent, '$1,285.75');
+  } finally {
+    hRace.restore();
+  }
 });
 
 test('8. direct/index.html ellipsis fix, Pepper pricing rule, Parkgate ramp wording, and 7 to 10 days deposit wording', async () => {

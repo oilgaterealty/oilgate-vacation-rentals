@@ -208,7 +208,7 @@ test('12. Pepper multi-turn stay/date parsing & pre-filled one-click Reserve CTA
   assert.equal(t2.stay.checkout, '2026-12-19');
   assert.equal(t2.stay.nights, 1);
   const r2 = core.buildStayReply(t2.stay, pricing);
-  assert.match(r2.text, /115\.41/);
+  assert.match(r2.text, /exact price shows at Reserve/i);
   assert.match(r2.text, /no cleaning fees, ever/i);
   assert.equal(r2.cta.label, 'Reserve Fri, Dec 18 – Sat, Dec 19 (1 night) →');
 
@@ -283,7 +283,7 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218fix3'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218fix3'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261226price1'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -308,7 +308,7 @@ test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" meta
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   assert.ok(
-    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (typically 7–10 business days depending on your bank).'),
+    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (deposits come back in 7 to 10 days, depending on your card).'),
     'universal-payments.js must include the dynamic honest deposit policy note'
   );
   for (const [label, body] of [['direct/checkout.html',

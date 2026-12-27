@@ -297,64 +297,24 @@ export async function handlePaypalCaptureOrder(
     return jsonResponse({ error: 'Invalid PayPal order amount.', code: 'amount_mismatch' }, 400, origin);
   }
 
-  // 3. Recompute authoritative server price + deposit BEFORE capturing
+  // 3. Recompute server deposit tier and verify HMAC custom_id binding FIRST
+  //    (before spending Lodgify calls or ever calling /capture).
   const tiers = await loadActiveDepositTiers(supabaseUrl, serviceRoleKey, fetchImpl);
   let expectedDepositCents = 0;
-  let expectedRoomRateCents = 0;
-  let expectedNightlyCents = 0;
-  let expectedSubtotalCents = 0;
-  let expectedTaxCents = 0;
-  let expectedStayTotalCents = 0;
-  let pointsDiscountCents = 0;
-
-  if (checkoutMode === 'security_deposit_only') {
+  if (checkoutMode === 'security_deposit_only' || checkoutMode === 'stay_with_deposit') {
     expectedDepositCents = getTierDepositCents(nights >= 1 && nights <= 90 ? nights : 1, tiers);
-  } else {
-    // Fail-closed live Lodgify availability check BEFORE capturing payment
-    const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
-    if (!avail.available) {
-      if (avail.degraded) {
-        return jsonResponse({ error: PRICE_UNAVAILABLE_MESSAGE, code: 'availability_unavailable' }, 503, origin);
-      }
-      return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
-    }
-
-    const stayPrice = await fetchLodgifyStayPrice({
-      propertyId,
-      arrival,
-      departure,
-      guests,
-      apiKey: lodgifyApiKey,
-      fetchImpl,
-      now
-    });
-    if (!stayPrice.ok) {
-      return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
-    }
-
-    expectedRoomRateCents = stayPrice.roomRateCents;
-    expectedNightlyCents = stayPrice.effectiveNightlyCents;
-    expectedSubtotalCents = stayPrice.lodgingSubtotalCents;
-    expectedTaxCents = stayPrice.taxCents;
-    expectedStayTotalCents = stayPrice.stayTotalCents;
-    if (checkoutMode === 'stay_with_deposit') {
-      expectedDepositCents = getTierDepositCents(nights, tiers);
-    }
   }
 
   // Extract signed pointsDiscountCents from custom_id format (v1|...|tot|depC|ptsC|res|USD~mac)
   // and verify full HMAC signature against all order fields BEFORE capture.
+  let pointsDiscountCents = 0;
   const customParts = orderCustomId.includes('~') ? orderCustomId.slice(0, orderCustomId.lastIndexOf('~')).split('|') : [];
   if (customParts.length === 11) {
     const parsedPts = Number(customParts[8]);
-    if (Number.isInteger(parsedPts) && parsedPts >= 0 && parsedPts <= expectedStayTotalCents) {
+    if (Number.isInteger(parsedPts) && parsedPts >= 0) {
       pointsDiscountCents = parsedPts;
     }
   }
-
-  const expectedTotalCents = checkoutMode === 'security_deposit_only'
-    ? expectedDepositCents
-    : Math.max(50, expectedStayTotalCents - pointsDiscountCents + expectedDepositCents);
 
   const bindingCheck = await verifyOrderBinding(
     orderCustomId,
@@ -384,6 +344,49 @@ export async function handlePaypalCaptureOrder(
     );
   }
 
+  // 4. Re-verify live Lodgify availability and live Lodgify quote total BEFORE capturing
+  let expectedRoomRateCents = 0;
+  let expectedNightlyCents = 0;
+  let expectedSubtotalCents = 0;
+  let expectedTaxCents = 0;
+  let expectedStayTotalCents = 0;
+
+  if (checkoutMode !== 'security_deposit_only') {
+    const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
+    if (!avail.available) {
+      if (avail.degraded) {
+        return jsonResponse({ error: PRICE_UNAVAILABLE_MESSAGE, code: 'availability_unavailable' }, 503, origin);
+      }
+      return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
+    }
+
+    const stayPrice = await fetchLodgifyStayPrice({
+      propertyId,
+      arrival,
+      departure,
+      guests,
+      apiKey: lodgifyApiKey,
+      fetchImpl,
+      now
+    });
+    if (!stayPrice.ok) {
+      return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
+    }
+
+    expectedRoomRateCents = stayPrice.roomRateCents;
+    expectedNightlyCents = stayPrice.effectiveNightlyCents;
+    expectedSubtotalCents = stayPrice.lodgingSubtotalCents;
+    expectedTaxCents = stayPrice.taxCents;
+    expectedStayTotalCents = stayPrice.stayTotalCents;
+    if (pointsDiscountCents > expectedStayTotalCents) {
+      return jsonResponse({ error: 'PayPal order discount exceeds stay total. No payment was taken.', code: 'amount_mismatch' }, 400, origin);
+    }
+  }
+
+  const expectedTotalCents = checkoutMode === 'security_deposit_only'
+    ? expectedDepositCents
+    : Math.max(50, expectedStayTotalCents - pointsDiscountCents + expectedDepositCents);
+
   if (orderAmountCents !== expectedTotalCents) {
     return jsonResponse(
       {
@@ -395,7 +398,7 @@ export async function handlePaypalCaptureOrder(
     );
   }
 
-  // 4. All pre-capture checks passed — NOW capture (only if APPROVED)
+  // 5. All pre-capture checks passed — NOW capture (only if APPROVED)
   if (orderStatus === 'APPROVED') {
     const capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
       method: 'POST',

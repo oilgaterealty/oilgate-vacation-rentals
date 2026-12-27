@@ -15,7 +15,7 @@ test('deposit.html includes all accepted methods, Zelle ban, 7-10 business days 
   assert.ok(html.includes('$oilgaterealty'), 'must display Cash App $oilgaterealty');
   assert.ok(html.includes('@oilgaterealty'), 'must display Venmo @oilgaterealty');
   assert.ok(html.includes('Zelle is NOT accepted'), 'must clearly state Zelle is NOT accepted');
-  assert.ok(html.includes('7&ndash;10 business days depending on your bank'), 'must preserve mandatory 7-10 business days bank-posting refund wording');
+  assert.ok(html.includes('deposits come back in 7 to 10 days, depending on your card'), 'must preserve mandatory 7 to 10 days deposit return wording');
   assert.equal(html.toLowerCase().includes('up to 7 days'), false, 'must not contain stale up to 7 days copy');
   assert.ok(html.includes('exterior keypad door code stays inactive'), 'must include door-code lock-gate reminder');
   assert.ok(html.includes('previews/img/ovr-primary.webp'), 'must reuse official OVR brand header plate');
