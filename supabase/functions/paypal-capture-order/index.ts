@@ -64,13 +64,6 @@ function corsHeaders(origin: string | null): Record<string, string> {
   };
 }
 
-function jsonResponse(payload: unknown, status: number, origin: string | null): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { ...corsHeaders(origin), 'Content-Type': 'application/json' }
-  });
-}
-
 import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
 
 function normalizeReferralCode(raw: unknown): string | null {
@@ -385,6 +378,13 @@ export async function handlePaypalCaptureOrder(
   const fetchImpl = deps.fetchImpl || fetch;
   const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
+  let captureStarted = false;
+  function jsonResponse(payload: object, status: number, origin: string | null): Response {
+    return new Response(JSON.stringify(status >= 400 ? { ...payload, captureStarted } : payload), {
+      status,
+      headers: { ...corsHeaders(origin), 'Content-Type': 'application/json' }
+    });
+  }
 
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
@@ -616,6 +616,7 @@ export async function handlePaypalCaptureOrder(
   if (!orderRes.ok) return jsonResponse({ error: 'Unable to verify PayPal order.' }, 400, origin);
   let orderData = await orderRes.json().catch(() => null);
   let orderStatus = String(orderData?.status || '').toUpperCase();
+  captureStarted = orderStatus === 'COMPLETED';
 
   const pu = orderData?.purchase_units?.[0];
   const orderCurrency = String(pu?.amount?.currency_code || '').toUpperCase();
@@ -978,6 +979,7 @@ export async function handlePaypalCaptureOrder(
     }
     if (orderStatus === 'APPROVED') {
       let capRes: Response;
+      captureStarted = true;
       try {
         capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
           method: 'POST',
@@ -995,20 +997,25 @@ export async function handlePaypalCaptureOrder(
       }
       if (!capRes.ok) {
         const capErrText = await capRes.text().catch(() => '');
-        if (capRes.status === 422 && capErrText.includes('INSTRUMENT_DECLINED')) {
+        if (capRes.status >= 400 && capRes.status < 500 && ![401, 408, 409, 429].includes(capRes.status)
+          && !capErrText.includes('ORDER_ALREADY_CAPTURED')) {
+          const restart = capErrText.includes('INSTRUMENT_DECLINED');
+          const code = restart ? 'instrument_declined' : 'capture_refused';
           if (reservedPaypalPoints && boundOwnerId) {
             await releasePointsReservation(
               { supabaseUrl, dbHeaders, fetchImpl },
-              { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: 'instrument_declined', nowIso }
+              { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: code, nowIso }
             );
           }
-          safeLog('error', { op: 'paypal_capture', status: 422, code: 'instrument_declined', id: orderId });
+          safeLog('error', { op: 'paypal_capture', status: 422, code, id: orderId });
           return jsonResponse(
             {
               ok: false,
-              code: 'instrument_declined',
-              restart: true,
-              error: 'Your payment method was declined. Nothing was charged. Please choose another funding source.'
+              code,
+              restart,
+              error: restart
+                ? 'Your payment method was declined. Nothing was charged. Please choose another funding source.'
+                : 'PayPal refused the payment. Nothing was charged. Please try again or choose another payment method.'
             },
             422,
             origin
@@ -1040,6 +1047,7 @@ export async function handlePaypalCaptureOrder(
   }
 
   if (orderStatus !== 'COMPLETED') {
+    if (captureStarted) return returnProcessing202();
     return jsonResponse({ error: `PayPal order is not completed (status: ${orderStatus || 'unknown'}).` }, 409, origin);
   }
 

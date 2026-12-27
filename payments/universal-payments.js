@@ -2216,7 +2216,7 @@ export async function mountUniversalCheckout({
                 captureRes.status === 202 ||
                 captureData?.pending ||
                 captureData?.status === 'processing' ||
-                captureRes.status >= 500
+                (captureRes.status >= 500 && captureData?.captureStarted !== false)
               ) {
                 pendingAfterCapture = true;
                 hideAllPaymentMethodsForPending(captureData?.message || 'We are confirming your payment with PayPal. Please do not pay again.');

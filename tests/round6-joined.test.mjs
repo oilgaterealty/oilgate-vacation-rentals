@@ -113,6 +113,39 @@ for (const deposit of [false, true]) {
   });
 }
 
+async function r7Paypal(h, cart = r7Cart(), headers = {}) {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const created = await r7Post(handlePaypalCreateOrder, h, cart, headers);
+  assert.equal(created.status, 200);
+  const { orderId } = await created.json();
+  h.paypal.orders.get(orderId).status = 'APPROVED';
+  return { orderId, capture: () => r7Post(handlePaypalCaptureOrder, h, { ...cart, orderId }, headers) };
+}
+
+test('R7-A4 preflight errors and definite refusals are distinct from uncertain captures', async () => {
+  const h = createJoinedHarness();
+  const { capture } = await r7Paypal(h);
+  h.paypal.nextGetStatus = 503;
+  const pre = await capture();
+  assert.equal(pre.status, 503);
+  assert.equal((await pre.json()).captureStarted, false);
+  for (const issue of ['TRANSACTION_REFUSED', 'PAYER_ACTION_REQUIRED', 'PAYEE_BLOCKED_TRANSACTION',
+    'COMPLIANCE_VIOLATION', 'ORDER_NOT_APPROVED', 'ORDER_EXPIRED', 'INSTRUMENT_DECLINED']) {
+    h.paypal.nextCaptureStatus = issue === 'ORDER_EXPIRED' ? 404 : 422;
+    h.paypal.nextCaptureBody = { details: [{ issue }] };
+    const res = await capture();
+    assert.equal(res.status, 422, issue);
+    const data = await res.json();
+    assert.match(data.error, /nothing was charged/i);
+    assert.equal(data.restart, issue === 'INSTRUMENT_DECLINED');
+  }
+  for (const status of [401, 408, 409, 429, 500]) {
+    h.paypal.nextCaptureStatus = status;
+    assert.equal((await capture()).status, 202);
+  }
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
