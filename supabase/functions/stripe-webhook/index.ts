@@ -779,10 +779,18 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
               }
               if (expandedAmbiguous.length > 0) {
                 if (isChargeFullyRefunded && expandedAmbiguous.some((e) => e.state === 'settled')) {
+                  let settledSum = incomingEntries.reduce((s, e) => s + (e.state === 'settled' ? e.cents : 0), 0);
+                  let lastAmbIdx = -1;
                   for (const ae of expandedAmbiguous) {
                     if (ae.state !== 'settled') continue;
-                    incomingEntries.push({ ...ae, cents: Math.min(ae.cents, depositCap) });
+                    const amt = Math.min(ae.cents, depositCap);
+                    incomingEntries.push({ ...ae, cents: amt });
+                    settledSum += amt;
+                    lastAmbIdx = incomingEntries.length - 1;
                     if (!depositRefundId) depositRefundId = ae.id;
+                  }
+                  if (lastAmbIdx >= 0 && settledSum < depositCap) {
+                    incomingEntries[lastAmbIdx] = { ...incomingEntries[lastAmbIdx], cents: depositCap };
                   }
                 } else {
                   await flagAmbiguousAndPersist(expandedAmbiguous[0].id);

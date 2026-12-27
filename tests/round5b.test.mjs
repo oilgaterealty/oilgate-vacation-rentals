@@ -1919,3 +1919,51 @@ test('5B Item 14 (release-notes): RELEASE.md covers 8 Stripe webhook events (not
   assert.match(undo, /op_paypal:pending/);
   assert.match(undo, /op_paypal:processing/);
 });
+
+test('5B Audit (webhook): expanded full-charge refund split ($350 stay + $50 ambiguous = $400/$400) records full $100 deposit', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-5b-aud', booking_ref: 'OVR-BK-5B-AUD', property_id: '603326',
+        checkout_mode: 'stay_with_deposit', arrival: '2027-03-01', departure: '2027-03-03',
+        nights: 2, guests: 2, guest_name: 'Aud', guest_email: 'aud@example.invalid',
+        nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+        total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+        stripe_payment_intent_id: 'pi_5b_aud'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-5b-aud', deposit_ref: 'OVR-DEP-5B-AUD', booking_id: 'bk-5b-aud', booking_ref: 'OVR-BK-5B-AUD',
+        property_id: '603326', guest_name: 'Aud', guest_email: 'aud@example.invalid',
+        deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+        deposit_payment_intent_id: 'pi_5b_aud', deposit_charge_id: 'ch_5b_aud'
+      }]
+    }
+  });
+  const ev = {
+    id: 'evt_5b_aud_split',
+    type: 'charge.refunded',
+    data: {
+      object: {
+        id: 'ch_5b_aud',
+        payment_intent: 'pi_5b_aud',
+        amount: 40000,
+        amount_refunded: 40000,
+        refunded: true,
+        refunds: {
+          has_more: false,
+          data: [
+            { id: 're_aud_stay_350', amount: 35000, status: 'succeeded', metadata: { purpose: 'stay_refund' } },
+            { id: 're_aud_amb_50', amount: 5000, status: 'succeeded', metadata: {} }
+          ]
+        }
+      }
+    }
+  };
+  const r = await handleStripeWebhook(makeWebhookReq(ev, nowSec), { env: makeEnv(), now: () => now, fetchImpl: async (u, i) => db.handleRequest(u, i) });
+  assert.equal(r.status, 200);
+  assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+  assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 10000);
+});
