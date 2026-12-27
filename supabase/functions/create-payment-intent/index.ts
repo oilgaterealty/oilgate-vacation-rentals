@@ -230,6 +230,15 @@ function parseIsoUtc(val: unknown): number | null {
   return dt.getTime();
 }
 
+function getAkronTodayIso(now = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(now);
+}
+
 function jsonResponse(body: unknown, status: number, origin: string | null): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -435,10 +444,15 @@ Deno.serve(async (req: Request) => {
   const serviceRoleKeyTiers = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
   const loadedTiers = await loadActiveDepositTiers(supabaseUrlTiers, serviceRoleKeyTiers);
 
+  const todayMs = parseIsoUtc(getAkronTodayIso());
+
   if (checkoutMode === 'security_deposit_only') {
     const endMs = parseIsoUtc(departure);
     if (!endMs) {
       return jsonResponse({ error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.' }, 400, origin);
+    }
+    if (todayMs !== null && endMs < todayMs) {
+      return jsonResponse({ error: 'Check-out date cannot be in the past.' }, 400, origin);
     }
     if (arrival) {
       const startMs = parseIsoUtc(arrival);
@@ -464,6 +478,9 @@ Deno.serve(async (req: Request) => {
     const endMs = parseIsoUtc(departure);
     if (!startMs || !endMs || endMs <= startMs) {
       return jsonResponse({ error: 'Valid check-in and check-out dates are required.' }, 400, origin);
+    }
+    if (todayMs !== null && startMs < todayMs) {
+      return jsonResponse({ error: 'Check-in date cannot be in the past.' }, 400, origin);
     }
 
     nights = Math.round((endMs - startMs) / 86400000);

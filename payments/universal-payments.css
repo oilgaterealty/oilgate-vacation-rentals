@@ -170,7 +170,8 @@
 .up-paypal-slot[hidden],
 .up-payment-element[hidden],
 .up-save-card-row[hidden],
-.up-submit-row[hidden] {
+.up-submit-row[hidden],
+.up-preview-box[hidden] {
   display: none !important;
 }
 
@@ -336,6 +337,13 @@
   color: #b42318;
 }
 
+.up-field-warning {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #8a4b00;
+}
+
 .up-divider {
   display: flex;
   align-items: center;
@@ -479,6 +487,10 @@
   gap: 12px;
   padding: 6px 0;
   font-size: 14.5px;
+}
+
+.up-breakdown > div[hidden] {
+  display: none !important;
 }
 
 .up-breakdown dt {

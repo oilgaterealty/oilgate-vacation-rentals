@@ -62,6 +62,21 @@ export function calculateSecurityDepositCents({ nights = 1, tiers = DEFAULT_DEPO
 export const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
 export const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h
 export const MAX_AUTO_REFUND_DELAY_HOURS = 336;
+export const AKRON_TIME_ZONE = 'America/New_York';
+
+/**
+ * Return YYYY-MM-DD for the given instant in Akron local time (America/New_York).
+ */
+export function getAkronTodayIso(now = new Date()) {
+  const dt = now instanceof Date ? now : new Date(now);
+  const safeDt = Number.isNaN(dt.getTime()) ? new Date() : dt;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: AKRON_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(safeDt);
+}
 
 export const CHANNEL_SOURCES = Object.freeze([
   'direct',
@@ -316,7 +331,8 @@ export function calculateStayQuote({
   includeDeposit = false,
   depositAmountCents = null,
   depositTiers = DEFAULT_DEPOSIT_POLICY_TIERS,
-  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS
+  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS,
+  todayIso = null
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) {
@@ -327,6 +343,12 @@ export function calculateStayQuote({
   const endMs = parseIsoDateUtc(departure);
   if (!startMs || !endMs) {
     return { ok: false, error: 'Please choose valid check-in and check-out dates.' };
+  }
+
+  const resolvedTodayIso = parseIsoDateUtc(todayIso) ? todayIso : getAkronTodayIso();
+  const todayMs = parseIsoDateUtc(resolvedTodayIso);
+  if (todayMs !== null && startMs < todayMs) {
+    return { ok: false, error: 'Check-in date cannot be in the past.' };
   }
 
   const nights = Math.round((endMs - startMs) / 86400000);
@@ -427,7 +449,8 @@ export function calculateDepositQuote({
   departure = '',
   checkinDate = '',
   checkoutDate = '',
-  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS
+  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS,
+  todayIso = null
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) {
@@ -453,6 +476,11 @@ export function calculateDepositQuote({
   const endMs = parseIsoDateUtc(cleanDeparture);
   if (!endMs) {
     return { ok: false, error: 'Enter your stay check-out date so your deposit refund can be scheduled automatically.' };
+  }
+  const resolvedTodayIso = parseIsoDateUtc(todayIso) ? todayIso : getAkronTodayIso();
+  const todayMs = parseIsoDateUtc(resolvedTodayIso);
+  if (todayMs !== null && endMs < todayMs) {
+    return { ok: false, error: 'Check-out date cannot be in the past.' };
   }
   if (cleanArrival) {
     const startMs = parseIsoDateUtc(cleanArrival);
@@ -557,8 +585,13 @@ export function parseCheckoutUrlMode(search = '') {
     }
   }
 
-  const guestsRaw = Number(params.get('guests'));
-  const guests = Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6 ? guestsRaw : null;
+  const guestsParamRaw = params.get('guests');
+  const guestsParamTrimmed = guestsParamRaw !== null ? guestsParamRaw.trim() : '';
+  const guestsRaw = guestsParamTrimmed !== '' ? Number(guestsParamTrimmed) : NaN;
+  const guestsValid = Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6;
+  const guests = guestsValid ? guestsRaw : null;
+  const guestsOutOfRange = guestsParamTrimmed !== '' && !guestsValid;
+  const requestedGuestsRaw = guestsOutOfRange ? guestsParamTrimmed : null;
 
   const arrivalRaw = (params.get('checkin_date') || params.get('checkin') || params.get('arrival') || '').trim();
   const departureRaw = (params.get('checkout_date') || params.get('checkout') || params.get('departure') || '').trim();
@@ -578,8 +611,29 @@ export function parseCheckoutUrlMode(search = '') {
     checkinDate: safeArrival,
     checkoutDate: safeDeparture,
     guests,
+    guestsOutOfRange,
+    requestedGuestsRaw,
     referralCode: refRaw
   };
+}
+
+/**
+ * Build Stripe redirect return_url preserving ?mode=deposit for standalone deposit flows.
+ */
+export function buildCheckoutReturnUrl({ returnUrl = '', fallbackHref = '', isDepositOnly = false } = {}) {
+  const rawBase = String(returnUrl || fallbackHref || '').trim();
+  if (!rawBase) return isDepositOnly ? '?mode=deposit' : '';
+  try {
+    const url = new URL(rawBase);
+    url.search = '';
+    if (isDepositOnly) {
+      url.searchParams.set('mode', 'deposit');
+    }
+    return url.toString();
+  } catch {
+    const base = rawBase.split('?')[0];
+    return isDepositOnly ? `${base}?mode=deposit` : base;
+  }
 }
 
 /**

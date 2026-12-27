@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
@@ -81,4 +81,27 @@ test('properties.json uses 3-tier deposit matrix without stale 25% copy', () => 
   assert.match(props, /\$100/);
   assert.match(props, /\$500/);
   assert.match(props, /\$1,000/);
+});
+
+test('checkout hardens live test-mode suppression, redirect early return, PayPal lockout, and backend Akron past-date checks', () => {
+  const up = read('payments/universal-payments.js');
+  assert.match(up, /data-up-preview-box\$\{validation\.mode === 'live' \? ' hidden' : ''\}/);
+  assert.match(up, /data-up-live-fallback/);
+  assert.match(up, /if \(validation\.mode === 'live'\)\s*\{[\s\S]*?previewBox\.hidden = true;/);
+  assert.match(up, /paymentIntent\.status === 'succeeded'[\s\S]*?return;/);
+  assert.match(up, /paymentIntent\.status === 'processing'[\s\S]*?return;/);
+  assert.match(up, /paypalSlotEl\.style\.pointerEvents/);
+  assert.match(up, /paypalSlotEl\.setAttribute\('aria-busy'/);
+  assert.match(up, /buildCheckoutReturnUrl/);
+  assert.match(up, /getAkronTodayIso/);
+
+  const cpi = read('supabase/functions/create-payment-intent/index.ts');
+  assert.match(cpi, /America\/New_York/);
+  assert.match(cpi, /Check-in date cannot be in the past\./);
+  assert.match(cpi, /Check-out date cannot be in the past\./);
+
+  const pco = read('supabase/functions/paypal-capture-order/index.ts');
+  assert.match(pco, /America\/New_York/);
+  assert.match(pco, /Check-in date cannot be in the past\./);
+  assert.match(pco, /Check-out date cannot be in the past\./);
 });

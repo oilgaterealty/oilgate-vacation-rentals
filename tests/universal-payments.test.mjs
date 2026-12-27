@@ -11,6 +11,7 @@ import {
   DEFAULT_DEPOSIT_CENTS,
   calculateSecurityDepositCents,
   DEFAULT_AUTO_REFUND_DELAY_HOURS,
+  getAkronTodayIso,
   computeAutoRefundAt,
   buildAutoRefundIdempotencyKey,
   evaluateAutoRefundEligibility,
@@ -18,6 +19,7 @@ import {
   calculateStayQuote,
   calculateDepositQuote,
   parseCheckoutUrlMode,
+  buildCheckoutReturnUrl,
   buildPaymentIntentPayload,
   validateSecurityDepositRefund,
   resolveRefundWebhookUpdate,
@@ -40,7 +42,8 @@ test('calculateStayQuote computes exact totals with $0 cleaning fee across all 3
       arrival: '2026-12-15',
       departure: '2026-12-18',
       guests: 4,
-      pricesData
+      pricesData,
+      todayIso: '2026-12-10'
     });
     assert.equal(q.ok, true);
     assert.equal(q.nights, 3);
@@ -59,7 +62,8 @@ test('calculateStayQuote with includeDeposit adds collected refundable deposit a
     departure: '2026-12-18',
     guests: 2,
     pricesData,
-    includeDeposit: true
+    includeDeposit: true,
+    todayIso: '2026-12-10'
   });
 
   assert.equal(q.ok, true);
@@ -713,4 +717,88 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(depOverride.ok, true);
   assert.equal(depOverride.depositAmountCents, 25000);
   assert.equal(depOverride.depositRule.tier, 'override');
+});
+
+test('getAkronTodayIso uses America/New_York across UTC midnight (8 PM EST = 01:00 UTC next day)', () => {
+  // 2026-12-28T01:00:00Z is 2026-12-27 20:00 EST in Akron, Ohio
+  assert.equal(getAkronTodayIso(new Date('2026-12-28T01:00:00Z')), '2026-12-27');
+  // 2026-07-02T03:30:00Z is 2026-07-01 23:30 EDT in Akron, Ohio
+  assert.equal(getAkronTodayIso(new Date('2026-07-02T03:30:00Z')), '2026-07-01');
+  // 2026-07-02T04:05:00Z is 2026-07-02 00:05 EDT in Akron, Ohio
+  assert.equal(getAkronTodayIso(new Date('2026-07-02T04:05:00Z')), '2026-07-02');
+});
+
+test('calculateStayQuote and calculateDepositQuote reject past dates while preserving deposit-only omitted check-in', () => {
+  const pastStay = calculateStayQuote({
+    propertyId: '603326',
+    arrival: '2024-01-01',
+    departure: '2024-01-04',
+    guests: 2,
+    todayIso: '2026-12-27'
+  });
+  assert.equal(pastStay.ok, false);
+  assert.match(pastStay.error, /past/i);
+
+  const sameDayStay = calculateStayQuote({
+    propertyId: '603326',
+    arrival: '2026-12-27',
+    departure: '2026-12-29',
+    guests: 2,
+    todayIso: '2026-12-27'
+  });
+  assert.equal(sameDayStay.ok, true);
+
+  const pastDeposit = calculateDepositQuote({
+    propertyId: '603326',
+    lodgifyReservationId: 'LDG-PAST',
+    departure: '2024-01-04',
+    todayIso: '2026-12-27'
+  });
+  assert.equal(pastDeposit.ok, false);
+  assert.match(pastDeposit.error, /past/i);
+
+  const omittedCheckinDeposit = calculateDepositQuote({
+    propertyId: '603326',
+    lodgifyReservationId: 'LDG-FUT',
+    departure: '2027-01-15',
+    todayIso: '2026-12-27'
+  });
+  assert.equal(omittedCheckinDeposit.ok, true);
+});
+
+test('parseCheckoutUrlMode flags out-of-range ?guests= values and buildCheckoutReturnUrl preserves ?mode=deposit', () => {
+  const highGuests = parseCheckoutUrlMode('?stay=603326&guests=9');
+  assert.equal(highGuests.guests, null);
+  assert.equal(highGuests.guestsOutOfRange, true);
+  assert.equal(highGuests.requestedGuestsRaw, '9');
+
+  const zeroGuests = parseCheckoutUrlMode('?stay=603326&guests=0');
+  assert.equal(zeroGuests.guests, null);
+  assert.equal(zeroGuests.guestsOutOfRange, true);
+  assert.equal(zeroGuests.requestedGuestsRaw, '0');
+
+  const validGuests = parseCheckoutUrlMode('?stay=603326&guests=4');
+  assert.equal(validGuests.guests, 4);
+  assert.equal(validGuests.guestsOutOfRange, false);
+  assert.equal(validGuests.requestedGuestsRaw, null);
+
+  const omittedGuests = parseCheckoutUrlMode('?stay=603326');
+  assert.equal(omittedGuests.guests, null);
+  assert.equal(omittedGuests.guestsOutOfRange, false);
+  assert.equal(omittedGuests.requestedGuestsRaw, null);
+
+  assert.equal(
+    buildCheckoutReturnUrl({
+      returnUrl: 'https://vacationrentals.oilgaterealty.com/direct/checkout.html',
+      isDepositOnly: true
+    }),
+    'https://vacationrentals.oilgaterealty.com/direct/checkout.html?mode=deposit'
+  );
+  assert.equal(
+    buildCheckoutReturnUrl({
+      returnUrl: 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?mode=deposit',
+      isDepositOnly: false
+    }),
+    'https://vacationrentals.oilgaterealty.com/direct/checkout.html'
+  );
 });

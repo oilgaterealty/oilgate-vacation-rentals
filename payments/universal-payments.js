@@ -12,9 +12,11 @@ import {
   DEFAULT_DEPOSIT_CENTS,
   DEFAULT_DEPOSIT_POLICY_TIERS,
   DEFAULT_AUTO_REFUND_DELAY_HOURS,
+  getAkronTodayIso,
   calculateStayQuote,
   calculateDepositQuote,
   parseCheckoutUrlMode,
+  buildCheckoutReturnUrl,
   buildPaymentIntentPayload,
   validatePaymentsConfig,
   buildStripeAppearance,
@@ -125,12 +127,10 @@ function addDaysIso(isoDate, days) {
 }
 
 function defaultDates() {
-  const now = new Date();
-  const inDt = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 14));
-  const outDt = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 17));
+  const todayIso = getAkronTodayIso();
   return {
-    arrival: inDt.toISOString().slice(0, 10),
-    departure: outDt.toISOString().slice(0, 10)
+    arrival: addDaysIso(todayIso, 14),
+    departure: addDaysIso(todayIso, 17)
   };
 }
 
@@ -463,6 +463,7 @@ export async function mountUniversalCheckout({
                   <div class="up-field">
                     <label for="up-arrival">Check in</label>
                     <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+                    <p class="up-field-error" id="up-err-arrival" hidden></p>
                   </div>
                   <div class="up-field">
                     <label for="up-departure">Check out</label>
@@ -473,6 +474,7 @@ export async function mountUniversalCheckout({
                 <div class="up-field" data-up-guests-wrap ${isDepositOnly ? 'hidden' : ''}>
                   <label for="up-guests">Guests</label>
                   <select id="up-guests" name="guests">${guestOptionsHtml}</select>
+                  <p class="up-field-warning" id="up-warn-guests" data-up-guests-warn role="status" aria-live="polite" hidden></p>
                 </div>
               </div>
             </div>
@@ -591,7 +593,7 @@ export async function mountUniversalCheckout({
                 </div>
               </div>
 
-              <div class="up-preview-box" data-up-preview-box>
+              <div class="up-preview-box" data-up-preview-box${validation.mode === 'live' ? ' hidden' : ''}>
                 <p class="up-preview-title">Test checkout mode</p>
                 <p class="up-preview-copy">
                   ${
@@ -604,6 +606,18 @@ export async function mountUniversalCheckout({
                   <button type="button" class="btn-reserve up-submit-btn" data-up-preview-submit>
                     Run test checkout
                   </button>
+                  <a class="btn-ghost up-fallback-link" data-up-fallback-link href="${escapeHtml(buildLodgifyFallbackUrl(state))}" target="_blank" rel="noopener noreferrer">
+                    Continue to partner checkout
+                  </a>
+                </div>
+              </div>
+
+              <div class="up-preview-box up-live-fallback-box" data-up-live-fallback${validation.mode === 'live' && !validation.readyForStripe ? '' : ' hidden'}>
+                <p class="up-preview-title">Online checkout unavailable</p>
+                <p class="up-preview-copy" data-up-live-fallback-copy>
+                  Direct online checkout is temporarily unavailable. You can continue your reservation through partner checkout below.
+                </p>
+                <div class="up-preview-actions">
                   <a class="btn-ghost up-fallback-link" data-up-fallback-link href="${escapeHtml(buildLodgifyFallbackUrl(state))}" target="_blank" rel="noopener noreferrer">
                     Continue to partner checkout
                   </a>
@@ -756,10 +770,11 @@ export async function mountUniversalCheckout({
     const depositStatus = model.depositStatus || saved.depositStatus || (depositCents != null && depositCents > 0 ? 'held' : 'none');
     const depositReleasedAt = model.depositReleasedAt || saved.depositReleasedAt || null;
     const lodgifyBookingId = String(model.lodgifyBookingId || saved.lodgifyBookingId || '').trim();
+    const guestName = String(model.guestName || saved.guestName || '').trim();
     return {
       propertyName: model.propertyName || prop?.name || (propId ? 'Home #' + propId : 'Oilgate Vacation Rentals'),
       streetAddress: model.streetAddress || prop?.streetAddress || '',
-      arrival, departure, nights, guests, totalDisplay, depositCents, depositStatus, depositReleasedAt, lodgifyBookingId,
+      arrival, departure, nights, guests, guestName, totalDisplay, depositCents, depositStatus, depositReleasedAt, lodgifyBookingId,
       hasDates: Boolean(arrival && departure)
     };
   }
@@ -788,7 +803,7 @@ export async function mountUniversalCheckout({
     const hasDep = stay.depositCents !== null && stay.depositCents !== undefined;
     const depAmt = depCents > 0 ? (depCents % 100 === 0 ? '$' + (depCents / 100).toLocaleString('en-US') : formatUsd(depCents)) : '$0';
     const depNote = hasDep ? (depCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)') : '';
-    const guestLine = model.guestName ? '<div><dt>Guest</dt><dd>' + escapeHtml(normalizeGuestName(model.guestName)) + '</dd></div>' : '';
+    const guestLine = stay.guestName ? '<div><dt>Guest</dt><dd>' + escapeHtml(normalizeGuestName(stay.guestName)) + '</dd></div>' : '';
     const totalLine = showTotal && stay.totalDisplay
       ? '<div><dt>Total paid</dt><dd>' + escapeHtml(stay.totalDisplay) + (depNote ? ' <span class="up-conf-sub">' + escapeHtml(depNote) + '</span>' : '') + '</dd></div>' : '';
     const addrLine = showStreetAddress && stay.streetAddress
@@ -979,6 +994,7 @@ export async function mountUniversalCheckout({
   const stripeArea = root.querySelector('[data-up-stripe-area]');
   const stripeSubmitRow = root.querySelector('[data-up-stripe-submit-row]');
   const previewBox = root.querySelector('[data-up-preview-box]');
+  const liveFallbackBox = root.querySelector('[data-up-live-fallback]');
   const previewBtn = root.querySelector('[data-up-preview-submit]');
   const payBtn = root.querySelector('[data-up-pay-btn]');
   const btnTotal = root.querySelector('[data-up-btn-total]');
@@ -988,10 +1004,41 @@ export async function mountUniversalCheckout({
   const expressWrapEl = root.querySelector('[data-up-express-wrap]');
   const paymentMountEl = root.querySelector('#up-payment-element');
   const paypalSlotEl = root.querySelector('#up-paypal-venmo-slot');
+  const guestsWarnEl = root.querySelector('[data-up-guests-warn]');
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getAkronTodayIso();
   if (arrivalInput) arrivalInput.min = todayIso;
-  if (departureInput) departureInput.min = addDaysIso(todayIso, 1);
+  if (departureInput) departureInput.min = isDepositOnly ? todayIso : addDaysIso(todayIso, 1);
+
+  if (!isDepositOnly && urlMode.guestsOutOfRange && guestsWarnEl) {
+    guestsWarnEl.textContent = `Requested guest count (${urlMode.requestedGuestsRaw}) exceeds the 1 to 6 guest limit. Defaulted to ${state.guests} guests.`;
+    guestsWarnEl.hidden = false;
+  }
+
+  let stripeInitGen = 0;
+  let stayRefreshTimer = null;
+
+  const setPaymentControlsDisabled = (disabled) => {
+    const isDisabled = Boolean(disabled);
+    if (payBtn) payBtn.disabled = isDisabled;
+    if (expressWrapEl) {
+      expressWrapEl.style.pointerEvents = isDisabled ? 'none' : '';
+      expressWrapEl.style.opacity = isDisabled ? '0.55' : '';
+      expressWrapEl.setAttribute('aria-busy', isDisabled ? 'true' : 'false');
+    }
+    if (paypalSlotEl) {
+      paypalSlotEl.style.pointerEvents = isDisabled ? 'none' : '';
+      paypalSlotEl.style.opacity = isDisabled ? '0.55' : '';
+      paypalSlotEl.setAttribute('aria-busy', isDisabled ? 'true' : 'false');
+    }
+  };
+
+  const getCheckoutReturnUrl = () =>
+    buildCheckoutReturnUrl({
+      returnUrl: resolvedConfig.returnUrl,
+      fallbackHref: window.location.href,
+      isDepositOnly
+    });
 
   const setFieldError = (inputEl, errId, text) => {
     const errEl = root.querySelector(`#${errId}`);
@@ -1169,10 +1216,21 @@ export async function mountUniversalCheckout({
         root.querySelector('[data-up-subtotal]').textContent = '\u2014';
         root.querySelector('[data-up-tax]').textContent = '\u2014';
       }
+      const pointsRow = root.querySelector('[data-up-points-row]');
+      if (pointsRow) pointsRow.hidden = true;
+      state.pointsDiscountCents = 0;
+      state.redeemPoints = 0;
+      if (stayRefreshTimer) {
+        clearTimeout(stayRefreshTimer);
+        stayRefreshTimer = null;
+      }
+      stripeInitGen += 1;
+      state.stripeReady = false;
+      setPaymentControlsDisabled(true);
       root.querySelector('[data-up-deposit]').textContent = '\u2014';
       root.querySelector('[data-up-total]').textContent = '\u2014';
       if (btnTotal) btnTotal.textContent = '';
-      if (!isDepositOnly || state.lodgifyReservationId) {
+      if (!isDepositOnly || state.lodgifyReservationId || !state.departure) {
         msgEl.className = 'up-form-msg is-error';
         msgEl.textContent = quote.error;
       }
@@ -1244,10 +1302,35 @@ export async function mountUniversalCheckout({
 
     let firstInvalid = null;
 
+    const currentTodayIso = getAkronTodayIso();
+
+    if (arrivalInput) {
+      state.arrival = arrivalInput.value.trim();
+      if (!isDepositOnly) {
+        if (!state.arrival) {
+          setFieldError(arrivalInput, 'up-err-arrival', 'Select your check-in date.');
+          firstInvalid ||= arrivalInput;
+        } else if (state.arrival < currentTodayIso) {
+          setFieldError(arrivalInput, 'up-err-arrival', 'Check-in date cannot be in the past.');
+          firstInvalid ||= arrivalInput;
+        } else {
+          setFieldError(arrivalInput, 'up-err-arrival', '');
+        }
+      } else {
+        setFieldError(arrivalInput, 'up-err-arrival', '');
+      }
+    }
+
     if (departureInput) {
       state.departure = departureInput.value.trim();
       if (!state.departure) {
         setFieldError(departureInput, 'up-err-departure', 'Select your check-out date.');
+        firstInvalid ||= departureInput;
+      } else if (state.departure < currentTodayIso) {
+        setFieldError(departureInput, 'up-err-departure', 'Check-out date cannot be in the past.');
+        firstInvalid ||= departureInput;
+      } else if (state.arrival && state.departure <= state.arrival) {
+        setFieldError(departureInput, 'up-err-departure', 'Check-out date must be after check-in date.');
         firstInvalid ||= departureInput;
       } else {
         setFieldError(departureInput, 'up-err-departure', '');
@@ -1299,18 +1382,6 @@ export async function mountUniversalCheckout({
     return true;
   };
 
-  let stripeInitGen = 0;
-  let stayRefreshTimer = null;
-
-  const setPaymentControlsDisabled = (disabled) => {
-    if (payBtn) payBtn.disabled = Boolean(disabled);
-    if (expressWrapEl) {
-      expressWrapEl.style.pointerEvents = disabled ? 'none' : '';
-      expressWrapEl.style.opacity = disabled ? '0.55' : '';
-      expressWrapEl.setAttribute('aria-busy', disabled ? 'true' : 'false');
-    }
-  };
-
   const scheduleStripeRefresh = (delayMs = 300) => {
     if (!validation.readyForStripe) return;
     if (stayRefreshTimer) clearTimeout(stayRefreshTimer);
@@ -1339,6 +1410,7 @@ export async function mountUniversalCheckout({
     stripeArea.hidden = false;
     stripeSubmitRow.hidden = false;
     previewBox.hidden = true;
+    if (liveFallbackBox) liveFallbackBox.hidden = true;
     msgEl.className = 'up-form-msg';
     msgEl.textContent = 'Preparing secure payment options\u2026';
 
@@ -1357,14 +1429,24 @@ export async function mountUniversalCheckout({
             returnStatusEl.textContent = isDepositOnly
               ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
               : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
+            stripeArea.hidden = true;
+            stripeSubmitRow.hidden = true;
+            msgEl.textContent = '';
+            msgEl.className = 'up-form-msg';
             const savedCtx = loadPendingBookingContext() || {};
             triggerDiditVerification({
               ...savedCtx,
               bookingRef: savedCtx.bookingRef || paymentIntent.id
             });
+            return;
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.className = 'up-status-banner is-info';
             returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly.';
+            stripeArea.hidden = true;
+            stripeSubmitRow.hidden = true;
+            msgEl.textContent = '';
+            msgEl.className = 'up-form-msg';
+            return;
           } else {
             returnStatusEl.className = 'up-status-banner is-error';
             returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
@@ -1491,7 +1573,7 @@ export async function mountUniversalCheckout({
           const { error } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
-              return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+              return_url: getCheckoutReturnUrl(),
               payment_method_data: {
                 billing_details: {
                   name: evName || state.guestName,
@@ -1543,7 +1625,13 @@ export async function mountUniversalCheckout({
       setPaymentControlsDisabled(true);
       stripeArea.hidden = true;
       stripeSubmitRow.hidden = true;
-      previewBox.hidden = false;
+      if (validation.mode === 'live') {
+        previewBox.hidden = true;
+        if (liveFallbackBox) liveFallbackBox.hidden = false;
+      } else {
+        previewBox.hidden = false;
+        if (liveFallbackBox) liveFallbackBox.hidden = true;
+      }
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = sanitizeUserError(err, 'Online checkout is temporarily unavailable. Use partner checkout below.');
     }
@@ -1560,10 +1648,18 @@ export async function mountUniversalCheckout({
       const sharedPaypalConfig = {
         style: { shape: 'rect', height: 46 },
         onClick: (_data, actions) => {
+          if (stayRefreshTimer || (validation.readyForStripe && !state.stripeReady)) {
+            msgEl.className = 'up-form-msg is-error';
+            msgEl.textContent = 'Payment total is still updating. Please wait a moment and try again.';
+            return actions.reject();
+          }
           if (!validateGuestInputs()) return actions.reject();
           return actions.resolve();
         },
         createOrder: (_data, actions) => {
+          if (stayRefreshTimer || (validation.readyForStripe && !state.stripeReady)) {
+            return Promise.reject(new Error('Payment total is still updating. Please wait a moment and try again.'));
+          }
           if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
           const latestQuote = renderQuote();
           if (!latestQuote?.ok) return Promise.reject(new Error(latestQuote?.error || 'Invalid stay selection.'));
@@ -1830,14 +1926,14 @@ export async function mountUniversalCheckout({
   // Event wiring for live stay & deposit updates
   staySelect.addEventListener('change', () => {
     state.propertyId = staySelect.value;
-    renderQuote();
-    scheduleStripeRefresh(300);
+    const q = renderQuote();
+    if (q.ok) scheduleStripeRefresh(300);
   });
 
   if (arrivalInput) {
     arrivalInput.addEventListener('change', () => {
-      if (arrivalInput.value) {
-        state.arrival = arrivalInput.value;
+      state.arrival = arrivalInput.value;
+      if (state.arrival) {
         const nextIso = addDaysIso(state.arrival, 1);
         if (departureInput) {
           departureInput.min = nextIso;
@@ -1846,25 +1942,31 @@ export async function mountUniversalCheckout({
             departureInput.value = nextIso;
           }
         }
+      } else if (departureInput) {
+        departureInput.min = isDepositOnly ? todayIso : addDaysIso(todayIso, 1);
       }
-      renderQuote();
-      scheduleStripeRefresh(300);
+      const q = renderQuote();
+      if (q.ok) scheduleStripeRefresh(300);
     });
   }
 
   if (departureInput) {
     departureInput.addEventListener('change', () => {
-      if (departureInput.value) state.departure = departureInput.value;
-      renderQuote();
-      scheduleStripeRefresh(300);
+      state.departure = departureInput.value;
+      const q = renderQuote();
+      if (q.ok) scheduleStripeRefresh(300);
     });
   }
 
   if (guestsSelect) {
     guestsSelect.addEventListener('change', () => {
       state.guests = Number(guestsSelect.value) || 2;
-      renderQuote();
-      scheduleStripeRefresh(300);
+      if (guestsWarnEl) {
+        guestsWarnEl.textContent = '';
+        guestsWarnEl.hidden = true;
+      }
+      const q = renderQuote();
+      if (q.ok) scheduleStripeRefresh(300);
     });
   }
 
@@ -1928,7 +2030,7 @@ export async function mountUniversalCheckout({
       const { error } = await state.stripeInstance.confirmPayment({
         elements: state.elements,
         confirmParams: {
-          return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+          return_url: getCheckoutReturnUrl(),
           payment_method_data: {
             billing_details: {
               name: normalizeGuestName(state.guestName),

@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture: fail-closed Lodgify availability check BEFORE capture,
 // server-side Oilgate ID JWT verification, authoritative total/deposit tier check,
 // payer hydration, dynamic sandbox/live mode, idempotent ovr_bookings insert,
@@ -73,6 +73,23 @@ function getTierDepositCents(nights: number): number {
   return 10000;
 }
 
+function parseIsoUtc(val: unknown): number | null {
+  if (typeof val !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return null;
+  const [y, m, d] = val.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return dt.getTime();
+}
+
+function getAkronTodayIso(now = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(now);
+}
+
 function computeAutoRefundAt(checkoutDate: string, delayHours = 48): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(checkoutDate);
   if (!m) return null;
@@ -116,13 +133,38 @@ Deno.serve(async (req: Request) => {
 
   const arrival = String(body.checkinDate || body.arrival || '').trim().slice(0, 10);
   const departure = String(body.checkoutDate || body.departure || '').trim().slice(0, 10);
-  const startMs = Date.parse(`${arrival}T00:00:00Z`);
-  const endMs = Date.parse(`${departure}T00:00:00Z`);
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-    return jsonResponse({ error: 'Valid arrival and departure dates are required.' }, 400, origin);
+  const todayMs = parseIsoUtc(getAkronTodayIso());
+  let nights = 0;
+  if (checkoutMode === 'security_deposit_only') {
+    const endMs = parseIsoUtc(departure);
+    if (endMs === null) {
+      return jsonResponse({ error: 'A valid check-out date (YYYY-MM-DD) is required to schedule automatic deposit refund.' }, 400, origin);
+    }
+    if (todayMs !== null && endMs < todayMs) {
+      return jsonResponse({ error: 'Check-out date cannot be in the past.' }, 400, origin);
+    }
+    if (arrival) {
+      const startMs = parseIsoUtc(arrival);
+      if (startMs === null || endMs <= startMs) {
+        return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
+      }
+      nights = Math.round((endMs - startMs) / 86400000);
+      if (nights < 1 || nights > 90) return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
+    } else {
+      nights = 1;
+    }
+  } else {
+    const startMs = parseIsoUtc(arrival);
+    const endMs = parseIsoUtc(departure);
+    if (startMs === null || endMs === null || endMs <= startMs) {
+      return jsonResponse({ error: 'Valid arrival and departure dates are required.' }, 400, origin);
+    }
+    if (todayMs !== null && startMs < todayMs) {
+      return jsonResponse({ error: 'Check-in date cannot be in the past.' }, 400, origin);
+    }
+    nights = Math.round((endMs - startMs) / 86400000);
+    if (nights < 1 || nights > 90) return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
   }
-  const nights = Math.round((endMs - startMs) / 86400000);
-  if (nights < 1 || nights > 90) return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
 
   const guests = Math.max(1, Math.min(20, Math.round(Number(body.guests) || 2)));
   const fundingSource = String(body.fundingSource || 'paypal').toLowerCase() === 'venmo' ? 'venmo' : 'paypal';
