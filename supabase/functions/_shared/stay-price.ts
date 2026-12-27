@@ -22,6 +22,21 @@ export function resolveServerAutoRefundDelayHours(envRaw: string | undefined): n
   return DEFAULT_AUTO_REFUND_DELAY_HOURS;
 }
 
+export async function checkReservationDeposit(
+  supabaseUrl: string, key: string, propertyId: string, reservation: string, fetchImpl: typeof fetch
+): Promise<'paid' | 'open' | 'unknown'> {
+  const query = new URLSearchParams({
+    property_id: 'eq.' + propertyId, lodgify_reservation_id: 'eq.' + reservation,
+    deposit_status: 'in.(collected,inspection_pending,held,retained,refunded_partial)', select: 'id', limit: '1'
+  });
+  const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${query}`, {
+    headers: { apikey: key, Authorization: `Bearer ${key}` }
+  }).catch(() => null);
+  const rows = res?.ok ? await res.json().catch(() => null) : null;
+  if (!Array.isArray(rows)) return 'unknown';
+  return rows.length ? 'paid' : 'open';
+}
+
 export function validateDepositOnlyDates(params: {
   arrival: unknown;
   departure: unknown;

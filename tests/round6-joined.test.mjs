@@ -271,6 +271,24 @@ test('R7-B10 change request ID only after definite PayPal decline', async () => 
   assert.equal(ids[1], ids[2]);
 });
 
+test('R7-B11 paid deposit links stop before creating a card intent or PayPal order', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  for (const handler of [handleCreatePaymentIntent, handlePaypalCreateOrder]) {
+    for (const deposit_status of ['collected', 'inspection_pending', 'held']) {
+      const h = createJoinedHarness();
+      h.db.tables.ovr_security_deposits.push({ property_id: '603326', lodgify_reservation_id: 'RES-R7', deposit_status });
+      const res = await r7Post(handler, h, r7Cart(true));
+      assert.equal(res.status, 409);
+      assert.match((await res.json()).error, /already paid/i);
+      assert.equal(h.stripe.pis.size + h.paypal.orders.size, 0);
+      assert.equal(h.db.tables.ovr_security_deposits.length, 1);
+      h.db.tables.ovr_security_deposits[0].property_id = '603323';
+      assert.equal((await r7Post(handler, h, r7Cart(true))).status, 200);
+    }
+  }
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);

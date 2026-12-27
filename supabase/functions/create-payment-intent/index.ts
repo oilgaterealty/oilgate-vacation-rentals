@@ -1,5 +1,5 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
-import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
@@ -817,6 +817,9 @@ export async function handleCreatePaymentIntent(
     if (!depDates.ok) {
       return jsonResponse({ error: depDates.error, code: depDates.code }, depDates.status, origin);
     }
+    const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
+    if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
+    if (existing === 'unknown') return jsonResponse({ code: 'deposit_lookup_failed', error: 'Unable to check your deposit. Please try again.' }, 503, origin);
     if (depDates.nights !== null) nights = depDates.nights;
     // SECURITY: Never accept arbitrary client depositAmountCents override;
     // always derive refundable security deposit strictly from server DB tiers.

@@ -5,7 +5,7 @@
 // into a signed HMAC custom_id verified before capture in paypal-capture-order.
 
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
-import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
@@ -232,6 +232,9 @@ export async function handlePaypalCreateOrder(
     if (!depDates.ok) {
       return jsonResponse({ error: depDates.error, code: depDates.code }, depDates.status, origin);
     }
+    const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
+    if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
+    if (existing === 'unknown') return jsonResponse({ code: 'deposit_lookup_failed', error: 'Unable to check your deposit. Please try again.' }, 503, origin);
     if (depDates.nights !== null) nights = depDates.nights;
     const tierNights = depDates.arrival ? nights : 1;
     const dep = calcDeposit(tierNights, loadedTiers.tiers, loadedTiers.source);
