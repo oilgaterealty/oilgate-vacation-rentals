@@ -2014,52 +2014,94 @@ export async function mountUniversalCheckout({
             if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
           } catch (_) {}
 
+          const hideAllPaymentMethodsForPending = (message) => {
+            const safeMsg = message || 'We are confirming your payment with PayPal. Please do not pay again.';
+            returnStatusEl.hidden = false;
+            returnStatusEl.className = 'up-status-banner is-info';
+            returnStatusEl.textContent = safeMsg;
+            msgEl.className = 'up-form-msg is-info';
+            msgEl.textContent = safeMsg;
+            setPaymentControlsDisabled(true);
+            const ppSlot = root.querySelector('#up-paypal-btn-slot');
+            const vmSlot = root.querySelector('#up-venmo-btn-slot');
+            const methodGrid = root.querySelector('[data-up-method-grid]');
+            if (ppSlot) ppSlot.hidden = true;
+            if (vmSlot) vmSlot.hidden = true;
+            if (paypalSlotEl) paypalSlotEl.hidden = true;
+            if (stripeArea) stripeArea.hidden = true;
+            if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+            if (expressWrapEl) expressWrapEl.hidden = true;
+            if (methodGrid) methodGrid.hidden = true;
+            if (previewBox) previewBox.hidden = true;
+          };
+
+          const retryDelayRaw = Number(resolvedConfig.paypalCaptureRetryDelayMs);
+          const retryDelayMs = Number.isFinite(retryDelayRaw) && retryDelayRaw >= 0 ? retryDelayRaw : 1500;
+          const maxAttempts = 4; // initial + 3 retries with the SAME orderId
+          const captureBody = JSON.stringify({
+            orderId,
+            propertyId: String(state.propertyId || latestQuote.property?.id || ''),
+            mode: state.checkoutMode || 'stay_with_deposit',
+            arrival: state.arrival || latestQuote.arrival || '',
+            departure: state.departure || latestQuote.departure || '',
+            guests: Number(state.guests || 2),
+            guestName: normalizeGuestName(state.guestName),
+            guestEmail: String(state.guestEmail || '').trim().toLowerCase(),
+            guestPhone: state.guestPhone || '',
+            fundingSource: String(data?.paymentSource || 'paypal').toLowerCase(),
+            oilgateUserId: getCurrentOilgateUserId() || null,
+            lodgifyReservationId: state.lodgifyReservationId || null,
+            referralCode: state.referralCode || null,
+            redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
+            totalCents: Number(latestQuote.totalCents || 0),
+            depositAmountCents: Number(latestQuote.depositAmountCents || 0)
+          });
+
           let captureData = null;
           let captureOk = false;
           let captureErrMsg = '';
-          try {
-            const captureRes = await fetch(captureEndpoint, {
-              method: 'POST',
-              headers: reqHeaders,
-              body: JSON.stringify({
-                orderId,
-                propertyId: String(state.propertyId || latestQuote.property?.id || ''),
-                mode: state.checkoutMode || 'stay_with_deposit',
-                arrival: state.arrival || latestQuote.arrival || '',
-                departure: state.departure || latestQuote.departure || '',
-                guests: Number(state.guests || 2),
-                guestName: normalizeGuestName(state.guestName),
-                guestEmail: String(state.guestEmail || '').trim().toLowerCase(),
-                guestPhone: state.guestPhone || '',
-                fundingSource: String(data?.paymentSource || 'paypal').toLowerCase(),
-                oilgateUserId: getCurrentOilgateUserId() || null,
-                lodgifyReservationId: state.lodgifyReservationId || null,
-                referralCode: state.referralCode || null,
-                redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
-                totalCents: Number(latestQuote.totalCents || 0),
-                depositAmountCents: Number(latestQuote.depositAmountCents || 0)
-              })
-            });
-            captureData = await captureRes.json().catch(() => null);
-            if (captureRes.status === 202 || captureData?.pending || captureData?.status === 'processing') {
-              returnStatusEl.hidden = false;
-              returnStatusEl.className = 'up-status-banner is-info';
-              returnStatusEl.textContent = captureData?.message || 'We are confirming your payment with PayPal. Please do not pay again.';
-              msgEl.className = 'up-form-msg is-info';
-              msgEl.textContent = 'We are confirming your payment with PayPal. Please do not pay again.';
-              const ppSlot = root.querySelector('#up-paypal-btn-slot');
-              const vmSlot = root.querySelector('#up-venmo-btn-slot');
-              if (ppSlot) ppSlot.hidden = true;
-              if (vmSlot) vmSlot.hidden = true;
+          let pendingAfterCapture = false;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            try {
+              const captureRes = await fetch(captureEndpoint, {
+                method: 'POST',
+                headers: reqHeaders,
+                body: captureBody
+              });
+              captureData = await captureRes.json().catch(() => null);
+              if (
+                captureRes.status === 202 ||
+                captureData?.pending ||
+                captureData?.status === 'processing' ||
+                captureRes.status >= 500
+              ) {
+                pendingAfterCapture = true;
+                hideAllPaymentMethodsForPending(captureData?.message || 'We are confirming your payment with PayPal. Please do not pay again.');
+                if (attempt < maxAttempts) {
+                  await new Promise((r) => setTimeout(r, retryDelayMs));
+                  continue;
+                }
+                return;
+              }
+              if (!captureRes.ok || captureData?.ok === false) {
+                if (pendingAfterCapture) {
+                  hideAllPaymentMethodsForPending('We are confirming your payment with PayPal. Please do not pay again.');
+                  return;
+                }
+                captureErrMsg = captureData?.error || `Payment verification failed (HTTP ${captureRes.status}). Please try again.`;
+                break;
+              }
+              captureOk = true;
+              break;
+            } catch (_syncErr) {
+              pendingAfterCapture = true;
+              hideAllPaymentMethodsForPending('We are confirming your payment with PayPal. Please do not pay again.');
+              if (attempt < maxAttempts) {
+                await new Promise((r) => setTimeout(r, retryDelayMs));
+                continue;
+              }
               return;
             }
-            if (!captureRes.ok || captureData?.ok === false) {
-              captureErrMsg = captureData?.error || `Payment verification failed (HTTP ${captureRes.status}). Please try again.`;
-            } else {
-              captureOk = true;
-            }
-          } catch (syncErr) {
-            captureErrMsg = sanitizeUserError(syncErr, 'Unable to verify PayPal / Venmo payment right now. Please try again.');
           }
 
           if (!captureOk) {

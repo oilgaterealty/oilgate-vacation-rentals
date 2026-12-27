@@ -1295,7 +1295,8 @@ test('Finding 13: paid PayPal retry after transient PATCH failure preserves exac
     }),
     { env, now, fetchImpl }
   );
-  assert.equal(r1.status, 500, 'first capture PATCH failure must return 500 for retry');
+  // Round 5A Item 1: post-capture PATCH failure returns 202 (confirming payment, don't pay again) for retry.
+  assert.equal(r1.status, 202, 'first capture PATCH failure must return 202 for retry');
 
   const r2 = await handlePaypalCaptureOrder(
     new Request('https://fake.local/pp-cap', {

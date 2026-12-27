@@ -422,6 +422,20 @@ export async function handlePaypalCaptureOrder(
   let pendingBookingRow: (OvrBookingRow & Record<string, unknown>) | null = null;
   let pendingDepositRow: Record<string, unknown> | null = null;
   const derivedRefs = await derivePaypalRefs(orderId);
+  const returnProcessing202 = (code = 'capture_processing', bookingRefOverride: string | null = null): Response =>
+    jsonResponse(
+      {
+        ok: false,
+        pending: true,
+        orderId,
+        bookingRef: checkoutMode === 'security_deposit_only' ? null : (bookingRefOverride || derivedRefs.bookingRef),
+        status: 'processing',
+        code,
+        message: 'We are confirming your payment with PayPal. Please do not pay again.'
+      },
+      202,
+      origin
+    );
   const opRead = await readOp({ supabaseUrl, dbHeaders, fetchImpl }, `op:paypal:${orderId}`);
   if (!opRead.ok) {
     safeLog('error', { op: 'paypal_capture_read_op', status: opRead.status || 503, code: 'db_unavailable', id: orderId });
@@ -519,37 +533,44 @@ export async function handlePaypalCaptureOrder(
             });
           }
           // Completed retry uses the stored account owner ONLY (Finding 11).
-          await commitLoyaltyAndReferral({
-            supabaseUrl,
-            dbHeaders,
-            bookingRef: String(existingRow.booking_ref || ''),
-            pointsRedeemed: existingPts,
-            oilgateUserId: existingRow.oilgate_user_id ? String(existingRow.oilgate_user_id) : null,
-            guestEmail: existingRow.guest_email || null,
-            referralCode: normalizeReferralCode(existingRow.referral_code) || referralCode,
-            fetchImpl,
-            nowIso
-          });
-          const lodgifySync = await syncPaidBookingToLodgify(
-            supabaseUrl,
-            dbHeaders,
-            existingRow,
-            fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
-            lodgifyApiKey,
-            fetchImpl,
-            { nowMs: now.getTime() }
-          );
-          return jsonResponse({
-            ok: true,
-            alreadyCaptured: true,
-            orderId,
-            status: 'COMPLETED',
-            mode: paypalMode,
-            bookingRef: existingRow.booking_ref || null,
-            totalCents: Number(existingRow.total_cents || 0),
-            depositAmountCents: existingDepCents,
-            lodgifySync
-          }, 200, origin);
+          try {
+            await commitLoyaltyAndReferral({
+              supabaseUrl,
+              dbHeaders,
+              bookingRef: String(existingRow.booking_ref || ''),
+              pointsRedeemed: existingPts,
+              oilgateUserId: existingRow.oilgate_user_id ? String(existingRow.oilgate_user_id) : null,
+              guestEmail: existingRow.guest_email || null,
+              referralCode: normalizeReferralCode(existingRow.referral_code) || referralCode,
+              fetchImpl,
+              nowIso
+            });
+            const lodgifySync = await syncPaidBookingToLodgify(
+              supabaseUrl,
+              dbHeaders,
+              existingRow,
+              fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
+              lodgifyApiKey,
+              fetchImpl,
+              { nowMs: now.getTime() }
+            );
+            return jsonResponse({
+              ok: true,
+              alreadyCaptured: true,
+              orderId,
+              status: 'COMPLETED',
+              mode: paypalMode,
+              bookingRef: existingRow.booking_ref || null,
+              totalCents: Number(existingRow.total_cents || 0),
+              depositAmountCents: existingDepCents,
+              lodgifySync
+            }, 200, origin);
+          } catch (err) {
+            const code = err instanceof SafeOperationError ? err.code : 'capture_save_pending';
+            const status = err instanceof SafeOperationError ? err.status : 503;
+            safeLog('error', { op: 'paypal_capture_already_paid_finalize', status, code, id: orderId });
+            return returnProcessing202('capture_save_pending', existingRow.booking_ref || null);
+          }
         }
         pendingBookingRow = existingRow;
       }
@@ -816,35 +837,41 @@ export async function handlePaypalCaptureOrder(
       reservedPaypalPoints = true;
     }
     if (orderStatus === 'APPROVED') {
-      const capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          'PayPal-Request-Id': `ovr-pp-capture-${orderId}`
-        }
-      });
+      let capRes: Response;
+      try {
+        capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'PayPal-Request-Id': `ovr-pp-capture-${orderId}`
+          }
+        });
+      } catch {
+        // After a capture attempt begins, network errors MUST return 202 so the guest never pays twice (Item 1).
+        safeLog('error', { op: 'paypal_capture', status: 503, code: 'capture_network_error', id: orderId });
+        return returnProcessing202('capture_network_error');
+      }
       if (!capRes.ok) {
         const capErrText = await capRes.text().catch(() => '');
         if (capErrText.includes('ORDER_ALREADY_CAPTURED')) {
-          const refetch = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
-            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
-          });
-          if (refetch.ok) {
-            orderData = await refetch.json().catch(() => orderData);
-            orderStatus = String(orderData?.status || '').toUpperCase();
+          try {
+            const refetch = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+              headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+            });
+            if (refetch.ok) {
+              orderData = await refetch.json().catch(() => orderData);
+              orderStatus = String(orderData?.status || '').toUpperCase();
+            }
+          } catch {
+            safeLog('error', { op: 'paypal_capture_refetch', status: 503, code: 'capture_refetch_failed', id: orderId });
+            return returnProcessing202('capture_processing');
           }
         }
         if (orderStatus !== 'COMPLETED') {
-          if (reservedPaypalPoints && boundOwnerId && capRes.status >= 400 && capRes.status < 500 && !capErrText.includes('ORDER_ALREADY_CAPTURED')) {
-            await releasePointsReservation(
-              { supabaseUrl, dbHeaders, fetchImpl },
-              { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: 'paypal_capture_failed', nowIso }
-            );
-          }
-          safeLog('error', { op: 'paypal_capture', status: capRes.status, code: 'paypal_capture_failed', id: orderId });
-          return jsonResponse(safeErrorPayload('paypal_capture_failed', 'PayPal capture failed. Please try again or contact us before paying again.'), 400, origin);
+          safeLog('error', { op: 'paypal_capture', status: capRes.status, code: 'paypal_capture_pending', id: orderId });
+          return returnProcessing202('capture_processing');
         }
       } else {
         orderData = await capRes.json().catch(() => orderData);
@@ -1012,7 +1039,8 @@ export async function handlePaypalCaptureOrder(
       const status = err instanceof SafeOperationError ? err.status : 500;
       const cid = err instanceof SafeOperationError ? err.correlationId : undefined;
       safeLog('error', { op: 'paypal_capture_save_deposit', status, code, id: cid || orderId });
-      return jsonResponse(safeErrorPayload(code, 'Failed to save security deposit.', cid), status, origin);
+      // Post-capture failure MUST return 202 so the guest is never told to pay again (Item 1).
+      return returnProcessing202('capture_save_pending');
     }
   }
 
@@ -1068,91 +1096,96 @@ export async function handlePaypalCaptureOrder(
     return { ok: false, row: null, alreadyPaid: false, status: 503 };
   };
 
-  if (pendingBookingRow?.id) {
-    // Transition pre-persisted pending row -> paid without overwriting authoritative breakdown (Finding 13).
-    const patchOutcome = await patchPendingBookingToPaid(pendingBookingRow);
-    if (!patchOutcome.ok || !patchOutcome.row) {
-      safeLog('error', { op: 'paypal_capture_patch_booking', status: patchOutcome.status, code: 'db_unavailable', id: orderId });
-      return jsonResponse(safeErrorPayload('booking_persist_failed', 'Failed to finalize booking record.'), patchOutcome.status, origin);
-    }
-    bookingRow = patchOutcome.row;
-    alreadyCaptured = patchOutcome.alreadyPaid;
-  } else {
-    const insertRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
-      method: 'POST',
-      headers: { ...dbHeaders, Prefer: 'return=representation' },
-      body: JSON.stringify({
-        booking_ref: bookingRef,
-        oilgate_user_id: verifiedUserId || (opSummary?.oilgate_user_id ? String(opSummary.oilgate_user_id) : null),
-        property_id: propertyId,
-        unit_name: propMap.name,
-        channel_source: 'direct',
-        lodgify_reservation_id: lodgifyReservationId,
-        checkout_mode: checkoutMode,
-        arrival,
-        departure,
-        check_in: arrival,
-        check_out: departure,
-        nights,
-        guests,
-        guest_name: guestName,
-        guest_email: guestEmail || 'pending@example.invalid',
-        guest_phone: guestPhone,
-        nightly_rate_cents: expectedNightlyCents,
-        lodging_subtotal_cents: expectedSubtotalCents,
-        cleaning_fee_cents: 0,
-        estimated_tax_cents: expectedTaxCents,
-        points_redeemed: pointsRedeemed,
-        points_discount_cents: pointsDiscountCents,
-        referral_code: referralCode,
-        deposit_amount_cents: expectedDepositCents,
-        deposit_cents: expectedDepositCents,
-        deposit_status: expectedDepositCents > 0 ? 'collected' : 'none',
-        deposit_charge_id: `paypal:${captureId}`,
-        auto_refund_at: expectedDepositCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null,
-        total_cents: capturedCents,
-        currency: 'usd',
-        stripe_mode: dbStripeMode,
-        payment_status: 'paid',
-        payment_method_type: fundingSource,
-        paypal_order_id: orderId,
-        agreed_terms_at: nowIso,
-        updated_at: nowIso
-      })
-    });
-    if (!insertRes.ok) {
-      // Handle concurrent duplicate capture or pre-existing pending row cleanly (Item 4).
-      const retryRes = await fetchImpl(
-        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,payment_status,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
-        { headers: dbHeaders }
-      );
-      if (retryRes.ok) {
-        const existingRows = (await retryRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
-        if (Array.isArray(existingRows) && existingRows[0]) {
-          const exRow = existingRows[0];
-          const exStatus = String(exRow.payment_status || '');
-          if (exStatus === 'paid' || exStatus === 'refunded') {
-            bookingRow = exRow;
-            alreadyCaptured = true;
-          } else {
-            const patchOutcome = await patchPendingBookingToPaid(exRow);
-            if (!patchOutcome.ok || !patchOutcome.row) {
-              safeLog('error', { op: 'paypal_capture_patch_conflict_booking', status: patchOutcome.status, code: 'db_unavailable', id: orderId });
-              return jsonResponse(safeErrorPayload('booking_persist_failed', 'Failed to finalize booking record.'), patchOutcome.status, origin);
+  try {
+    if (pendingBookingRow?.id) {
+      // Transition pre-persisted pending row -> paid without overwriting authoritative breakdown (Finding 13).
+      const patchOutcome = await patchPendingBookingToPaid(pendingBookingRow);
+      if (!patchOutcome.ok || !patchOutcome.row) {
+        safeLog('error', { op: 'paypal_capture_patch_booking', status: patchOutcome.status, code: 'db_unavailable', id: orderId });
+        return returnProcessing202('capture_save_pending', bookingRef);
+      }
+      bookingRow = patchOutcome.row;
+      alreadyCaptured = patchOutcome.alreadyPaid;
+    } else {
+      const insertRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
+        method: 'POST',
+        headers: { ...dbHeaders, Prefer: 'return=representation' },
+        body: JSON.stringify({
+          booking_ref: bookingRef,
+          oilgate_user_id: verifiedUserId || (opSummary?.oilgate_user_id ? String(opSummary.oilgate_user_id) : null),
+          property_id: propertyId,
+          unit_name: propMap.name,
+          channel_source: 'direct',
+          lodgify_reservation_id: lodgifyReservationId,
+          checkout_mode: checkoutMode,
+          arrival,
+          departure,
+          check_in: arrival,
+          check_out: departure,
+          nights,
+          guests,
+          guest_name: guestName,
+          guest_email: guestEmail || 'pending@example.invalid',
+          guest_phone: guestPhone,
+          nightly_rate_cents: expectedNightlyCents,
+          lodging_subtotal_cents: expectedSubtotalCents,
+          cleaning_fee_cents: 0,
+          estimated_tax_cents: expectedTaxCents,
+          points_redeemed: pointsRedeemed,
+          points_discount_cents: pointsDiscountCents,
+          referral_code: referralCode,
+          deposit_amount_cents: expectedDepositCents,
+          deposit_cents: expectedDepositCents,
+          deposit_status: expectedDepositCents > 0 ? 'collected' : 'none',
+          deposit_charge_id: `paypal:${captureId}`,
+          auto_refund_at: expectedDepositCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null,
+          total_cents: capturedCents,
+          currency: 'usd',
+          stripe_mode: dbStripeMode,
+          payment_status: 'paid',
+          payment_method_type: fundingSource,
+          paypal_order_id: orderId,
+          agreed_terms_at: nowIso,
+          updated_at: nowIso
+        })
+      });
+      if (!insertRes.ok) {
+        // Handle concurrent duplicate capture or pre-existing pending row cleanly (Item 4).
+        const retryRes = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,payment_status,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
+          { headers: dbHeaders }
+        );
+        if (retryRes.ok) {
+          const existingRows = (await retryRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+          if (Array.isArray(existingRows) && existingRows[0]) {
+            const exRow = existingRows[0];
+            const exStatus = String(exRow.payment_status || '');
+            if (exStatus === 'paid' || exStatus === 'refunded') {
+              bookingRow = exRow;
+              alreadyCaptured = true;
+            } else {
+              const patchOutcome = await patchPendingBookingToPaid(exRow);
+              if (!patchOutcome.ok || !patchOutcome.row) {
+                safeLog('error', { op: 'paypal_capture_patch_conflict_booking', status: patchOutcome.status, code: 'db_unavailable', id: orderId });
+                return returnProcessing202('capture_save_pending', bookingRef);
+              }
+              bookingRow = patchOutcome.row;
+              alreadyCaptured = patchOutcome.alreadyPaid;
             }
-            bookingRow = patchOutcome.row;
-            alreadyCaptured = patchOutcome.alreadyPaid;
           }
         }
+        if (!bookingRow) {
+          safeLog('error', { op: 'paypal_capture_insert_booking', status: insertRes.status, code: 'db_unavailable', id: orderId });
+          return returnProcessing202('capture_save_pending', bookingRef);
+        }
+      } else {
+        const inserted = (await insertRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+        if (Array.isArray(inserted) && inserted[0]) bookingRow = inserted[0];
       }
-      if (!bookingRow) {
-        safeLog('error', { op: 'paypal_capture_insert_booking', status: insertRes.status, code: 'db_unavailable', id: orderId });
-        return jsonResponse(safeErrorPayload('booking_persist_failed', 'Failed to persist booking record.'), 500, origin);
-      }
-    } else {
-      const inserted = (await insertRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
-      if (Array.isArray(inserted) && inserted[0]) bookingRow = inserted[0];
     }
+  } catch {
+    safeLog('error', { op: 'paypal_capture_save_booking', status: 503, code: 'capture_save_pending', id: orderId });
+    return returnProcessing202('capture_save_pending', bookingRef);
   }
 
   if (opRead.ok && opRead.row) {
@@ -1213,20 +1246,26 @@ export async function handlePaypalCaptureOrder(
     const status = err instanceof SafeOperationError ? err.status : 500;
     const cid = err instanceof SafeOperationError ? err.correlationId : undefined;
     safeLog('error', { op: 'paypal_capture_finalize', status, code, id: cid || orderId });
-    return jsonResponse(safeErrorPayload(code, 'Failed to finalize booking side effects.', cid), status, origin);
+    // Post-capture side-effect failure MUST return 202 so the guest is never told to pay again (Item 1).
+    return returnProcessing202('capture_save_pending', bookingRow?.booking_ref || bookingRef);
   }
 
   let lodgifySync: unknown = { action: 'skipped_no_booking_row' };
   if (bookingRow) {
-    lodgifySync = await syncPaidBookingToLodgify(
-      supabaseUrl,
-      dbHeaders,
-      bookingRow,
-      fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
-      lodgifyApiKey,
-      fetchImpl,
-      { nowMs: now.getTime() }
-    );
+    try {
+      lodgifySync = await syncPaidBookingToLodgify(
+        supabaseUrl,
+        dbHeaders,
+        bookingRow,
+        fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
+        lodgifyApiKey,
+        fetchImpl,
+        { nowMs: now.getTime() }
+      );
+    } catch {
+      safeLog('error', { op: 'paypal_capture_lodgify_sync', status: 503, code: 'lodgify_sync_exception', id: orderId });
+      lodgifySync = { action: 'retry_pending' };
+    }
   }
 
   return jsonResponse({
