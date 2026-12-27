@@ -1861,3 +1861,23 @@ test('5B Item 8 (sweep): abandoned card op_points:reserved >24h cancels Stripe P
   assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-CFAIL')?.event_type, 'op_points:reserved');
   assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-FRESH')?.event_type, 'op_points:reserved');
 });
+
+// ============================================================================
+// GROUP E: GitHub Actions Workflow (#2)
+// ============================================================================
+
+test('5B Item 2 (workflow): prints curl response before exiting with curl exit code and sets includeAllOpen on workflow_dispatch', () => {
+  const wfPath = path.join(REPO_ROOT, '.github/workflows/ovr-auto-refund-deposits.yml');
+  const wf = fs.readFileSync(wfPath, 'utf8');
+  assert.match(wf, /set \+e/);
+  assert.match(wf, /CURL_EXIT=\$\?/);
+  assert.match(wf, /set -e/);
+  const echoIdx = wf.indexOf('echo "${RESPONSE}"');
+  const exitIdx = wf.indexOf('exit "${CURL_EXIT}"');
+  assert.ok(echoIdx > 0, 'workflow must print ${RESPONSE}');
+  assert.ok(exitIdx > echoIdx, 'workflow must exit with ${CURL_EXIT} AFTER printing ${RESPONSE}');
+  assert.match(wf, /github\.event_name == 'workflow_dispatch' && 'true' \|\| 'false'/);
+  assert.match(wf, /includeAllOpen/);
+  assert.match(wf, /exit 1/);
+  assert.doesNotMatch(wf, /exit 0/);
+});
