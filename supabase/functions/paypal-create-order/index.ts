@@ -557,7 +557,8 @@ export async function handlePaypalCreateOrder(
             );
           }
           if (
-            !closed && (existingStatus === 'CREATED' || existingStatus === 'APPROVED') &&
+            !closed && (checkoutMode !== 'security_deposit_only' || journal.row) &&
+            (existingStatus === 'CREATED' || existingStatus === 'APPROVED') &&
             exCurr === 'USD' &&
             Number.isInteger(exAmtCents) &&
             exAmtCents === totalCents

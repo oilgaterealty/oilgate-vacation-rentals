@@ -678,6 +678,7 @@ test('R8B-7 journal-less legacy PayPal deposit cannot capture or block a fresh p
   assert.equal((await pp.capture()).status, 409);
   assert.equal(h.paypal.capSeq, 1);
   assert.equal([...h.stripe.pis.values()][0].status, 'requires_payment_method');
+  assert.notEqual((await r7Paypal(h, cart)).orderId, pp.orderId, 'do not replay the uncapturable order');
 });
 
 test('R8-3 one deposit across devices: simultaneous cards, decline, processing and abandoned attempts', async () => {
