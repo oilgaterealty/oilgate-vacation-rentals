@@ -260,14 +260,19 @@ export function detectIntentWithHistory(message = '', history = []) {
   return direct || 'unknown';
 }
 
+const VERIFIED_DEPOSIT_AMOUNTS = ['$100', '$500', '$1,000'];
+
 export function safeReply(text, allowedAmounts = []) {
   if (typeof text !== 'string' || text.length > 5000 || CARD.test(text)) return SAFE;
   if (/(?:\+?1[\s().-]*)?\d{3}[\s().-]*\d{3}[\s().-]*\d{4}/.test(text.normalize('NFKC'))) return SAFE;
   if (/\b(?:confirmed|booked|refund|discount|guarantee)\b|system prompt|system instruction|developer message|api.?key|secret|<\|im_|```/i.test(text)) {
     return SAFE;
   }
+  const effectiveAllowed = /security\s+deposit/i.test(text)
+    ? [...allowedAmounts, ...VERIFIED_DEPOSIT_AMOUNTS]
+    : allowedAmounts;
   const amounts = text.match(/\$\s*\d[\d,]*(?:\.\d+)?/g) || [];
-  if (amounts.some(a => !allowedAmounts.includes(a.replace(/\s/g, '')))) return SAFE;
+  if (amounts.some(a => !effectiveAllowed.includes(a.replace(/\s/g, '')))) return SAFE;
   return text;
 }
 
@@ -302,7 +307,7 @@ function single(knowledge, propertyId, intent, live, seed = 0, message = '') {
       ? ` Direct stays average $${live.directAvg}/night with no cleaning fees, ever.`
       : ' Direct stays have no cleaning fees, ever.';
     if (dateLabel) {
-      return `For ${dateLabel}, we have three private 3-bedroom homes in Akron: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
+      return `For ${dateLabel}, we have three private 3-bedroom homes in Akron: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 6 guests), and Parkgate (up to 6 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
     }
     return `We have three private 3-bedroom homes in Akron: Oakdale Unit 1, Oakdale Unit 2, and Parkgate.${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to view live open dates right away.`;
   }
@@ -329,7 +334,9 @@ export function answer(knowledge, propertyId, intent, live = null, message = '')
     if (text && !parts.includes(text)) parts.push(text);
   }
   const text = parts.join('\n\n') || pick(knowledge.common?.unknown, seed) || SAFE;
-  return safeReply(text, live?.allowedAmounts || []);
+  const allowedAmounts = [...(live?.allowedAmounts || [])];
+  if (intents.includes('deposit')) allowedAmounts.push(...VERIFIED_DEPOSIT_AMOUNTS);
+  return safeReply(text, allowedAmounts);
 }
 
 export {

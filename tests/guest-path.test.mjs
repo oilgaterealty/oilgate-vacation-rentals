@@ -1588,6 +1588,201 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     }
   }
 
+  test('Pepper on oilgate-at-parkgate.html: property routing, 6-guest cap, tiered deposit, focus trap/restore, 720px resize clamp & 44px touch targets', async () => {
+    const page = await openIsolatedPage(cdp, localOrigin, VIEWPORTS[1], networkAudit);
+    const parkgateUrl = `${localOrigin}/oilgate-at-parkgate.html`;
+
+    try {
+      // Seed stale Oakdale Unit 1 stay in sessionStorage on same origin before loading Parkgate
+      await page.navigate(`${localOrigin}/unit-1-at-oilgate-at-oakdale.html`);
+      await page.evaluate(`(() => {
+        sessionStorage.setItem('ovr-pepper-stay-v5', JSON.stringify({
+          checkin: '2026-12-25',
+          checkout: '2026-12-27',
+          nights: 2,
+          guests: 2,
+          unitId: '603326',
+          unitSlug: 'unit-1-at-oilgate-at-oakdale',
+        }));
+      })()`);
+
+      await page.navigate(parkgateUrl);
+      await page.waitForCondition(`Boolean(document.querySelector('.pepper-fab'))`, {
+        description: 'Pepper launcher initialization on oilgate-at-parkgate.html',
+      });
+
+      // 1. Stale unitId from Unit 1 must be cleared on Parkgate load
+      const clearedStay = await page.evaluate(`JSON.parse(sessionStorage.getItem('ovr-pepper-stay-v5') || 'null')`);
+      assert.equal(clearedStay?.unitId ?? null, null, 'Stale unitId from another property page must be cleared');
+
+      // 2. Open Pepper drawer and verify 44px touch targets (including safety popover close button)
+      await page.evaluate(`document.querySelector('.pepper-fab').click()`);
+      await page.waitForCondition(`!document.querySelector('#pepper-drawer').hidden`, {
+        description: 'Pepper drawer open',
+      });
+
+      const touchTargets = await page.evaluate(`(() => {
+        const measure = (sel) => {
+          const r = document.querySelector(sel).getBoundingClientRect();
+          return { width: Math.round(r.width), height: Math.round(r.height) };
+        };
+        const closeRect = measure('.pepper-close');
+        const bookRect = measure('.pepper-book');
+        const safetyBtnRect = measure('.pepper-safety-btn');
+        document.querySelector('.pepper-safety-btn').click();
+        const safetyCloseRect = measure('.pepper-safety-close');
+        return { closeRect, bookRect, safetyBtnRect, safetyCloseRect };
+      })()`);
+
+      for (const [name, rect] of Object.entries(touchTargets)) {
+        assert.ok(rect.width >= 44, `${name} width (${rect.width}px) must be >= 44px`);
+        assert.ok(rect.height >= 44, `${name} height (${rect.height}px) must be >= 44px`);
+      }
+
+      // 3. Safety popover focus move, Tab containment, and Escape focus restoration to .pepper-safety-btn
+      const safetyFocus = await page.evaluate(`(() => {
+        const pop = document.querySelector('#pepper-safety-popover');
+        const closeEl = document.querySelector('.pepper-safety-close');
+        const btnEl = document.querySelector('.pepper-safety-btn');
+        const focusedCloseOnOpen = document.activeElement === closeEl;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        const stayedInsideOnTab = pop.contains(document.activeElement);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        const closedOnEscape = pop.hidden;
+        const restoredToBtn = document.activeElement === btnEl;
+        return { focusedCloseOnOpen, stayedInsideOnTab, closedOnEscape, restoredToBtn };
+      })()`);
+
+      assert.equal(safetyFocus.focusedCloseOnOpen, true, 'Opening safety popover must focus .pepper-safety-close');
+      assert.equal(safetyFocus.stayedInsideOnTab, true, 'Tab must stay trapped inside #pepper-safety-popover');
+      assert.equal(safetyFocus.closedOnEscape, true, 'Escape must close #pepper-safety-popover');
+      assert.equal(safetyFocus.restoredToBtn, true, 'Closing safety popover must restore focus to .pepper-safety-btn');
+
+      // 4. Drawer Tab containment (wrap last -> first and first -> last)
+      const drawerTabTrap = await page.evaluate(`(() => {
+        const clearBtn = document.querySelector('.pepper-clear');
+        const safetyBtn = document.querySelector('.pepper-safety-btn');
+        safetyBtn.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        const wrappedForward = document.activeElement === clearBtn;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+        const wrappedBackward = document.activeElement === safetyBtn;
+        return { wrappedForward, wrappedBackward };
+      })()`);
+      assert.equal(drawerTabTrap.wrappedForward, true, 'Tab on last drawer control must wrap to first control');
+      assert.equal(drawerTabTrap.wrappedBackward, true, 'Shift+Tab on first drawer control must wrap to last control');
+
+      // 5. Ask Pepper to book next weekend for 2 nights -> preserves Parkgate and states 6-guest max
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'Book next weekend for 2 nights';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-reserve-cta').length >= 1`, {
+        description: 'Pepper stay reply CTA for Parkgate',
+      });
+      const parkgateReply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        const last = msgs[msgs.length - 1];
+        const cta = last?.querySelector('.pepper-reserve-cta');
+        return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
+      })()`);
+      assert.ok(parkgateReply.href.includes('unit=oilgate-at-parkgate'), `Parkgate CTA must include unit=oilgate-at-parkgate, got: ${parkgateReply.href}`);
+      assert.ok(parkgateReply.text.includes('Parkgate (up to 6 guests)'), `Parkgate reply must state 6-guest max, got: ${parkgateReply.text}`);
+      assert.equal(/\(up to [57] guests\)/i.test(parkgateReply.text), false, 'Reply must not contain 5-guest or 7-guest limits');
+
+      // 6. Ask Pepper for 7 guests at Oakdale Unit 2 -> caps guests at 6 and normalizes copy
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'Book next weekend for 7 guests at Oakdale Unit 2';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-reserve-cta').length >= 2`, {
+        description: 'Pepper stay reply CTA for Unit 2 guest cap',
+      });
+      const u2Reply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        const last = msgs[msgs.length - 1];
+        const cta = last?.querySelector('.pepper-reserve-cta');
+        return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
+      })()`);
+      assert.ok(u2Reply.href.includes('unit=unit-2-at-oilgate-at-oakdale'), `Unit 2 CTA must target unit-2, got: ${u2Reply.href}`);
+      assert.ok(u2Reply.href.includes('guests=6'), `Unit 2 CTA must cap guests at 6, got: ${u2Reply.href}`);
+      assert.ok(u2Reply.text.includes('Oakdale Unit 2 (up to 6 guests)'), `Unit 2 reply must normalize to 6 guests, got: ${u2Reply.text}`);
+
+      // 7. Ask Pepper about security deposits -> returns tiered refundable schedule without SAFE fallback
+      const countBeforeDeposit = await page.evaluate(`document.querySelectorAll('.pepper-msg--assistant').length`);
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'How does the security deposit work?';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-msg--assistant').length > ${countBeforeDeposit}`, {
+        description: 'Pepper deposit policy reply',
+      });
+      const depositReply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        return msgs[msgs.length - 1]?.querySelector('.pepper-msg-text')?.textContent || '';
+      })()`);
+      assert.ok(depositReply.includes('$100') && depositReply.includes('$500') && depositReply.includes('$1,000'), `Deposit reply must include all 3 tiers, got: ${depositReply}`);
+      assert.equal(depositReply.includes('We never share personal phone numbers'), false, 'Deposit reply must not trigger SAFE fallback');
+
+      // 8. Resize to 720px clears inline drawer dimensions
+      await page.evaluate(`(() => {
+        const d = document.querySelector('#pepper-drawer');
+        d.style.width = '500px';
+        d.style.height = '500px';
+      })()`);
+      await page.send('Emulation.setDeviceMetricsOverride', {
+        width: 720,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await page.waitForCondition(`(() => {
+        const d = document.querySelector('#pepper-drawer');
+        return d.style.width === '' && d.style.height === '';
+      })()`, {
+        description: 'clampDrawerOnResize clearing inline dimensions at 720px',
+      });
+      await page.send('Emulation.setDeviceMetricsOverride', {
+        width: VIEWPORTS[1].width,
+        height: VIEWPORTS[1].height,
+        deviceScaleFactor: VIEWPORTS[1].deviceScaleFactor,
+        mobile: VIEWPORTS[1].mobile,
+      });
+
+      // 9. Escape closes drawer and restores focus to .pepper-fab
+      const drawerEscape = await page.evaluate(`(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        return {
+          hidden: document.querySelector('#pepper-drawer').hidden,
+          focusedFab: document.activeElement === document.querySelector('.pepper-fab'),
+        };
+      })()`);
+      assert.equal(drawerEscape.hidden, true, 'Escape must close #pepper-drawer');
+      assert.equal(drawerEscape.focusedFab, true, 'Closing #pepper-drawer via Escape must restore focus to .pepper-fab');
+
+      // 10. Clicking .pepper-book closes drawer, stays on Parkgate, and focuses on-page #availability check-in
+      await page.evaluate(`document.querySelector('.pepper-fab').click()`);
+      await page.waitForCondition(`!document.querySelector('#pepper-drawer').hidden`, {
+        description: 'Pepper drawer re-opened',
+      });
+      await page.evaluate(`document.querySelector('.pepper-book').click()`);
+      await page.waitForCondition(`document.activeElement === document.querySelector('#availability input[name="arrival"]')`, {
+        description: '.pepper-book focuses on-page #availability arrival input',
+      });
+      const afterBookClick = await page.evaluate(`({
+        pathname: location.pathname,
+        drawerHidden: document.querySelector('#pepper-drawer').hidden,
+      })`);
+      assert.equal(afterBookClick.pathname, '/oilgate-at-parkgate.html', 'Clicking .pepper-book on a property page must not navigate away to /');
+      assert.equal(afterBookClick.drawerHidden, true, 'Clicking .pepper-book must close #pepper-drawer');
+    } finally {
+      await page.close();
+    }
+  });
+
   test('CDP Fetch blocker prevented all external network requests from bypassing local origin', () => {
     assert.deepEqual(
       networkAudit.externalResponsesBypassed,
@@ -2038,4 +2233,46 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
     'Mobile media query must set .promise-exception to 12px solid #ffffff'
   );
 
+});
+
+test('11. Pepper policies, 6-guest availability fallback, 720px resize clamp, and 44px touch targets hold in unit checks', async () => {
+  const core = await import('../v5-preview/assets/pepper-core.js');
+  const knowledge = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-knowledge.json'), 'utf8')
+  );
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+
+  // Deposit policy: tiered refundable schedule, no bare "refund", no "48 hours", passes safeReply & answer()
+  const depositCopy = knowledge.common.deposit;
+  assert.ok(depositCopy.includes('$100') && depositCopy.includes('$500') && depositCopy.includes('$1,000'), 'pepper-knowledge.json deposit must include $100, $500, and $1,000 tiers');
+  assert.equal(/\brefund\b/i.test(depositCopy), false, 'deposit copy must avoid bare word "refund"');
+  assert.equal(/48\s*hours/i.test(depositCopy), false, 'deposit copy must avoid "48 hours"');
+  assert.equal(core.safeReply(depositCopy), depositCopy, 'safeReply must allow verified deposit tier schedule');
+
+  for (const propId of ['603326', '603323', '728474', 'all']) {
+    const depReply = core.answer(knowledge, propId, 'deposit', null, 'How does the security deposit work?');
+    assert.notEqual(depReply, core.SAFE, `deposit answer for ${propId} must not fall back to SAFE`);
+    assert.ok(depReply.includes('$100') && depReply.includes('$500') && depReply.includes('$1,000'));
+  }
+  // safeReply still blocks unverified dollar amounts in non-deposit messages
+  assert.equal(core.safeReply('Special rate $100 tonight', []), core.SAFE);
+
+  // Availability fallback states 6-guest maximum for all three homes
+  const availReply = core.answer(knowledge, '728474', 'availability', null, 'Are you open next weekend?');
+  assert.ok(availReply.includes('Oakdale Unit 1 (up to 6 guests)'), 'availability fallback must state 6 guests for Oakdale Unit 1');
+  assert.ok(availReply.includes('Oakdale Unit 2 (up to 6 guests)'), 'availability fallback must state 6 guests for Oakdale Unit 2');
+  assert.ok(availReply.includes('Parkgate (up to 6 guests)'), 'availability fallback must state 6 guests for Parkgate');
+  assert.equal(/\(up to [57] guests\)/i.test(availReply), false, 'availability fallback must not state 5 or 7 guests');
+
+  // pepper.js resize clamp aligns to 720px and preserves guarded strings
+  assert.ok(pjs.includes('window.innerWidth <= 720'), 'clampDrawerOnResize must align to <= 720px');
+  assert.ok(pjs.includes("getBookingBasePath = () => '/'"), 'pepper.js must preserve getBookingBasePath = () => "/"');
+  assert.ok(pjs.includes('class="pepper-book" href="/#availability"'), 'pepper.js must preserve .pepper-book href="/#availability"');
+
+  // pepper.css enforces >= 44px touch targets
+  for (const sel of ['.pepper-close', '.pepper-book', '.pepper-safety-btn', '.pepper-safety-close']) {
+    const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-width:\\s*44px[^}]*min-height:\\s*44px`, 's');
+    assert.match(pcss, re, `${sel} must declare min-width: 44px and min-height: 44px in pepper.css`);
+  }
 });
