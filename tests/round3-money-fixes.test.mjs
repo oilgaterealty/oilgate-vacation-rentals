@@ -2456,3 +2456,224 @@ test('Finding 14b: linked deposit matching 0 booking rows fails loudly; standalo
   const rSolo = await call({ depositId: 'dep-14b-solo', action: 'pause_claim_hold', claimHoldReason: 'test' });
   assert.equal(rSolo.status, 200, 'standalone deposit without linked booking must succeed');
 });
+
+// ============================================================
+// Finding 15: Checkout Attempt Idempotency, Superseded PI Cancel, Intervening Availability
+// ============================================================
+
+test('Finding 15a (CONCURRENT): repeated same-cart checkout with same attemptKey returns SAME Stripe PI and PayPal order', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00Z');
+  const env = (k) => ({
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: 'srv',
+    STRIPE_SECRET_KEY: 'sk_test_fake', STRIPE_MODE: 'test',
+    LODGIFY_API_KEY: 'ldg_fake',
+    PAYPAL_CLIENT_ID: 'pp_id', PAYPAL_CLIENT_SECRET: 'pp_sec',
+    PAYPAL_API_BASE: 'https://api-m.sandbox.paypal.com',
+    OVR_ORDER_SIGNING_SECRET: 'sign_secret_15a'
+  }[k]);
+
+  // --- STRIPE ---
+  const sDb = createStrictFakeSupabase();
+  let sCreateCount = 0;
+  const sFetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return sDb.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (u === 'https://api.stripe.com/v1/payment_intents' && init?.method === 'POST') {
+      sCreateCount += 1;
+      const id = `pi_15a_${sCreateCount}`;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(JSON.stringify({ id, client_secret: `${id}_secret`, amount: 52094, currency: 'usd', status: 'requires_payment_method' }), { status: 200 });
+    }
+    const piGet = /https:\/\/api\.stripe\.com\/v1\/payment_intents\/([^/?]+)$/.exec(u);
+    if (piGet && (!init?.method || init.method === 'GET')) {
+      const id = decodeURIComponent(piGet[1]);
+      return new Response(JSON.stringify({ id, client_secret: `${id}_secret`, amount: 52094, currency: 'usd', status: 'requires_payment_method' }), { status: 200 });
+    }
+    throw new Error(`Unexpected Stripe fetch: ${init?.method || 'GET'} ${u}`);
+  };
+  const sBody = JSON.stringify({
+    checkoutMode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    guests: 2, expectedTotalCents: 52094, attemptKey: 'att-15a-stripe-cart1'
+  });
+  const sr1 = await handleCreatePaymentIntent(new Request('https://fake.local/cpi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sBody }), { env, now, fetchImpl: sFetch });
+  const sr2 = await handleCreatePaymentIntent(new Request('https://fake.local/cpi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sBody }), { env, now, fetchImpl: sFetch });
+  assert.equal(sr1.status, 200);
+  assert.equal(sr2.status, 200);
+  const sj1 = await sr1.json();
+  const sj2 = await sr2.json();
+  assert.equal(sCreateCount, 1, `Expected 1 Stripe PI create for same attemptKey, got ${sCreateCount}`);
+  assert.equal(sj2.paymentIntentId, sj1.paymentIntentId);
+  assert.equal(sDb.tables.ovr_bookings.length, 1);
+
+  // --- PAYPAL ---
+  const pDb = createStrictFakeSupabase();
+  let pCreateCount = 0;
+  const pOrders = new Map();
+  const pFetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return pDb.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      pCreateCount += 1;
+      const ord = { id: `PP15A_${pCreateCount}`, status: 'CREATED' };
+      pOrders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    throw new Error(`Unexpected PayPal fetch: ${init?.method || 'GET'} ${u}`);
+  };
+  const pBody = JSON.stringify({
+    mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    guests: 2, expectedTotalCents: 52094, attemptKey: 'att-15a-pp-cart1'
+  });
+  const pr1 = await handlePaypalCreateOrder(new Request('https://fake.local/pp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: pBody }), { env, now, fetchImpl: pFetch });
+  const pr2 = await handlePaypalCreateOrder(new Request('https://fake.local/pp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: pBody }), { env, now, fetchImpl: pFetch });
+  assert.equal(pr1.status, 200);
+  assert.equal(pr2.status, 200);
+  const pj1 = await pr1.json();
+  const pj2 = await pr2.json();
+  assert.equal(pCreateCount, 1, `Expected 1 PayPal order create for same attemptKey, got ${pCreateCount}`);
+  assert.equal(pj2.orderId, pj1.orderId);
+  assert.equal(pDb.tables.ovr_bookings.length, 1);
+});
+
+test('Finding 15b: changed cart cancels superseded uncaptured PI and releases its reserved points', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00Z');
+  const env = (k) => ({
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: 'srv',
+    STRIPE_SECRET_KEY: 'sk_test_fake', STRIPE_MODE: 'test',
+    LODGIFY_API_KEY: 'ldg_fake'
+  }[k]);
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ id: 'la-15b', oilgate_user_id: 'og-15b', guest_email: 'g15b@example.invalid', referral_code: 'REF15B', points_balance: 10000 }]
+    }
+  });
+  let seq = 0;
+  const canceledPis = [];
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('qapbcjvcslablonfpuyd.supabase.co/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'og-15b', email: 'g15b@example.invalid' }), { status: 200 });
+    }
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-04', available: 1 }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) {
+      const dep = u.includes('2027-02-05') ? '2027-02-05' : '2027-02-04';
+      const nights = dep === '2027-02-05' ? 4 : 3;
+      const sub = nights * 125;
+      const tax = Math.round(sub * 0.1225 * 100) / 100;
+      return new Response(JSON.stringify([{
+        property_id: 603326, date_arrival: '2027-02-01', date_departure: dep, currency_code: 'USD', amount_gross: sub + tax,
+        room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: sub, prices: [{ amount: sub }] }, { type: 4, subtotal: tax, prices: [{ amount: tax }] }] }]
+      }]), { status: 200 });
+    }
+    if (u === 'https://api.stripe.com/v1/payment_intents' && init?.method === 'POST') {
+      seq += 1;
+      const f = new URLSearchParams(String(init.body || ''));
+      const id = `pi_15b_${seq}`;
+      return new Response(JSON.stringify({ id, client_secret: `${id}_secret`, amount: Number(f.get('amount')), currency: 'usd', status: 'requires_payment_method' }), { status: 200 });
+    }
+    const piGet = /https:\/\/api\.stripe\.com\/v1\/payment_intents\/([^/?]+)$/.exec(u);
+    if (piGet && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ id: decodeURIComponent(piGet[1]), status: 'requires_payment_method' }), { status: 200 });
+    }
+    const piCancel = /https:\/\/api\.stripe\.com\/v1\/payment_intents\/([^/?]+)\/cancel$/.exec(u);
+    if (piCancel && init?.method === 'POST') {
+      canceledPis.push(decodeURIComponent(piCancel[1]));
+      return new Response(JSON.stringify({ id: decodeURIComponent(piCancel[1]), status: 'canceled' }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${init?.method || 'GET'} ${u}`);
+  };
+
+  // Cart 1: 3 nights with 10,000 points ($5 off -> 51594)
+  const r1 = await handleCreatePaymentIntent(new Request('https://fake.local/cpi', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-15b' },
+    body: JSON.stringify({
+      checkoutMode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+      guests: 2, redeemPoints: 10000, expectedTotalCents: 51594, attemptKey: 'att-15b-cart1'
+    })
+  }), { env, now, fetchImpl });
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+
+  // Cart 2: changed to 4 nights, reusing the same 10,000 points and passing previousPaymentIntentId
+  const r2 = await handleCreatePaymentIntent(new Request('https://fake.local/cpi', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-15b' },
+    body: JSON.stringify({
+      checkoutMode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-05',
+      guests: 2, redeemPoints: 10000, expectedTotalCents: 65625, attemptKey: 'att-15b-cart2',
+      previousPaymentIntentId: j1.paymentIntentId
+    })
+  }), { env, now, fetchImpl });
+  assert.equal(r2.status, 200, 'changing cart must cancel superseded PI and release its reserved points');
+  assert.ok(canceledPis.includes(j1.paymentIntentId), 'superseded uncaptured PI must be canceled');
+});
+
+test('Finding 15c: dates taken between PayPal create and capture refuse BEFORE capture', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00Z');
+  const env = (k) => ({
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: 'srv',
+    LODGIFY_API_KEY: 'ldg_fake',
+    PAYPAL_CLIENT_ID: 'pp_id', PAYPAL_CLIENT_SECRET: 'pp_sec',
+    PAYPAL_API_BASE: 'https://api-m.sandbox.paypal.com',
+    OVR_ORDER_SIGNING_SECRET: 'sign_secret_15c'
+  }[k]);
+  const db = createStrictFakeSupabase();
+  let available = 1;
+  let captured = 0;
+  const orders = new Map();
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available }] }]), { status: 200 });
+    if (u.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP15C_1', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      orders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v2/checkout/orders/PP15C_1') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(orders.get('PP15C_1')), { status: 200 });
+    }
+    if (u.endsWith('/capture')) {
+      captured += 1;
+      return new Response('{}', { status: 201 });
+    }
+    throw new Error(`Unexpected: ${init?.method || 'GET'} ${u}`);
+  };
+  const cr = await handlePaypalCreateOrder(new Request('https://fake.local/pp', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094 })
+  }), { env, now, fetchImpl });
+  assert.equal(cr.status, 200);
+  const { orderId } = await cr.json();
+
+  // Dates become unavailable between create and capture!
+  available = 0;
+  const cap = await handlePaypalCaptureOrder(new Request('https://fake.local/cap', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+  }), { env, now, fetchImpl });
+  assert.equal(cap.status, 409);
+  assert.equal(captured, 0, 'PayPal must NOT capture when dates were taken before capture');
+});

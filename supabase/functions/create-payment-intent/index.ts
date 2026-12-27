@@ -2,6 +2,7 @@ import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, clea
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
+import { sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -542,6 +543,76 @@ export async function handleCreatePaymentIntent(
   const requestedPointsRaw = Number(body.redeemPointsAmount ?? body.pointsToRedeem ?? body.redeemPoints);
   const ogUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
 
+  const ptsDbHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json'
+  };
+  const sbCtx = { supabaseUrl, dbHeaders: ptsDbHeaders, fetchImpl };
+  const rawAttemptKey = typeof body.attemptKey === 'string'
+    ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+    : '';
+  const previousPiId = typeof body.previousPaymentIntentId === 'string'
+    ? body.previousPaymentIntentId.trim().slice(0, 120)
+    : '';
+
+  // Safely cancel superseded unpaid PI and release its reserved points BEFORE reading points balance (Finding 15b).
+  if (previousPiId && previousPiId.startsWith('pi_')) {
+    const oldBkRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(previousPiId)}&limit=1`,
+      { headers: ptsDbHeaders }
+    ).catch(() => null);
+    const oldBkRows = oldBkRes?.ok ? ((await oldBkRes.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+    const oldBk = Array.isArray(oldBkRows) ? oldBkRows[0] : null;
+    const ownerMatches = oldBk && (
+      (!oldBk.oilgate_user_id && !ogUser?.id) ||
+      (Boolean(oldBk.oilgate_user_id) && Boolean(ogUser?.id) && String(oldBk.oilgate_user_id) === String(ogUser!.id))
+    );
+    const oldStatus = String(oldBk?.payment_status || '');
+    if (oldBk && ownerMatches && (oldStatus === 'pending_payment' || oldStatus === 'failed')) {
+      const piCheckRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(previousPiId)}`, {
+        headers: { Authorization: `Bearer ${stripeSecret}` }
+      }).catch(() => null);
+      const piCheck = piCheckRes?.ok ? await piCheckRes.json().catch(() => null) : null;
+      const st = String(piCheck?.status || '');
+      const cancelable = st === 'requires_payment_method' || st === 'requires_confirmation' || st === 'requires_action';
+      let canceledOk = st === 'canceled';
+      if (cancelable) {
+        const cancelRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(previousPiId)}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${stripeSecret}` }
+        }).catch(() => null);
+        canceledOk = Boolean(cancelRes?.ok);
+      }
+      if (canceledOk) {
+        await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(previousPiId)}&payment_status=in.(pending_payment,failed)`,
+          {
+            method: 'PATCH',
+            headers: { ...ptsDbHeaders, Prefer: 'return=minimal' },
+            body: JSON.stringify({ payment_status: 'canceled', updated_at: now.toISOString() })
+          }
+        ).catch(() => null);
+        await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(previousPiId)}&deposit_status=eq.pending`,
+          {
+            method: 'PATCH',
+            headers: { ...ptsDbHeaders, Prefer: 'return=minimal' },
+            body: JSON.stringify({ deposit_status: 'failed', updated_at: now.toISOString() })
+          }
+        ).catch(() => null);
+        if (oldBk.booking_ref && oldBk.oilgate_user_id) {
+          await releasePointsReservation(sbCtx, {
+            bookingRef: String(oldBk.booking_ref),
+            oilgateUserId: String(oldBk.oilgate_user_id),
+            reason: 'cart_changed_superseded',
+            nowIso: now.toISOString()
+          });
+        }
+      }
+    }
+  }
+
   let pointsRedeemed = 0;
   let pointsDiscountCents = 0;
   let verifiedPointsBalance = 0;
@@ -654,7 +725,73 @@ export async function handleCreatePaymentIntent(
   });
 
   const dateTag = arrival ? arrival.replace(/-/g, '') : now.toISOString().slice(0, 10).replace(/-/g, '');
-  const randomSuffix = crypto.randomUUID().slice(0, 6).toUpperCase();
+  let attemptHash = '';
+  let attemptOpKey: string | null = null;
+  if (rawAttemptKey) {
+    attemptHash = (await sha256Hex([
+      'stripe', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
+      guests, totalCents, depositAmountCents, pointsRedeemed, ogUser?.id || ''
+    ].join('|'))).slice(0, 24);
+    attemptOpKey = `op:checkout:stripe:${attemptHash}`;
+    const claim = await tryClaimOp(sbCtx, {
+      key: attemptOpKey,
+      state: 'op_checkout:creating',
+      summary: {
+        provider: 'stripe',
+        attempt_hash: attemptHash,
+        checkout_mode: checkoutMode,
+        property_id: propertyId,
+        total_cents: totalCents,
+        deposit_amount_cents: depositAmountCents,
+        points_redeemed: pointsRedeemed,
+        oilgate_user_id: ogUser?.id || null
+      },
+      nowIso: now.toISOString()
+    });
+    if (claim.error) {
+      return jsonResponse(safeErrorPayload('checkout_journal_unavailable', 'Unable to initialize payment. Please try again.'), 503, origin);
+    }
+    if (!claim.claimed && claim.row) {
+      if (claim.row.event_type === 'op_checkout:ready' && claim.row.payment_intent_id) {
+        const savedPiId = String(claim.row.payment_intent_id);
+        const getRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(savedPiId)}`, {
+          headers: { Authorization: `Bearer ${stripeSecret}` }
+        }).catch(() => null);
+        const savedPi = getRes?.ok ? await getRes.json().catch(() => null) : null;
+        if (savedPi?.client_secret && ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(String(savedPi.status || ''))) {
+          const sum = claim.row.payload_summary || {};
+          return jsonResponse({
+            clientSecret: savedPi.client_secret,
+            paymentIntentId: savedPi.id || savedPiId,
+            bookingRef: (sum.booking_ref as string | null) ?? null,
+            depositRef: (sum.deposit_ref as string | null) ?? null,
+            checkoutMode,
+            captureMethod: 'automatic',
+            channelSource,
+            lodgifyReservationId: lodgifyReservationId || null,
+            checkinDate: arrival || null,
+            checkoutDate: departure || null,
+            autoRefundAt: depositAmountCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null,
+            autoRefundDelayHours: depositAmountCents > 0 ? autoRefundDelayHours : null,
+            mode: stripeMode,
+            stripeCustomerId: customerId,
+            customerSessionClientSecret,
+            saveCardEnabled: Boolean(saveCard && customerId),
+            referralCode,
+            pointsRedeemed,
+            pointsDiscountCents,
+            quote: authoritativeQuote,
+            replayed: true
+          }, 200, origin);
+        }
+      }
+      if (claim.row.event_type === 'op_checkout:creating') {
+        return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
+      }
+    }
+  }
+
+  const randomSuffix = attemptHash ? attemptHash.slice(0, 6).toUpperCase() : crypto.randomUUID().slice(0, 6).toUpperCase();
   const bookingRef = checkoutMode === 'security_deposit_only'
     ? null
     : `OVR-${propertyId}-${dateTag}-${randomSuffix}`;
@@ -719,15 +856,12 @@ export async function handleCreatePaymentIntent(
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr4-${bookingRef || depositRef || 'dep'}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
+  const idempotencyKey = attemptHash
+    ? `ovr4-att-${attemptHash}`
+    : `ovr4-${bookingRef || depositRef || 'dep'}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
 
   // Atomically reserve loyalty points BEFORE creating Stripe PI (Finding 10).
   // Two unpaid checkouts can never both spend the same balance.
-  const ptsDbHeaders = {
-    apikey: serviceRoleKey,
-    Authorization: `Bearer ${serviceRoleKey}`,
-    'Content-Type': 'application/json'
-  };
   let reservedPoints = false;
   if (pointsRedeemed > 0 && bookingRef && ogUser?.id) {
     const rsv = await reservePoints(
@@ -773,6 +907,15 @@ export async function handleCreatePaymentIntent(
   const stripeJson = await stripeRes.json().catch(() => null);
   if (!stripeRes.ok || !stripeJson?.client_secret) {
     await releaseReservedPointsIfAny('stripe_create_failed');
+    if (attemptOpKey) {
+      await transitionOp(sbCtx, {
+        key: attemptOpKey,
+        fromStates: ['op_checkout:creating'],
+        toState: 'op_checkout:failed',
+        summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: 'stripe_pi_create_failed' },
+        nowIso: now.toISOString()
+      });
+    }
     safeLog('error', { op: 'stripe_pi_create', status: stripeRes.status, code: 'stripe_pi_create_failed' });
     return jsonResponse(
       safeErrorPayload('stripe_pi_create_failed', 'Unable to initialize payment. Please try again.'),
@@ -783,6 +926,15 @@ export async function handleCreatePaymentIntent(
 
   const cancelStripeIntentBestEffort = async (piId: string) => {
     await releaseReservedPointsIfAny('db_persist_failed');
+    if (attemptOpKey) {
+      await transitionOp(sbCtx, {
+        key: attemptOpKey,
+        fromStates: ['op_checkout:creating'],
+        toState: 'op_checkout:failed',
+        summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: 'db_persist_failed' },
+        nowIso: now.toISOString()
+      });
+    }
     await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}/cancel`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${stripeSecret}` }
@@ -932,6 +1084,29 @@ export async function handleCreatePaymentIntent(
         return jsonResponse(safeErrorPayload('deposit_persist_failed', 'Unable to initialize your deposit. No payment was taken.'), 503, origin);
       }
     }
+  }
+
+  if (attemptOpKey) {
+    await transitionOp(sbCtx, {
+      key: attemptOpKey,
+      fromStates: ['op_checkout:creating'],
+      toState: 'op_checkout:ready',
+      paymentIntentId: String(stripeJson.id),
+      summary: {
+        provider: 'stripe',
+        attempt_hash: attemptHash,
+        payment_intent_id: String(stripeJson.id),
+        booking_ref: bookingRef,
+        deposit_ref: depositRef,
+        checkout_mode: checkoutMode,
+        property_id: propertyId,
+        total_cents: totalCents,
+        deposit_amount_cents: depositAmountCents,
+        points_redeemed: pointsRedeemed,
+        oilgate_user_id: ogUser?.id || null
+      },
+      nowIso: now.toISOString()
+    });
   }
 
   return jsonResponse({

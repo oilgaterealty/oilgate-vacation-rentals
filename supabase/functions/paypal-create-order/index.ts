@@ -8,7 +8,7 @@ import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
-import { tryClaimOp } from '../_shared/op-journal.ts';
+import { sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -395,20 +395,88 @@ export async function handlePaypalCreateOrder(
     signingSecret
   );
 
+  const rawAttemptKey = typeof body.attemptKey === 'string'
+    ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+    : '';
+  const dbHeadersPre = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json'
+  };
+  const sbCtxPre = { supabaseUrl, dbHeaders: dbHeadersPre, fetchImpl };
+  let attemptHash = '';
+  let attemptOpKey: string | null = null;
+  if (rawAttemptKey) {
+    attemptHash = (await sha256Hex([
+      'paypal', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
+      guests, totalCents, depositAmountCents, pointsRedeemed, verifiedOgUserId || ''
+    ].join('|'))).slice(0, 24);
+    attemptOpKey = `op:checkout:paypal:${attemptHash}`;
+    const attClaim = await tryClaimOp(sbCtxPre, {
+      key: attemptOpKey,
+      state: 'op_checkout:creating',
+      summary: {
+        provider: 'paypal',
+        attempt_hash: attemptHash,
+        checkout_mode: checkoutMode,
+        property_id: propertyId,
+        total_cents: totalCents,
+        deposit_amount_cents: depositAmountCents,
+        points_redeemed: pointsRedeemed,
+        oilgate_user_id: verifiedOgUserId
+      },
+      nowIso: now.toISOString()
+    });
+    if (attClaim.error) {
+      return jsonResponse(safeErrorPayload('checkout_journal_unavailable', 'Unable to initialize PayPal order. Please try again.'), 503, origin);
+    }
+    if (!attClaim.claimed && attClaim.row) {
+      if (attClaim.row.event_type === 'op_checkout:ready' && attClaim.row.payload_summary?.order_id) {
+        const sum = attClaim.row.payload_summary;
+        return jsonResponse(
+          {
+            ok: true,
+            orderId: String(sum.order_id),
+            bookingRef: (sum.booking_ref as string | null) ?? null,
+            depositRef: (sum.deposit_ref as string | null) ?? null,
+            status: 'CREATED',
+            mode: paypalMode,
+            quote: authoritativeQuote,
+            replayed: true
+          },
+          200,
+          origin
+        );
+      }
+      if (attClaim.row.event_type === 'op_checkout:creating') {
+        return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
+      }
+    }
+  }
+
   const token = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
-  if (!token) return jsonResponse({ error: 'Failed to authenticate with PayPal API.' }, 502, origin);
+  if (!token) {
+    if (attemptOpKey) {
+      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'paypal_auth_failed' }, nowIso: now.toISOString() });
+    }
+    return jsonResponse({ error: 'Failed to authenticate with PayPal API.' }, 502, origin);
+  }
 
   const description = checkoutMode === 'security_deposit_only'
     ? `Refundable security deposit - ${propMap.name} (${lodgifyReservationId})`
     : `${propMap.name} (${arrival} to ${departure}, ${guests} guests)`;
 
+  const orderHeaders: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  };
+  if (attemptHash) {
+    orderHeaders['PayPal-Request-Id'] = `ovr-pp-att-${attemptHash}`;
+  }
   const orderRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders`, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json'
-    },
+    headers: orderHeaders,
     body: JSON.stringify({
       intent: 'CAPTURE',
       purchase_units: [
@@ -425,6 +493,9 @@ export async function handlePaypalCreateOrder(
   });
 
   if (!orderRes.ok) {
+    if (attemptOpKey) {
+      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'paypal_order_create_failed' }, nowIso: now.toISOString() });
+    }
     safeLog('error', { op: 'paypal_create_order', status: orderRes.status, code: 'paypal_order_create_failed' });
     return jsonResponse(safeErrorPayload('paypal_order_create_failed', 'Unable to create PayPal order. Please try again.'), 502, origin);
   }
@@ -599,6 +670,29 @@ export async function handlePaypalCreateOrder(
       safeLog('error', { op: 'paypal_persist_pending_deposit', status: dRes?.status || 503, code: 'db_unavailable', id: orderId });
       return jsonResponse(safeErrorPayload('deposit_persist_failed', 'Unable to initialize your deposit. No payment was taken.'), 503, origin);
     }
+  }
+
+  if (attemptOpKey) {
+    await transitionOp(sbCtxPre, {
+      key: attemptOpKey,
+      fromStates: ['op_checkout:creating'],
+      toState: 'op_checkout:ready',
+      paymentIntentId: `paypal-order:${orderId}`,
+      summary: {
+        provider: 'paypal',
+        attempt_hash: attemptHash,
+        order_id: orderId,
+        booking_ref: checkoutMode === 'security_deposit_only' ? null : bookingRef,
+        deposit_ref: depositAmountCents > 0 ? depositRef : null,
+        checkout_mode: checkoutMode,
+        property_id: propertyId,
+        total_cents: totalCents,
+        deposit_amount_cents: depositAmountCents,
+        points_redeemed: pointsRedeemed,
+        oilgate_user_id: verifiedOgUserId
+      },
+      nowIso
+    });
   }
 
   return jsonResponse(

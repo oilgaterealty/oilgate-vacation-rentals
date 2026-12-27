@@ -371,6 +371,53 @@ export async function mountUniversalCheckout({
   }
 
   const OVR_REFERRAL_KEY = 'ovr_referral_code';
+  const OVR_ATTEMPT_KEY = 'ovr_checkout_attempt_v1';
+  let memoryCheckoutAttempt = null;
+  const readCheckoutAttempt = () => {
+    try {
+      const raw = window.localStorage?.getItem(OVR_ATTEMPT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (_) {}
+    return memoryCheckoutAttempt;
+  };
+  const writeCheckoutAttempt = (rec) => {
+    memoryCheckoutAttempt = rec;
+    try {
+      if (rec) window.localStorage?.setItem(OVR_ATTEMPT_KEY, JSON.stringify(rec));
+      else window.localStorage?.removeItem(OVR_ATTEMPT_KEY);
+    } catch (_) {}
+  };
+  const getOrUpdateCheckoutAttempt = (cartSig) => {
+    const prev = readCheckoutAttempt();
+    if (prev && prev.cartSig === cartSig && prev.attemptKey) {
+      return { attemptKey: prev.attemptKey, previousPaymentIntentId: prev.previousPaymentIntentId || '' };
+    }
+    const rnd = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    const next = {
+      cartSig,
+      attemptKey: `att-${rnd}`,
+      paymentIntentId: '',
+      previousPaymentIntentId: (prev && prev.paymentIntentId) ? String(prev.paymentIntentId) : ''
+    };
+    writeCheckoutAttempt(next);
+    return { attemptKey: next.attemptKey, previousPaymentIntentId: next.previousPaymentIntentId };
+  };
+  const rememberCheckoutPaymentIntent = (cartSig, paymentIntentId) => {
+    if (!paymentIntentId) return;
+    const prev = readCheckoutAttempt() || { cartSig, attemptKey: '' };
+    writeCheckoutAttempt({
+      ...prev,
+      cartSig,
+      paymentIntentId: String(paymentIntentId),
+      previousPaymentIntentId: ''
+    });
+  };
+  const clearCheckoutAttempt = () => writeCheckoutAttempt(null);
   const sanitizeRef = (raw) => String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
   try {
     const fromUrl = sanitizeRef(urlMode.referralCode || urlParams.get('ref') || urlParams.get('referral') || '');
@@ -1651,6 +1698,23 @@ export async function mountUniversalCheckout({
         expectedTotalCents: isDepositOnly ? quote.depositAmountCents : quote.totalCents,
         expectedStayTotalCents: isDepositOnly ? null : quote.stayTotalCents
       });
+      const stripeCartSig = [
+        'stripe',
+        state.checkoutMode || 'stay_with_deposit',
+        state.propertyId || '',
+        state.arrival || '',
+        state.departure || '',
+        Number(state.guests || 2),
+        Number(isDepositOnly ? quote.depositAmountCents : quote.totalCents),
+        Number(quote.depositAmountCents || 0),
+        Number(state.redeemRewards ? state.redeemPoints : 0),
+        state.lodgifyReservationId || ''
+      ].join('|');
+      const stripeAttempt = getOrUpdateCheckoutAttempt(stripeCartSig);
+      payload.attemptKey = stripeAttempt.attemptKey;
+      if (stripeAttempt.previousPaymentIntentId) {
+        payload.previousPaymentIntentId = stripeAttempt.previousPaymentIntentId;
+      }
 
       let authToken = null;
       try { authToken = await window.OilgateAccount?.getToken?.(); } catch (_) {}
@@ -1682,6 +1746,9 @@ export async function mountUniversalCheckout({
       }
       if (!response.ok || !data.clientSecret) {
         throw new Error(data.error || PRICE_UNAVAILABLE_MESSAGE);
+      }
+      if (data.paymentIntentId) {
+        rememberCheckoutPaymentIntent(stripeCartSig, data.paymentIntentId);
       }
 
       try { state.paymentElement?.unmount?.(); } catch (_) {}
@@ -1863,6 +1930,21 @@ export async function mountUniversalCheckout({
             const authToken = await window.OilgateAccount?.getToken?.();
             if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
           } catch (_) {}
+          const ppExpected = isDepositOnly ? Number(latestQuote.depositAmountCents || 0) : Number(latestQuote.totalCents || 0);
+          const ppRedeem = state.redeemRewards ? Number(state.redeemPoints || 0) : 0;
+          const ppCartSig = [
+            'paypal',
+            state.checkoutMode || 'stay_with_deposit',
+            String(state.propertyId || latestQuote.property?.id || ''),
+            state.arrival || latestQuote.arrival || '',
+            state.departure || latestQuote.departure || '',
+            Number(state.guests || 2),
+            ppExpected,
+            Number(latestQuote.depositAmountCents || 0),
+            ppRedeem,
+            state.lodgifyReservationId || ''
+          ].join('|');
+          const ppAttempt = getOrUpdateCheckoutAttempt(ppCartSig);
           const orderRes = await fetch(createEndpoint, {
             method: 'POST',
             headers: reqHeaders,
@@ -1874,8 +1956,9 @@ export async function mountUniversalCheckout({
               guests: Number(state.guests || 2),
               channelSource: state.channelSource || 'direct',
               lodgifyReservationId: state.lodgifyReservationId || null,
-              redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
-              expectedTotalCents: isDepositOnly ? Number(latestQuote.depositAmountCents || 0) : Number(latestQuote.totalCents || 0)
+              redeemPoints: ppRedeem,
+              expectedTotalCents: ppExpected,
+              attemptKey: ppAttempt.attemptKey
             })
           });
           const orderData = await orderRes.json().catch(() => null);
@@ -1977,6 +2060,7 @@ export async function mountUniversalCheckout({
             : `Payment and refundable security deposit received via PayPal/Venmo (${finalOrderId}). Check your email for arrival details.`;
           msgEl.className = 'up-form-msg is-success';
           msgEl.textContent = 'Payment captured cleanly.';
+          clearCheckoutAttempt();
           savePendingBookingContext(bookingRef);
           triggerDiditVerification({
             bookingRef,
