@@ -1,10 +1,14 @@
 ﻿// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture:
-// 1. Idempotency check FIRST (already-captured orders never capture or book twice).
-// 2. Reads PayPal order BEFORE capture and verifies USD currency, HMAC-signed custom_id
-//    binding (mode, property, dates, guests, total, deposit, points, reservation ID),
-//    live Lodgify availability, and live Lodgify /v2/quote total BEFORE calling /capture.
-// 3. No hardcoded nightly rates anywhere.
+// 1. Idempotency check FIRST (checks ovr_security_deposits for deposit-only, ovr_bookings for stays).
+// 2. Reads PayPal order BEFORE past-date/Lodgify checks so already-COMPLETED orders
+//    finish cleanly from HMAC-signed custom_id values even if price/dates changed after capture.
+// 3. Before capture (non-COMPLETED), verifies USD currency, HMAC-signed custom_id binding,
+//    live Lodgify availability, and live Lodgify /v2/quote total, then sends a fixed
+//    PayPal-Request-Id per order on POST /capture.
+// 4. Deposit-only orders save ONLY ovr_security_deposits (never ovr_bookings).
+// 5. Stay orders save points_redeemed/points_discount_cents, deduct points once per booking,
+//    record referrals with live columns, and save valid ovr_security_deposits with `paypal:<captureId>`.
 
 import {
   LODGIFY_ROOM_TYPES,
@@ -21,18 +25,15 @@ import { verifyOrderBinding } from '../_shared/paypal-binding.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
-  'https://www.oilgaterealty.com',
-  'https://oilgaterealty.com',
   'https://oilgaterealty.github.io',
   'http://127.0.0.1:4173',
   'http://localhost:4173',
   'http://127.0.0.1:3000',
-  'http://localhost:3000',
-  'http://localhost:8080',
-  'http://127.0.0.1:8080'
+  'http://localhost:3000'
 ]);
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
+const POINTS_PER_DOLLAR_REDEEM = 2000;
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 
@@ -65,6 +66,19 @@ function jsonResponse(payload: unknown, status: number, origin: string | null): 
     status,
     headers: { ...corsHeaders(origin), 'Content-Type': 'application/json' }
   });
+}
+
+function normalizeReferralCode(raw: unknown): string | null {
+  const clean = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
+  return clean.length >= 3 ? clean : null;
+}
+
+async function assertDbOk(res: Response, label: string): Promise<Response> {
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    throw new Error(`DB write failed [${label}] HTTP ${res.status}: ${t.slice(0, 200)}`);
+  }
+  return res;
 }
 
 async function verifyOilgateUser(authHeader: string | null, fetchImpl: typeof fetch): Promise<{ id: string; email: string } | null> {
@@ -152,6 +166,176 @@ async function getPayPalAccessToken(
   return data?.access_token ? String(data.access_token) : null;
 }
 
+async function commitLoyaltyAndReferral(opts: {
+  supabaseUrl: string;
+  dbHeaders: Record<string, string>;
+  bookingRef: string;
+  pointsRedeemed: number;
+  oilgateUserId: string | null;
+  guestEmail: string | null;
+  referralCode: string | null;
+  fetchImpl: typeof fetch;
+  nowIso: string;
+}): Promise<void> {
+  const { supabaseUrl, dbHeaders, bookingRef, pointsRedeemed, oilgateUserId, guestEmail, referralCode, fetchImpl, nowIso } = opts;
+
+  if (pointsRedeemed > 0 && bookingRef) {
+    const existingRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&entry_type=eq.redemption&limit=1`,
+      { headers: dbHeaders }
+    );
+    await assertDbOk(existingRes, 'check_existing_redemption');
+    const existingRows = (await existingRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    if (!existingRows.length) {
+      const acctFilter = oilgateUserId
+        ? `oilgate_user_id=eq.${encodeURIComponent(oilgateUserId)}`
+        : (guestEmail ? `guest_email=eq.${encodeURIComponent(guestEmail)}` : '');
+      if (acctFilter) {
+        const acctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?${acctFilter}&limit=1`, { headers: dbHeaders });
+        await assertDbOk(acctRes, 'fetch_loyalty_account');
+        const accts = (await acctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const acct = accts[0];
+        if (acct && acct.id && acct.oilgate_user_id) {
+          const curBal = Number(acct.points_balance || 0);
+          const actualDeduct = Math.min(curBal, pointsRedeemed);
+          if (actualDeduct > 0) {
+            const dollarVal = (actualDeduct / POINTS_PER_DOLLAR_REDEEM).toFixed(2);
+            const usdValueCents = -Math.round((actualDeduct / POINTS_PER_DOLLAR_REDEEM) * 100);
+            const ledgerRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
+              method: 'POST',
+              headers: { ...dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({
+                oilgate_user_id: String(oilgateUserId || acct.oilgate_user_id),
+                booking_ref: bookingRef,
+                entry_type: 'redemption',
+                points_delta: -actualDeduct,
+                usd_value_cents: usdValueCents,
+                status: 'redeemed',
+                note: `Redeemed ${actualDeduct} pts (-$${dollarVal}) on booking ${bookingRef}`
+              })
+            });
+            await assertDbOk(ledgerRes, 'insert_loyalty_redemption_ledger');
+
+            const newBal = Math.max(0, curBal - actualDeduct);
+            const patchAcctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
+              method: 'PATCH',
+              headers: { ...dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ points_balance: newBal, updated_at: nowIso })
+            });
+            await assertDbOk(patchAcctRes, 'deduct_loyalty_account_balance');
+          }
+        }
+      }
+    }
+  }
+
+  if (referralCode && bookingRef) {
+    const refCheckRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_referrals?booking_ref=eq.${encodeURIComponent(bookingRef)}&limit=1`,
+      { headers: dbHeaders }
+    );
+    await assertDbOk(refCheckRes, 'check_existing_referral');
+    const refRows = (await refCheckRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    if (refRows.length > 0) {
+      const patchRefRes = await fetchImpl(
+        `${supabaseUrl}/rest/v1/ovr_referrals?id=eq.${encodeURIComponent(String(refRows[0].id))}`,
+        {
+          method: 'PATCH',
+          headers: { ...dbHeaders, Prefer: 'return=minimal' },
+          body: JSON.stringify({ status: 'booked' })
+        }
+      );
+      await assertDbOk(patchRefRes, 'confirm_referral_booked');
+    } else {
+      const ownerAcctRes = await fetchImpl(
+        `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(referralCode)}&limit=1`,
+        { headers: dbHeaders }
+      );
+      if (ownerAcctRes.ok) {
+        const owners = (await ownerAcctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const owner = owners[0];
+        if (owner && owner.oilgate_user_id) {
+          const insRefRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_referrals`, {
+            method: 'POST',
+            headers: { ...dbHeaders, Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              referrer_user_id: String(owner.oilgate_user_id),
+              referral_code: referralCode,
+              referred_email: guestEmail || null,
+              booking_ref: bookingRef,
+              status: 'booked',
+              reward_points: 50000
+            })
+          });
+          await assertDbOk(insRefRes, 'insert_referral_booked');
+        }
+      }
+    }
+  }
+}
+
+async function upsertDepositRow(opts: {
+  supabaseUrl: string;
+  dbHeaders: Record<string, string>;
+  depositRef: string;
+  bookingId: string | null;
+  bookingRef: string | null;
+  propertyId: string;
+  channelSource: string;
+  lodgifyReservationId: string | null;
+  arrival: string;
+  departure: string;
+  guestName: string;
+  guestEmail: string;
+  guestPhone: string | null;
+  depositAmountCents: number;
+  dbStripeMode: 'test' | 'live';
+  orderId: string;
+  captureId: string | null;
+  nowIso: string;
+  fetchImpl: typeof fetch;
+}): Promise<boolean> {
+  const {
+    supabaseUrl, dbHeaders, depositRef, bookingId, bookingRef, propertyId, channelSource,
+    lodgifyReservationId, arrival, departure, guestName, guestEmail, guestPhone,
+    depositAmountCents, dbStripeMode, orderId, captureId, nowIso, fetchImpl
+  } = opts;
+  const orderKey = `paypal-order:${orderId}`;
+  const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
+    method: 'POST',
+    headers: { ...dbHeaders, Prefer: 'return=representation,resolution=ignore-duplicates' },
+    body: JSON.stringify({
+      deposit_ref: depositRef,
+      booking_id: bookingId,
+      booking_ref: bookingRef,
+      property_id: propertyId,
+      channel_source: channelSource,
+      lodgify_reservation_id: lodgifyReservationId,
+      arrival: arrival || null,
+      departure,
+      checkin_date: arrival || null,
+      checkout_date: departure,
+      auto_refund_at: computeAutoRefundAt(departure),
+      claim_hold: false,
+      guest_name: guestName,
+      guest_email: guestEmail || 'pending@example.invalid',
+      guest_phone: guestPhone,
+      deposit_amount_cents: depositAmountCents,
+      refunded_amount_cents: 0,
+      currency: 'usd',
+      capture_method: 'automatic',
+      stripe_mode: dbStripeMode,
+      deposit_status: 'collected',
+      deposit_payment_intent_id: orderKey,
+      deposit_charge_id: captureId ? `paypal:${captureId}` : null,
+      updated_at: nowIso
+    })
+  });
+  await assertDbOk(res, 'insert_ovr_security_deposits');
+  const inserted = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
+  return Array.isArray(inserted) && inserted.length > 0;
+}
+
 export interface PaypalCaptureOrderDeps {
   fetchImpl?: typeof fetch;
   env?: (key: string) => string | undefined;
@@ -192,31 +376,10 @@ export async function handlePaypalCaptureOrder(
   const fundingSource = String(body.fundingSource || 'paypal').toLowerCase() === 'venmo' ? 'venmo' : 'paypal';
   const lodgifyReservationId = String(body.lodgifyReservationId || '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 80) || null;
   const channelSourceRaw = String(body.channelSource || (checkoutMode === 'security_deposit_only' ? 'lodgify' : 'direct')).trim().toLowerCase();
-
-  let nights = 0;
-  let guests = Number(body.guests ?? 2);
-  if (checkoutMode === 'security_deposit_only') {
-    if (!lodgifyReservationId) {
-      return jsonResponse({ error: 'Lodgify reservation ID is required for standalone security deposits.' }, 400, origin);
-    }
-    const endMs = parseIsoUtc(departure);
-    if (!endMs) return jsonResponse({ error: 'Valid departure date is required.' }, 400, origin);
-    if (arrival) {
-      const startMs = parseIsoUtc(arrival);
-      if (!startMs || endMs <= startMs) {
-        return jsonResponse({ error: 'Valid arrival and departure dates are required.' }, 400, origin);
-      }
-      nights = Math.round((endMs - startMs) / 86400000);
-    }
-    guests = 0;
-  } else {
-    const valid = validateStayParams({ propertyId, arrival, departure, guests, now });
-    if (!valid.ok) {
-      return jsonResponse({ error: valid.error, code: valid.code }, valid.status, origin);
-    }
-    nights = valid.nights;
-    guests = valid.guests;
-  }
+  const channelSource = checkoutMode === 'security_deposit_only'
+    ? (['airbnb', 'vrbo', 'booking_com', 'lodgify'].includes(channelSourceRaw) ? channelSourceRaw : 'lodgify')
+    : 'direct';
+  const referralCode = normalizeReferralCode(body.referralCode ?? body.referral_code);
 
   // Verify Oilgate ID JWT if client passes oilgateUserId (never trust unverified client ID)
   let verifiedUserId: string | null = null;
@@ -236,44 +399,111 @@ export async function handlePaypalCaptureOrder(
   const paypalApiBase = getEnv('PAYPAL_API_BASE') || 'https://api-m.paypal.com';
   const signingSecret = getEnv('OVR_ORDER_SIGNING_SECRET') || paypalClientSecret;
   const paypalMode = paypalApiBase.toLowerCase().includes('sandbox') ? 'sandbox' : 'live';
+  const dbStripeMode: 'test' | 'live' = paypalMode === 'live' ? 'live' : 'test';
 
   if (!paypalClientId || !paypalClientSecret) return jsonResponse({ error: 'PayPal server credentials are not configured.' }, 500, origin);
   if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ error: 'Supabase configuration missing.' }, 500, origin);
 
   const dbHeaders = { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' };
+  const nowIso = now.toISOString();
 
   // 1. Idempotency check FIRST: never capture or book twice for the same PayPal order ID
-  const existingRes = await fetchImpl(
-    `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,paypal_order_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
-    { headers: dbHeaders }
-  );
-  if (existingRes.ok) {
-    const rows = (await existingRes.json().catch(() => [])) as OvrBookingRow[];
-    if (Array.isArray(rows) && rows[0]) {
-      const existingRow = rows[0];
-      const lodgifySync = await syncPaidBookingToLodgify(
-        supabaseUrl,
-        dbHeaders,
-        existingRow,
-        fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
-        lodgifyApiKey,
-        fetchImpl
-      );
-      return jsonResponse({
-        ok: true,
-        alreadyCaptured: true,
-        orderId,
-        status: 'COMPLETED',
-        mode: paypalMode,
-        bookingRef: existingRow.booking_ref || null,
-        totalCents: Number(existingRow.total_cents || 0),
-        depositAmountCents: Number(existingRow.deposit_cents ?? existingRow.deposit_amount_cents ?? 0),
-        lodgifySync
-      }, 200, origin);
+  if (checkoutMode === 'security_deposit_only') {
+    const existingDepRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&select=id,deposit_ref,deposit_amount_cents,deposit_charge_id,deposit_status&limit=1`,
+      { headers: dbHeaders }
+    );
+    if (existingDepRes.ok) {
+      const rows = (await existingDepRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (Array.isArray(rows) && rows[0]) {
+        const dep = rows[0];
+        return jsonResponse({
+          ok: true,
+          alreadyCaptured: true,
+          orderId,
+          status: 'COMPLETED',
+          mode: paypalMode,
+          bookingRef: null,
+          depositRef: String(dep.deposit_ref || ''),
+          totalCents: Number(dep.deposit_amount_cents || 0),
+          depositAmountCents: Number(dep.deposit_amount_cents || 0),
+          lodgifySync: { action: 'skipped_deposit_only' }
+        }, 200, origin);
+      }
+    }
+  } else {
+    const existingRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,points_redeemed,points_discount_cents,referral_code,paypal_order_id,deposit_charge_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
+      { headers: dbHeaders }
+    );
+    if (existingRes.ok) {
+      const rows = (await existingRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+      if (Array.isArray(rows) && rows[0]) {
+        const existingRow = rows[0];
+        const existingDepCents = Number(existingRow.deposit_amount_cents ?? existingRow.deposit_cents ?? 0);
+        const existingPts = Math.max(0, Math.floor(Number(existingRow.points_redeemed || 0)));
+        if (existingDepCents > 0) {
+          const existingCap = typeof existingRow.deposit_charge_id === 'string' && existingRow.deposit_charge_id.startsWith('paypal:')
+            ? existingRow.deposit_charge_id.slice('paypal:'.length)
+            : null;
+          await upsertDepositRow({
+            supabaseUrl,
+            dbHeaders,
+            depositRef: `OVR-DEP-${String(existingRow.booking_ref || orderId).replace(/^OVR-/, '')}`,
+            bookingId: existingRow.id,
+            bookingRef: existingRow.booking_ref || null,
+            propertyId: existingRow.property_id,
+            channelSource: 'direct',
+            lodgifyReservationId: existingRow.lodgify_reservation_id || null,
+            arrival: String(existingRow.arrival || '').slice(0, 10),
+            departure: String(existingRow.departure || '').slice(0, 10),
+            guestName: existingRow.guest_name,
+            guestEmail: existingRow.guest_email,
+            guestPhone: existingRow.guest_phone || null,
+            depositAmountCents: existingDepCents,
+            dbStripeMode,
+            orderId,
+            captureId: existingCap,
+            nowIso,
+            fetchImpl
+          });
+        }
+        await commitLoyaltyAndReferral({
+          supabaseUrl,
+          dbHeaders,
+          bookingRef: String(existingRow.booking_ref || ''),
+          pointsRedeemed: existingPts,
+          oilgateUserId: verifiedUserId || (existingRow.oilgate_user_id ? String(existingRow.oilgate_user_id) : null),
+          guestEmail: existingRow.guest_email || null,
+          referralCode: normalizeReferralCode(existingRow.referral_code) || referralCode,
+          fetchImpl,
+          nowIso
+        });
+        const lodgifySync = await syncPaidBookingToLodgify(
+          supabaseUrl,
+          dbHeaders,
+          existingRow,
+          fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
+          lodgifyApiKey,
+          fetchImpl
+        );
+        return jsonResponse({
+          ok: true,
+          alreadyCaptured: true,
+          orderId,
+          status: 'COMPLETED',
+          mode: paypalMode,
+          bookingRef: existingRow.booking_ref || null,
+          totalCents: Number(existingRow.total_cents || 0),
+          depositAmountCents: existingDepCents,
+          lodgifySync
+        }, 200, origin);
+      }
     }
   }
 
-  // 2. Fetch PayPal order BEFORE calling /capture
+  // 2. Fetch PayPal order FIRST (before past-date or Lodgify checks so already-COMPLETED
+  //    orders finish cleanly from signed custom_id values).
   const token = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
   if (!token) return jsonResponse({ error: 'Failed to authenticate with PayPal API.' }, 502, origin);
 
@@ -297,26 +527,51 @@ export async function handlePaypalCaptureOrder(
     return jsonResponse({ error: 'Invalid PayPal order amount.', code: 'amount_mismatch' }, 400, origin);
   }
 
-  // 3. Recompute server deposit tier and verify HMAC custom_id binding FIRST
-  //    (before spending Lodgify calls or ever calling /capture).
-  const tiers = await loadActiveDepositTiers(supabaseUrl, serviceRoleKey, fetchImpl);
-  let expectedDepositCents = 0;
-  if (checkoutMode === 'security_deposit_only' || checkoutMode === 'stay_with_deposit') {
-    expectedDepositCents = getTierDepositCents(nights >= 1 && nights <= 90 ? nights : 1, tiers);
-  }
-
-  // Extract signed pointsDiscountCents from custom_id format (v1|...|tot|depC|ptsC|res|USD~mac)
-  // and verify full HMAC signature against all order fields BEFORE capture.
-  let pointsDiscountCents = 0;
+  // Parse signed depositAmountCents & pointsDiscountCents from custom_id
+  // Format: v1|m|prop|arr|dep|guests|tot|depC|ptsC|resTag|USD~mac
   const customParts = orderCustomId.includes('~') ? orderCustomId.slice(0, orderCustomId.lastIndexOf('~')).split('|') : [];
+  let signedDepositCents = 0;
+  let pointsDiscountCents = 0;
   if (customParts.length === 11) {
+    const parsedDep = Number(customParts[7]);
+    if (Number.isInteger(parsedDep) && parsedDep >= 0) signedDepositCents = parsedDep;
     const parsedPts = Number(customParts[8]);
-    if (Number.isInteger(parsedPts) && parsedPts >= 0) {
-      pointsDiscountCents = parsedPts;
-    }
+    if (Number.isInteger(parsedPts) && parsedPts >= 0) pointsDiscountCents = parsedPts;
   }
 
-  const bindingCheck = await verifyOrderBinding(
+  let nights = 0;
+  let guests = Number(body.guests ?? 2);
+  let expectedDepositCents = 0;
+  let expectedRoomRateCents = 0;
+  let expectedNightlyCents = 0;
+  let expectedSubtotalCents = 0;
+  let expectedTaxCents = 0;
+  let expectedTotalCents = orderAmountCents;
+
+  const computePositiveNights = (arr: string, dep: string): number => {
+    const s = parseIsoUtc(arr);
+    const e = parseIsoUtc(dep);
+    if (!s || !e || e <= s) return 0;
+    return Math.round((e - s) / 86400000);
+  };
+
+  if (checkoutMode === 'security_deposit_only') {
+    if (!lodgifyReservationId) {
+      return jsonResponse({ error: 'Lodgify reservation ID is required for standalone security deposits.' }, 400, origin);
+    }
+    const endMs = parseIsoUtc(departure);
+    if (!endMs) return jsonResponse({ error: 'Valid departure date is required.' }, 400, origin);
+    if (arrival) {
+      const startMs = parseIsoUtc(arrival);
+      if (!startMs || endMs <= startMs) {
+        return jsonResponse({ error: 'Valid arrival and departure dates are required.' }, 400, origin);
+      }
+      nights = Math.round((endMs - startMs) / 86400000);
+    }
+    guests = 0;
+  }
+
+  const verifyBindingWith = (depositCents: number) => verifyOrderBinding(
     orderCustomId,
     {
       mode: checkoutMode,
@@ -325,91 +580,147 @@ export async function handlePaypalCaptureOrder(
       departure,
       guests,
       totalCents: orderAmountCents,
-      depositAmountCents: expectedDepositCents,
+      depositAmountCents: depositCents,
       pointsDiscountCents,
       lodgifyReservationId,
       currency: 'USD'
     },
     signingSecret
   );
-  if (!bindingCheck.ok) {
-    return jsonResponse(
-      {
-        error: 'PayPal order details do not match this reservation. No payment was taken.',
-        code: 'amount_mismatch',
-        reason: bindingCheck.reason
-      },
-      400,
-      origin
-    );
-  }
 
-  // 4. Re-verify live Lodgify availability and live Lodgify quote total BEFORE capturing
-  let expectedRoomRateCents = 0;
-  let expectedNightlyCents = 0;
-  let expectedSubtotalCents = 0;
-  let expectedTaxCents = 0;
-  let expectedStayTotalCents = 0;
-
-  if (checkoutMode !== 'security_deposit_only') {
-    const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
-    if (!avail.available) {
-      if (avail.degraded) {
-        return jsonResponse({ error: PRICE_UNAVAILABLE_MESSAGE, code: 'availability_unavailable' }, 503, origin);
+  // 3. Branch: already COMPLETED (recovery after capture) vs NOT YET captured (full pre-capture checks)
+  if (orderStatus === 'COMPLETED') {
+    if (checkoutMode !== 'security_deposit_only') {
+      nights = computePositiveNights(arrival, departure);
+      if (nights < 1 || nights > 90) {
+        return jsonResponse({ error: 'Valid arrival and departure dates are required.' }, 400, origin);
       }
-      return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
+      guests = Number.isInteger(guests) && guests >= 1 && guests <= 6 ? guests : 1;
+    }
+    const bindingCheck = await verifyBindingWith(signedDepositCents);
+    if (!bindingCheck.ok) {
+      return jsonResponse(
+        { error: 'PayPal order details do not match this reservation.', code: 'amount_mismatch', reason: bindingCheck.reason },
+        400,
+        origin
+      );
+    }
+    expectedDepositCents = signedDepositCents;
+    expectedTotalCents = orderAmountCents;
+    if (checkoutMode !== 'security_deposit_only') {
+      const signedStayTotalCents = Math.max(1, orderAmountCents - signedDepositCents + pointsDiscountCents);
+      expectedSubtotalCents = signedStayTotalCents;
+      expectedRoomRateCents = signedStayTotalCents;
+      expectedNightlyCents = Math.max(1, Math.round(signedStayTotalCents / nights));
+      expectedTaxCents = 0;
+    }
+  } else {
+    // Full pre-capture validation (past date, guests, deposit tiers, HMAC, availability, live Lodgify price)
+    if (checkoutMode !== 'security_deposit_only') {
+      const valid = validateStayParams({ propertyId, arrival, departure, guests, now });
+      if (!valid.ok) {
+        return jsonResponse({ error: valid.error, code: valid.code }, valid.status, origin);
+      }
+      nights = valid.nights;
+      guests = valid.guests;
     }
 
-    const stayPrice = await fetchLodgifyStayPrice({
-      propertyId,
-      arrival,
-      departure,
-      guests,
-      apiKey: lodgifyApiKey,
-      fetchImpl,
-      now
-    });
-    if (!stayPrice.ok) {
-      return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
+    const tiers = await loadActiveDepositTiers(supabaseUrl, serviceRoleKey, fetchImpl);
+    if (checkoutMode === 'security_deposit_only' || checkoutMode === 'stay_with_deposit') {
+      expectedDepositCents = getTierDepositCents(nights >= 1 && nights <= 90 ? nights : 1, tiers);
     }
 
-    expectedRoomRateCents = stayPrice.roomRateCents;
-    expectedNightlyCents = stayPrice.effectiveNightlyCents;
-    expectedSubtotalCents = stayPrice.lodgingSubtotalCents;
-    expectedTaxCents = stayPrice.taxCents;
-    expectedStayTotalCents = stayPrice.stayTotalCents;
-    if (pointsDiscountCents > expectedStayTotalCents) {
-      return jsonResponse({ error: 'PayPal order discount exceeds stay total. No payment was taken.', code: 'amount_mismatch' }, 400, origin);
+    const bindingCheck = await verifyBindingWith(expectedDepositCents);
+    if (!bindingCheck.ok) {
+      return jsonResponse(
+        {
+          error: 'PayPal order details do not match this reservation. No payment was taken.',
+          code: 'amount_mismatch',
+          reason: bindingCheck.reason
+        },
+        400,
+        origin
+      );
     }
-  }
 
-  const expectedTotalCents = checkoutMode === 'security_deposit_only'
-    ? expectedDepositCents
-    : Math.max(50, expectedStayTotalCents - pointsDiscountCents + expectedDepositCents);
+    let expectedStayTotalCents = 0;
+    if (checkoutMode !== 'security_deposit_only') {
+      const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
+      if (!avail.available) {
+        if (avail.degraded) {
+          return jsonResponse({ error: PRICE_UNAVAILABLE_MESSAGE, code: 'availability_unavailable' }, 503, origin);
+        }
+        return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
+      }
 
-  if (orderAmountCents !== expectedTotalCents) {
-    return jsonResponse(
-      {
-        error: `PayPal order amount ($${(orderAmountCents / 100).toFixed(2)}) does not match server total ($${(expectedTotalCents / 100).toFixed(2)}). No payment was taken.`,
-        code: 'price_changed'
-      },
-      409,
-      origin
-    );
-  }
+      const stayPrice = await fetchLodgifyStayPrice({
+        propertyId,
+        arrival,
+        departure,
+        guests,
+        apiKey: lodgifyApiKey,
+        fetchImpl,
+        now
+      });
+      if (!stayPrice.ok) {
+        return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
+      }
 
-  // 5. All pre-capture checks passed — NOW capture (only if APPROVED)
-  if (orderStatus === 'APPROVED') {
-    const capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' }
-    });
-    if (!capRes.ok) {
-      const capErr = await capRes.text().catch(() => '');
-      return jsonResponse({ error: `PayPal capture failed: ${capErr.slice(0, 200)}` }, 400, origin);
+      expectedRoomRateCents = stayPrice.roomRateCents;
+      expectedNightlyCents = stayPrice.effectiveNightlyCents;
+      expectedSubtotalCents = stayPrice.lodgingSubtotalCents;
+      expectedTaxCents = stayPrice.taxCents;
+      expectedStayTotalCents = stayPrice.stayTotalCents;
+      if (pointsDiscountCents > expectedStayTotalCents) {
+        return jsonResponse({ error: 'PayPal order discount exceeds stay total. No payment was taken.', code: 'amount_mismatch' }, 400, origin);
+      }
     }
-    orderData = await capRes.json().catch(() => orderData);
-    orderStatus = String(orderData?.status || '').toUpperCase();
+
+    expectedTotalCents = checkoutMode === 'security_deposit_only'
+      ? expectedDepositCents
+      : Math.max(50, expectedStayTotalCents - pointsDiscountCents + expectedDepositCents);
+
+    if (orderAmountCents !== expectedTotalCents) {
+      return jsonResponse(
+        {
+          error: `PayPal order amount ($${(orderAmountCents / 100).toFixed(2)}) does not match server total ($${(expectedTotalCents / 100).toFixed(2)}). No payment was taken.`,
+          code: 'price_changed'
+        },
+        409,
+        origin
+      );
+    }
+
+    // 4. All pre-capture checks passed — NOW capture with fixed PayPal-Request-Id per order
+    if (orderStatus === 'APPROVED') {
+      const capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'PayPal-Request-Id': `ovr-pp-capture-${orderId}`
+        }
+      });
+      if (!capRes.ok) {
+        const capErrText = await capRes.text().catch(() => '');
+        if (capErrText.includes('ORDER_ALREADY_CAPTURED')) {
+          const refetch = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+          });
+          if (refetch.ok) {
+            orderData = await refetch.json().catch(() => orderData);
+            orderStatus = String(orderData?.status || '').toUpperCase();
+          }
+        }
+        if (orderStatus !== 'COMPLETED') {
+          return jsonResponse({ error: `PayPal capture failed: ${capErrText.slice(0, 200)}` }, 400, origin);
+        }
+      } else {
+        orderData = await capRes.json().catch(() => orderData);
+        orderStatus = String(orderData?.status || '').toUpperCase();
+      }
+    }
   }
 
   if (orderStatus !== 'COMPLETED') {
@@ -417,6 +728,7 @@ export async function handlePaypalCaptureOrder(
   }
 
   const captureObj = orderData?.purchase_units?.[0]?.payments?.captures?.[0];
+  const captureId = captureObj?.id ? String(captureObj.id).trim() : null;
   const capturedVal = Number(captureObj?.amount?.value ?? pu?.amount?.value ?? 0);
   const capturedCurrency = String(captureObj?.amount?.currency_code || orderCurrency || '').toUpperCase();
   const capturedCents = Math.round(capturedVal * 100);
@@ -444,9 +756,54 @@ export async function handlePaypalCaptureOrder(
   const guestEmail = isValidGuestEmail(ppEmail) ? ppEmail : (isValidGuestEmail(rawBodyEmail) ? rawBodyEmail : '');
   const guestPhone = cleanGuestPhone(body.guestPhone);
 
-  const nowIso = now.toISOString();
+  // 5a. FIX 8: Deposit-only orders save ONLY ovr_security_deposits (never ovr_bookings, never Lodgify sync)
+  if (checkoutMode === 'security_deposit_only') {
+    const depRef = `OVR-DEP-PP-${orderId.slice(-10).toUpperCase()}`;
+    try {
+      const inserted = await upsertDepositRow({
+        supabaseUrl,
+        dbHeaders,
+        depositRef: depRef,
+        bookingId: null,
+        bookingRef: null,
+        propertyId,
+        channelSource,
+        lodgifyReservationId,
+        arrival,
+        departure,
+        guestName,
+        guestEmail: guestEmail || 'pending@example.invalid',
+        guestPhone,
+        depositAmountCents: expectedDepositCents,
+        dbStripeMode,
+        orderId,
+        captureId,
+        nowIso,
+        fetchImpl
+      });
+      return jsonResponse({
+        ok: true,
+        ...(inserted ? {} : { alreadyCaptured: true }),
+        orderId,
+        status: orderStatus,
+        mode: paypalMode,
+        bookingRef: null,
+        depositRef: depRef,
+        totalCents: capturedCents,
+        depositAmountCents: expectedDepositCents,
+        lodgifySync: { action: 'skipped_deposit_only' }
+      }, 200, origin);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to save security deposit.' }, 500, origin);
+    }
+  }
+
+  // 5b. Stay order: save ovr_bookings (with points_redeemed & points_discount_cents),
+  //     valid ovr_security_deposits row, idempotent loyalty deduction + referral, and Lodgify sync.
   const bookingRef = String(body.bookingRef || `OVR-PP-${orderId.slice(-10).toUpperCase()}`);
-  let bookingRow: OvrBookingRow | null = null;
+  const pointsRedeemed = Math.round((pointsDiscountCents / 100) * POINTS_PER_DOLLAR_REDEEM);
+  let bookingRow: (OvrBookingRow & Record<string, unknown>) | null = null;
+  let alreadyCaptured = false;
 
   const insertRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
     method: 'POST',
@@ -456,29 +813,33 @@ export async function handlePaypalCaptureOrder(
       oilgate_user_id: verifiedUserId,
       property_id: propertyId,
       unit_name: propMap.name,
-      channel_source: checkoutMode === 'security_deposit_only' ? (['airbnb', 'vrbo', 'booking_com', 'lodgify'].includes(channelSourceRaw) ? channelSourceRaw : 'lodgify') : 'direct',
+      channel_source: 'direct',
       lodgify_reservation_id: lodgifyReservationId,
       checkout_mode: checkoutMode,
-      arrival: arrival || null,
+      arrival,
       departure,
-      check_in: arrival || null,
+      check_in: arrival,
       check_out: departure,
-      nights: nights > 0 ? nights : 1,
-      guests: checkoutMode === 'security_deposit_only' ? 1 : guests,
+      nights,
+      guests,
       guest_name: guestName,
       guest_email: guestEmail || 'pending@example.invalid',
       guest_phone: guestPhone,
-      nightly_rate_cents: checkoutMode === 'security_deposit_only' ? 0 : expectedNightlyCents,
+      nightly_rate_cents: expectedNightlyCents,
       lodging_subtotal_cents: expectedSubtotalCents,
       cleaning_fee_cents: 0,
       estimated_tax_cents: expectedTaxCents,
+      points_redeemed: pointsRedeemed,
       points_discount_cents: pointsDiscountCents,
+      referral_code: referralCode,
       deposit_amount_cents: expectedDepositCents,
       deposit_cents: expectedDepositCents,
       deposit_status: expectedDepositCents > 0 ? 'collected' : 'none',
+      deposit_charge_id: captureId ? `paypal:${captureId}` : null,
+      auto_refund_at: expectedDepositCents > 0 ? computeAutoRefundAt(departure) : null,
       total_cents: capturedCents,
       currency: 'usd',
-      stripe_mode: paypalMode,
+      stripe_mode: dbStripeMode,
       payment_status: 'paid',
       payment_method_type: fundingSource,
       paypal_order_id: orderId,
@@ -489,64 +850,66 @@ export async function handlePaypalCaptureOrder(
   if (!insertRes.ok) {
     // Handle concurrent duplicate capture cleanly via unique index on paypal_order_id
     const retryRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,paypal_order_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,points_redeemed,points_discount_cents,referral_code,paypal_order_id,deposit_charge_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
       { headers: dbHeaders }
     );
     if (retryRes.ok) {
-      const existingRows = (await retryRes.json().catch(() => [])) as OvrBookingRow[];
+      const existingRows = (await retryRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
       if (Array.isArray(existingRows) && existingRows[0]) {
-        const lodgifySync = await syncPaidBookingToLodgify(
-          supabaseUrl,
-          dbHeaders,
-          existingRows[0],
-          fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
-          lodgifyApiKey,
-          fetchImpl
-        );
-        return jsonResponse({
-          ok: true,
-          alreadyCaptured: true,
-          orderId,
-          status: orderStatus,
-          mode: paypalMode,
-          bookingRef: existingRows[0].booking_ref || null,
-          totalCents: Number(existingRows[0].total_cents || capturedCents),
-          depositAmountCents: Number(existingRows[0].deposit_cents ?? expectedDepositCents),
-          lodgifySync
-        }, 200, origin);
+        bookingRow = existingRows[0];
+        alreadyCaptured = true;
       }
     }
-    const errTxt = await insertRes.text().catch(() => '');
-    return jsonResponse({ error: `Failed to persist booking record: ${errTxt.slice(0, 200)}` }, 500, origin);
-  }
-  const inserted = (await insertRes.json().catch(() => [])) as OvrBookingRow[];
-  if (Array.isArray(inserted) && inserted[0]) bookingRow = inserted[0];
-
-  // Insert ovr_security_deposits row with auto_refund_at so PayPal/Venmo deposits auto-refund
-  if (bookingRow && expectedDepositCents > 0) {
-    const depRef = `OVR-DEP-${bookingRef.replace(/^OVR-/, '')}`;
-    const depIns = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits`, {
-      method: 'POST',
-      headers: { ...dbHeaders, Prefer: 'return=minimal' },
-      body: JSON.stringify({
-        deposit_ref: depRef,
-        booking_ref: bookingRef,
-        property_id: propertyId,
-        guest_name: guestName,
-        guest_email: guestEmail || 'pending@example.invalid',
-        guest_phone: guestPhone,
-        deposit_amount_cents: expectedDepositCents,
-        refunded_amount_cents: 0,
-        currency: 'usd',
-        deposit_status: 'collected',
-        payment_method_type: fundingSource,
-        auto_refund_at: computeAutoRefundAt(departure),
-        updated_at: nowIso
-      })
-    });
-    if (!depIns.ok) {
-      console.error(`[paypal-capture-order] failed to insert ovr_security_deposits HTTP ${depIns.status}`);
+    if (!bookingRow) {
+      const errTxt = await insertRes.text().catch(() => '');
+      return jsonResponse({ error: `Failed to persist booking record: ${errTxt.slice(0, 200)}` }, 500, origin);
     }
+  } else {
+    const inserted = (await insertRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+    if (Array.isArray(inserted) && inserted[0]) bookingRow = inserted[0];
+  }
+
+  try {
+    if (bookingRow && expectedDepositCents > 0) {
+      const depRef = `OVR-DEP-${String(bookingRow.booking_ref || bookingRef).replace(/^OVR-/, '')}`;
+      await upsertDepositRow({
+        supabaseUrl,
+        dbHeaders,
+        depositRef: depRef,
+        bookingId: bookingRow.id,
+        bookingRef: bookingRow.booking_ref || bookingRef,
+        propertyId,
+        channelSource: 'direct',
+        lodgifyReservationId,
+        arrival,
+        departure,
+        guestName,
+        guestEmail: guestEmail || 'pending@example.invalid',
+        guestPhone,
+        depositAmountCents: expectedDepositCents,
+        dbStripeMode,
+        orderId,
+        captureId,
+        nowIso,
+        fetchImpl
+      });
+    }
+
+    if (bookingRow) {
+      await commitLoyaltyAndReferral({
+        supabaseUrl,
+        dbHeaders,
+        bookingRef: String(bookingRow.booking_ref || bookingRef),
+        pointsRedeemed: Math.max(0, Math.floor(Number(bookingRow.points_redeemed ?? pointsRedeemed))),
+        oilgateUserId: verifiedUserId || (bookingRow.oilgate_user_id ? String(bookingRow.oilgate_user_id) : null),
+        guestEmail: guestEmail || bookingRow.guest_email || null,
+        referralCode: normalizeReferralCode(bookingRow.referral_code) || referralCode,
+        fetchImpl,
+        nowIso
+      });
+    }
+  } catch (err) {
+    return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to finalize booking side effects.' }, 500, origin);
   }
 
   let lodgifySync: unknown = { action: 'skipped_no_booking_row' };
@@ -563,6 +926,7 @@ export async function handlePaypalCaptureOrder(
 
   return jsonResponse({
     ok: true,
+    ...(alreadyCaptured ? { alreadyCaptured: true } : {}),
     orderId,
     status: orderStatus,
     mode: paypalMode,

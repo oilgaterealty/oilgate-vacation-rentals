@@ -216,6 +216,15 @@ function makeFakeBackendFetch({
         }
         return createJsonResponse([]);
       }
+      if (u.pathname === '/rest/v1/ovr_security_deposits' && method === 'GET') {
+        const piEq = u.searchParams.get('deposit_payment_intent_id');
+        if (piEq && piEq.startsWith('eq.')) {
+          const targetPi = piEq.slice(3);
+          const match = calls.dbDepositsInsert.find((d) => d.deposit_payment_intent_id === targetPi);
+          return createJsonResponse(match ? [match] : []);
+        }
+        return createJsonResponse([]);
+      }
       if (u.pathname === '/rest/v1/ovr_security_deposits' && method === 'POST') {
         const body = JSON.parse(String(init.body || '{}'));
         calls.dbDepositsInsert.push(body);

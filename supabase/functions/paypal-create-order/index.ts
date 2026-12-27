@@ -10,15 +10,11 @@ import { signOrderBinding } from '../_shared/paypal-binding.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
-  'https://www.oilgaterealty.com',
-  'https://oilgaterealty.com',
   'https://oilgaterealty.github.io',
   'http://127.0.0.1:4173',
   'http://localhost:4173',
   'http://127.0.0.1:3000',
-  'http://localhost:3000',
-  'http://localhost:8080',
-  'http://127.0.0.1:8080'
+  'http://localhost:3000'
 ]);
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
@@ -345,19 +341,27 @@ export async function handlePaypalCreateOrder(
 
   if (checkoutMode !== 'security_deposit_only') {
     const rawExpectedTotal = body.expectedTotalCents ?? body.clientTotalCents;
-    if (rawExpectedTotal !== undefined && rawExpectedTotal !== null && rawExpectedTotal !== '') {
-      const expectedNum = Number(rawExpectedTotal);
-      if (!Number.isInteger(expectedNum) || expectedNum !== totalCents) {
-        return jsonResponse(
-          {
-            error: 'Your stay price just updated. Please review the new total and confirm again.',
-            code: 'price_changed',
-            quote: authoritativeQuote
-          },
-          409,
-          origin
-        );
-      }
+    if (rawExpectedTotal === undefined || rawExpectedTotal === null || rawExpectedTotal === '') {
+      return jsonResponse(
+        {
+          error: 'Please refresh this page to see the current price.',
+          code: 'page_outdated'
+        },
+        409,
+        origin
+      );
+    }
+    const expectedNum = Number(rawExpectedTotal);
+    if (!Number.isInteger(expectedNum) || expectedNum !== totalCents) {
+      return jsonResponse(
+        {
+          error: 'Your stay price just updated. Please review the new total and confirm again.',
+          code: 'price_changed',
+          quote: authoritativeQuote
+        },
+        409,
+        origin
+      );
     }
   }
 
