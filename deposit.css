@@ -1,0 +1,68 @@
+/* Oilgate Vacation Rentals — Multi-Method Security Deposit Page */
+.dep-hero { min-height: 280px; padding: 124px 20px 56px; }
+.dep-eyebrow { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); }
+.dep-shell { padding: 0 16px 64px; margin-top: -28px; position: relative; z-index: 6; }
+.dep-container { max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+.dep-card { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: 0 12px 32px rgba(1, 35, 66, 0.08); }
+.dep-summary-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.dep-label { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+.dep-greeting { margin: 4px 0 0; font-family: var(--serif); font-size: 28px; line-height: 1.15; color: var(--navy); font-weight: 600; }
+.dep-amount-wrap { text-align: right; margin-left: auto; }
+.dep-amount { display: block; font-family: var(--display); font-size: 46px; line-height: 0.95; color: var(--navy); letter-spacing: 0.02em; }
+.dep-amount-meta { display: inline-block; margin-top: 4px; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #0b6b43; background: #e6f6ee; padding: 3px 9px; border-radius: 999px; }
+.dep-meta-grid { margin: 16px 0 0; padding-top: 16px; border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.dep-meta-item dt { font-size: 11px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; color: var(--muted); margin: 0 0 2px; }
+.dep-meta-item dd { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); word-break: break-word; }
+.dep-memo-bar { margin-top: 16px; padding: 12px 14px; background: var(--stone-light); border: 1px solid var(--line); border-radius: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.dep-memo-text { display: grid; gap: 2px; min-width: 0; flex: 1 1 220px; }
+.dep-memo-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.dep-memo-text code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--navy); font-weight: 600; word-break: break-word; }
+.dep-tier-note { margin-top: 14px; font-size: 13px; color: var(--muted); }
+.dep-alert { display: flex; align-items: flex-start; gap: 12px; border-radius: 14px; padding: 14px 16px; font-size: 14px; line-height: 1.5; }
+.dep-alert--lock { background: #fff8e7; border: 1px solid rgba(254, 168, 2, 0.65); color: #4a3000; }
+.dep-alert-icon { flex: 0 0 auto; color: #9c6500; margin-top: 1px; }
+.dep-methods-section { display: grid; gap: 12px; }
+.dep-section-head h2 { margin: 0; font-family: var(--serif); font-size: 30px; line-height: 1.15; color: var(--navy); }
+.dep-section-head p { margin: 4px 0 0; font-size: 14px; color: var(--muted); }
+.dep-methods { display: grid; gap: 12px; }
+.dep-method { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 18px; box-shadow: 0 6px 20px rgba(1, 35, 66, 0.05); display: grid; gap: 14px; }
+.dep-method--featured { border: 2px solid var(--gold); box-shadow: 0 12px 28px rgba(1, 35, 66, 0.1), 0 0 0 3px rgba(254, 168, 2, 0.14); }
+.dep-method-head { display: flex; align-items: center; gap: 12px; }
+.dep-method-icon { flex: 0 0 44px; width: 44px; height: 44px; border-radius: 12px; display: flex; align-items: center; justify-content: center; }
+.dep-icon-stripe { background: var(--navy); color: #fff; }
+.dep-icon-paypal { background: #003087; color: #fff; }
+.dep-icon-cashapp { background: #00d632; color: #052c0c; }
+.dep-icon-venmo { background: #008cff; color: #fff; }
+.dep-method-title-wrap { min-width: 0; flex: 1 1 auto; }
+.dep-method-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dep-method h3 { margin: 0; font-size: 18px; font-weight: 700; color: var(--navy); line-height: 1.2; }
+.dep-badge { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; background: var(--gold); color: var(--navy-deep); }
+.dep-method-sub { margin: 2px 0 0; font-size: 14px; color: var(--muted); word-break: break-word; }
+.dep-method-sub strong { color: var(--ink); }
+.dep-actions-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.dep-btn-primary, .dep-btn-secondary, .dep-btn-copy { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: 11px 18px; border-radius: 10px; font-family: var(--sans); font-size: 15px; font-weight: 700; text-decoration: none; cursor: pointer; border: 0; transition: transform 0.14s ease, filter 0.14s ease, background-color 0.14s ease; }
+.dep-btn-primary { width: 100%; background: var(--navy); color: #fff; }
+.dep-btn-primary:hover { filter: brightness(1.12); transform: translateY(-1px); }
+.dep-btn-secondary { flex: 1 1 200px; color: #fff; }
+.dep-btn-secondary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.dep-btn-paypal { background: #003087; }
+.dep-btn-cashapp { background: #008a20; }
+.dep-btn-venmo { background: #0074d4; }
+.dep-btn-copy { flex: 0 0 auto; background: var(--stone); color: var(--navy); border: 1px solid var(--line); font-size: 14px; padding: 10px 14px; }
+.dep-btn-copy:hover { background: #e8e1d5; }
+.dep-btn-copy.is-copied { background: #e6f6ee; border-color: #2f9e66; color: #0b6b43; }
+.dep-fallback { margin: 0; padding: 12px 14px; background: var(--stone-light); border: 1px dashed var(--line); border-radius: 10px; font-size: 14px; color: var(--muted); }
+.dep-hint { margin: -4px 0 0; font-size: 13px; color: var(--muted); }
+.dep-no-zelle { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #fff5f5; border: 1px solid #f0b8b8; color: #6b1d1d; border-radius: 12px; padding: 12px 16px; font-size: 14px; }
+.dep-no-zelle-pill { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; background: #a61b1b; color: #fff; padding: 3px 8px; border-radius: 999px; flex: 0 0 auto; }
+.dep-policy h2 { margin: 0 0 8px; font-family: var(--serif); font-size: 26px; color: var(--navy); }
+.dep-policy p { margin: 0 0 10px; font-size: 15px; color: var(--ink); line-height: 1.6; }
+.dep-policy p:last-child { margin-bottom: 0; }
+.dep-help-line { font-size: 14px; color: var(--muted); }
+.dep-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--navy); color: #fff; padding: 10px 18px; border-radius: 999px; font-size: 14px; font-weight: 600; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25); z-index: 90; border: 1px solid var(--gold); }
+@media (max-width: 600px) {
+  .dep-hero { min-height: 240px; padding: 110px 16px 48px; }
+  .dep-card, .dep-method { padding: 16px; }
+  .dep-amount-wrap { text-align: left; margin-left: 0; }
+  .dep-btn-secondary, .dep-btn-copy { width: 100%; flex: 1 1 100%; }
+}
