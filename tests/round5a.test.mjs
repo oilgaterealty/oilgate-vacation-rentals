@@ -492,9 +492,9 @@ function createFakeCheckoutEnv({ search = '', stripe = null, paypal = null, oilg
   };
 }
 
-test('R7-B12 refresh checks the stored payment before quoting and releases an unpaid points attempt', async () => {
-  const mount = await loadMountUniversalCheckout();
-  for (const status of ['succeeded', 'requires_payment_method']) {
+for (const status of ['succeeded', 'requires_payment_method', 'read_failed']) {
+  test(`R7-B12 refresh checks the stored payment before quoting: ${status}`, async () => {
+    const mount = await loadMountUniversalCheckout();
     const calls = [];
     let created;
     const env = createFakeCheckoutEnv({
@@ -503,6 +503,7 @@ test('R7-B12 refresh checks the stored payment before quoting and releases an un
       stripe: () => ({
         retrievePaymentIntent: async secret => {
           calls.push(secret);
+          if (status === 'read_failed') throw new Error('Payment lookup failed');
           return { paymentIntent: { id: 'pi_saved', status, amount: 51894 } };
         },
         elements: () => ({ create: () => ({ mount() {}, on() {}, unmount() {}, destroy() {} }) })
@@ -523,6 +524,8 @@ test('R7-B12 refresh checks the stored payment before quoting and releases an un
       paymentIntentId: 'pi_saved', bookingRef: 'BR7', pointsRedeemed: 4000 };
     env.storage.set('ovr_checkout_attempt_v1', JSON.stringify(saved));
     env.session.set('ovr_checkout_attempt_v1', JSON.stringify({ ...saved, clientSecret: 'pi_saved_secret_test' }));
+    const notice = env.bySelector.get('[data-up-return-status]');
+    notice.hidden = true; // The checkout markup starts with a hidden banner.
     try {
       await mount({ root: env.root, pricesData: {}, config: {
         enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
@@ -541,33 +544,64 @@ test('R7-B12 refresh checks the stored payment before quoting and releases an un
         assert.equal(created, undefined);
         assert.equal(env.bySelector.get('[data-up-didit-card]').hidden, false);
         assert.equal(env.session.has('ovr_checkout_attempt_v1'), false);
+      } else if (status === 'read_failed') {
+        assert.equal(notice.hidden, false);
+        assert.match(notice.textContent, /could not confirm your payment status/);
+        assert.equal(calls.length, 1);
+        assert.equal(created, undefined);
+        assert.equal(env.session.has('ovr_checkout_attempt_v1'), true);
       } else {
+        assert.equal(notice.hidden, true);
+        assert.doesNotMatch(notice.textContent, /Payment was not completed/);
+        assert.ok(calls.includes('quote'));
         assert.equal(created.previousPaymentIntentId, 'pi_saved');
         assert.equal(JSON.parse(env.session.get('ovr_checkout_attempt_v1')).clientSecret, 'pi_new_secret_test');
         assert.doesNotMatch(env.storage.get('ovr_checkout_attempt_v1'), /secret/);
       }
     } finally { env.restore(); }
-  }
-});
-
-test('R7-B8 Stripe review messaging hides confirmation and all ways to pay again', async () => {
-  const mount = await loadMountUniversalCheckout();
-  const env = createFakeCheckoutEnv({
-    search: '?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2&booking_ref=BR7&payment_intent_client_secret=test',
-    stripe: () => ({ retrievePaymentIntent: async () => ({ paymentIntent: { id: 'pi_r7', status: 'succeeded' } }) }),
-    fetchImpl: async () => Response.json({ status: 'needs_review' })
   });
-  try {
-    await mount({ root: env.root, pricesData: {}, config: { enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
-      paymentIntentEndpoint: 'https://fake.local/create-payment-intent', stayQuoteEndpoint: 'https://fake.local/stay-quote',
-      wallets: { cards: true } } });
-    const notice = env.bySelector.get('[data-up-return-status]');
-    assert.equal(notice.hidden, false);
-    assert.match(notice.textContent, /We have your payment and are checking your dates/);
-    assert.equal(env.bySelector.get('[data-up-form]').hidden, true);
-    assert.doesNotMatch(env.bySelector.get('[data-up-didit-card]').innerHTML, /Booking confirmed/);
-  } finally { env.restore(); }
-});
+}
+
+for (const status of ['pending', 'needs_review', 'read_failed', 'unknown', 'synced']) {
+  test(`R7-B8 paid Stripe return with booking status ${status}`, async () => {
+    const mount = await loadMountUniversalCheckout();
+    let checks = 0;
+    const idRequests = [];
+    const env = createFakeCheckoutEnv({
+      search: '?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2&booking_ref=BR7&payment_intent_client_secret=test',
+      stripe: () => ({ retrievePaymentIntent: async () => ({ paymentIntent: { id: 'pi_r7', status: 'succeeded' } }) }),
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/didit-create-session')) idRequests.push(JSON.parse(init.body).bookingRef);
+        if (url.endsWith('/create-payment-intent') && JSON.parse(init.body).action === 'booking_status') {
+          checks++;
+          if (status === 'read_failed') throw new Error('Booking lookup failed');
+          return Response.json({ status });
+        }
+        return Response.json({});
+      }
+    });
+    try {
+      await mount({ root: env.root, pricesData: {}, config: { enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+        paymentIntentEndpoint: 'https://fake.local/create-payment-intent', stayQuoteEndpoint: 'https://fake.local/stay-quote',
+        wallets: { cards: true } } });
+      const notice = env.bySelector.get('[data-up-return-status]');
+      const card = env.bySelector.get('[data-up-didit-card]');
+      assert.equal(checks, status === 'pending' ? 3 : 1);
+      assert.equal(env.bySelector.get('[data-up-form]').hidden, true);
+      if (status === 'needs_review') {
+        assert.equal(notice.hidden, false);
+        assert.match(notice.textContent, /We have your payment and are checking your dates/);
+        assert.doesNotMatch(card.innerHTML, /Booking confirmed/);
+        assert.deepEqual(idRequests, []);
+      } else {
+        assert.doesNotMatch(notice.textContent, /checking your dates/);
+        assert.equal(card.hidden, false);
+        assert.match(card.innerHTML, /Booking confirmed/);
+        assert.deepEqual(idRequests, ['BR7']);
+      }
+    } finally { env.restore(); }
+  });
+}
 
 let cachedMountFn = null;
 async function loadMountUniversalCheckout() {

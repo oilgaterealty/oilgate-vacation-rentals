@@ -302,7 +302,8 @@ export async function mountUniversalCheckout({
 
   const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
   const isDepositOnly = checkoutMode === 'security_deposit_only';
-  const stripeReturn = urlParams.has('payment_intent_client_secret');
+  const stripeReturnSecret = urlParams.get('payment_intent_client_secret');
+  const stripeReturn = Boolean(stripeReturnSecret);
   const fallbackDates = isDepositOnly || stripeReturn ? { arrival: '', departure: '' } : defaultDates();
   const includeDeposit =
     checkoutMode !== 'stay_only' && resolvedConfig?.securityDeposit?.enabled !== false;
@@ -1077,10 +1078,9 @@ export async function mountUniversalCheckout({
         body: JSON.stringify({ action: 'booking_status', bookingRef, paymentIntentId })
       }).catch(() => null);
       const data = res?.ok ? await res.json().catch(() => null) : null;
-      if (data?.status === 'synced') return true;
-      if (data?.status !== 'pending') break;
+      if (data?.status !== 'pending') return data?.status;
     }
-    return false;
+    return 'pending';
   }
 
   async function triggerDiditVerification(bookingCtx = {}) {
@@ -2680,7 +2680,7 @@ export async function mountUniversalCheckout({
     }
   });
 
-  const returnedClientSecretEarly = urlParams.get('payment_intent_client_secret') || savedAttempt?.clientSecret;
+  const returnedClientSecretEarly = stripeReturnSecret || savedAttempt?.clientSecret;
   const isDiditReturn = urlParams.get('didit_return') === '1';
   if (!returnedClientSecretEarly) {
     renderQuote();
@@ -2728,7 +2728,6 @@ export async function mountUniversalCheckout({
         const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecretEarly);
         if (!paymentIntent) throw new Error('Unable to verify payment');
         if (paymentIntent) {
-          returnStatusEl.hidden = false;
           const hideReturnControls = () => {
             setPaymentControlsDisabled(true);
             const methodGrid = root.querySelector('[data-up-method-grid]');
@@ -2740,6 +2739,7 @@ export async function mountUniversalCheckout({
             if (previewBox) previewBox.hidden = true;
           };
           if (paymentIntent.status === 'succeeded') {
+            returnStatusEl.hidden = false;
             returnStatusEl.className = 'up-status-banner is-success';
             returnStatusEl.textContent = isDepositOnly
               ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
@@ -2749,13 +2749,14 @@ export async function mountUniversalCheckout({
             const bookingRef = urlParams.get('booking_ref') ||
               (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.bookingRef) ||
               loadPendingBookingContext()?.bookingRef || paymentIntent.id;
-            if (!isDepositOnly && bookingRef !== paymentIntent.id && !(await checkPaidStay(bookingRef, paymentIntent.id))) {
+            if (!isDepositOnly && bookingRef !== paymentIntent.id && (await checkPaidStay(bookingRef, paymentIntent.id)) === 'needs_review') {
               showDatesUnderReview();
             } else {
               await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
             }
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {
+            returnStatusEl.hidden = false;
             returnStatusEl.className = 'up-status-banner is-info';
             returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
             clearCheckoutAttempt();
@@ -2765,12 +2766,15 @@ export async function mountUniversalCheckout({
             if (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.pointsRedeemed > 0) {
               stashPreviousPaymentIntent(paymentIntent.id);
             }
-            returnStatusEl.className = 'up-status-banner is-error';
-            returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
-            if (!state.propertyId || !state.departure || (!isDepositOnly && (!state.arrival || !state.guests))) {
-              returnStatusEl.textContent = 'Payment was not completed. Reopen your original checkout link to try again.';
-              hideReturnControls();
-              stopForStripeReturn = true;
+            if (stripeReturn) {
+              returnStatusEl.hidden = false;
+              returnStatusEl.className = 'up-status-banner is-error';
+              returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
+              if (!state.propertyId || !state.departure || (!isDepositOnly && (!state.arrival || !state.guests))) {
+                returnStatusEl.textContent = 'Payment was not completed. Reopen your original checkout link to try again.';
+                hideReturnControls();
+                stopForStripeReturn = true;
+              }
             }
           }
         }
