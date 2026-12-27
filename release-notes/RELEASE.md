@@ -1,4 +1,4 @@
-# Oilgate Vacation Rentals — Release Runbook (Round 4)
+# Oilgate Vacation Rentals — Release Runbook (Round 7)
 
 > **Status:** LOCAL TEST COPY ONLY (`fix/lodgify-prices` in `C:\Users\vtae4\Oilgate-Builds\ovr-price-fix-20261226`). Do **not** run any deploy, rollback, or push command until LaVante gives his explicit yes.
 
@@ -20,6 +20,7 @@ Check `supabase secrets list --project-ref ylvgptemlfdjcnjmhgta` (names only; ne
 
 | Secret name | Status | Fallback / actual code behavior |
 | --- | --- | --- |
+| `RESEND_API_KEY` and `OVR_OWNER_EMAIL` | Required for immediate date-conflict alerts | Check the owner recipient and verified sender (`OVR_FROM_EMAIL`) before release. If email cannot be sent, the hourly sweep reports the conflict. |
 | `SUPABASE_URL` | **Required** (built-in) | Checkout, webhooks, refunds, and sweep return `503`/`500` if missing. |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Required** (built-in) | Same as above; also serves as fallback auth token for `auto-refund-deposits` and `refund-security-deposit` when dedicated tokens are unset. |
 | `LODGIFY_API_KEY` | **Required** | Used by `stay-quote`, `create-payment-intent`, `stripe-webhook`, `paypal-create-order`, `paypal-capture-order`, and **`auto-refund-deposits`** (for the hourly paid-booking sync safety sweep). |
@@ -88,18 +89,21 @@ wrangler pages deploy ../ovr-site-staged --project-name oilgate-vacation-rentals
 
 ## Verified dry-run summary vs `3bf5f15`
 
-- Public files staged: **230** (vs `3bf5f15`: **0 added**, **0 removed**, **19 modified**)
-- Non-public files excluded: **51** (all `.md`, dotfiles, `release-notes/*`, `supabase/*`, `tests/*`)
-- Bumped `?v=20261227r3` cache-busting strings ensure browsers fetch the updated CSS/JS immediately.
+- The dry run includes 230 public files and excludes 65 internal files. Against `3bf5f15`, 22 public files changed, with no additions or removals.
+- Root and data files include `404.html`, `account.html`, `data/properties.json`, `deposit.css`, `deposit.html`, `index.html`, `oilgate-at-parkgate.html`, `unit-1-at-oilgate-at-oakdale.html` and `unit-2-at-oilgate-at-oakdale.html`.
+- Checkout files include `direct/checkout.html`, `direct/index.html`, `payments/payments-config.json`, `payments/payments-core.js`, `payments/universal-payments.css` and `payments/universal-payments.js`.
+- Under `v5-preview/assets/`, the changes are `pepper-booking.js`, `pepper-core.js`, `pepper-knowledge.json`, `pepper.css`, `pepper.js`, `v5.css` and `v5.js`.
+- The seven functions in Step 2 use the matching `_shared/` sources for deposits, Lodgify, loyalty, the operation journal, PayPal, safe errors and pricing. Keep these out of static staging.
+- Bumped `?v=20261227r7` cache-busting strings ensure browsers fetch the updated CSS/JS immediately.
 
 ## Step 4 — Post-deploy verification
 
-1. Hard-refresh `direct/checkout.html` and confirm `universal-payments.css?v=20261227r3`, `universal-payments.js?v=20261227r3`, and `payments-core.js?v=20261227r3` load with HTTP `200`.
+1. Hard-refresh `direct/checkout.html` and confirm `universal-payments.css?v=20261227r7`, `universal-payments.js?v=20261227r7`, and `payments-core.js?v=20261227r7` load with HTTP `200`.
 2. Verify hidden discount/deposit rows remain visually hidden (no flex override).
 3. Verify multi-night stays with varying nightly rates display plain `N nights` (not `avg × N nights`).
-4. Watch the hourly GitHub Actions job `ovr-auto-refund-deposits` (`curl --fail-with-body`): a `409` with `{ needsPerson: [{ code, ref }] }` emails the owner once per item per UTC day with zero guest PII.
+4. Verify the hourly GitHub Actions failure recipient. A 409 returns a code and reference in `needsPerson` once per UTC day. Check for `stripe_succeeded_booking_unpaid` and `lodgify_dates_unavailable`. Reconcile the payment before taking action. Never issue an automatic stay refund for a date conflict.
 
-## Step 5 — Round 5B Pre-Release Checks (Stripe events, GitHub workflow, PayPal in-flight)
+## Step 5 — Round 7 pre-release checks
 
 ### 5a. Stripe webhook endpoint subscribed events (Dashboard check — names only)
 Verify in the Stripe Dashboard that the live endpoint pointing to `/functions/v1/stripe-webhook` is subscribed to ALL 8 events below (names only; never paste signing secrets):
@@ -110,7 +114,7 @@ Verify in the Stripe Dashboard that the live endpoint pointing to `/functions/v1
 - `charge.refunded`
 - `charge.refund.updated`
 - `refund.updated`
-- `refund.failed` — **MISSING on live endpoint as of 2026-12-27; add `refund.failed` at release.**
+- `refund.failed` was previously reported missing. Verify the subscription and include it at release. This local test run did not check the live endpoint.
 
 ### 5b. GitHub Actions workflow branch & failure-email recipient
 - `.github/workflows/ovr-auto-refund-deposits.yml` **must** live on the **default branch (`main`)** of `oilgaterealty/oilgate-vacation-rentals` to run on schedule.

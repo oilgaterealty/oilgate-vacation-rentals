@@ -1,4 +1,8 @@
-# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 4)
+# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 7)
+
+Match the 22 public file changes listed in RELEASE.md against `3bf5f15`. Restore the static baseline first. Keep `.github/workflows/ovr-auto-refund-deposits.yml` and Stripe’s `refund.failed` subscription active until all in-flight refunds and payments are reconciled. Confirm the scheduled workflow still reaches the owner.
+
+The changed functions are `stay-quote`, `create-payment-intent`, `stripe-webhook`, `paypal-create-order`, `paypal-capture-order`, `refund-security-deposit` and `auto-refund-deposits`. Match each restored entry point to its original shared files. Treat `op_lodgify:checking`, `op_lodgify:creating`, `op_lodgify:reconciling` and `op_paypal:processing` as unfinished work.
 
 > **Status:** Rollback runbook only. Do **not** run any rollback, deploy, or push command until LaVante gives his explicit yes.
 
@@ -123,7 +127,7 @@ supabase functions deploy guest-account --no-verify-jwt --project-ref ylvgptemlf
 ## Step 5 — What happens to the 2 NEW functions (`stay-quote`, `paypal-create-order`)
 
 - **Harmless to leave deployed:** Once the site is rolled back to `6e39db20` (`3bf5f15`), nothing calls `stay-quote` or `paypal-create-order`. Leaving them deployed keeps any open cached tab working safely.
-- **Optional removal** (only after confirming zero browser tabs still run `?v=20261227r3`):
+- **Optional removal** (only after confirming zero browser tabs still run `?v=20261227r7`):
 
 ```powershell
 supabase functions delete stay-quote --project-ref ylvgptemlfdjcnjmhgta

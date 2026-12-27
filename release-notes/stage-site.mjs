@@ -152,6 +152,25 @@ function main() {
   }
 
   const plan = computeStagingPlan(REPO_ROOT);
+  const checkoutAssets = [
+    ['direct/checkout.html', 'universal-payments.css'],
+    ['direct/checkout.html', 'universal-payments.js'],
+    ['payments/universal-payments.js', 'payments-core.js'],
+    ['deposit.html', 'deposit.css']
+  ];
+  const versions = checkoutAssets.map(([file, asset]) => {
+    const source = fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
+    const version = source.split(asset + '?v=')[1]?.match(/^[\w-]+/)?.[0];
+    if (!version) throw new Error('Missing version for ' + asset);
+    return version;
+  });
+  if (new Set(versions).size !== 1) throw new Error('Mixed checkout asset versions');
+  const changes = execSync(`git diff --name-only ${BASE_COMMIT} HEAD -- supabase/functions .github/workflows/ovr-auto-refund-deposits.yml`,
+    { cwd: REPO_ROOT, encoding: 'utf8' }).trim().split(/\r?\n/);
+  const functions = changes.flatMap(file => file.match(/^supabase\/functions\/([^/]+)\/index\.ts$/)?.slice(1) || []);
+  console.log('Checkout asset version: ' + versions[0]);
+  console.log(`Functions changed (${functions.length}): ${functions.join(', ')}`);
+  for (const file of changes.filter(f => f.endsWith('.yml'))) console.log('Separate workflow change: ' + file);
 
   console.log(`Stage plan (base ${plan.baseCommit}):`);
   console.log(`  Tracked files in HEAD: ${plan.totalTracked}`);
