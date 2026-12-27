@@ -1432,3 +1432,46 @@ test('8. Booking inputs prevent iOS auto-zoom (16px), labels are 12px, and .pric
     );
   }
 });
+
+test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and mobile contrast scrims inside @media (max-width: 768px)', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  // Requirement 1: Darkened #7a4900 labels on light surfaces
+  const labelBlock = v5css.match(/\.wave-band\s+\.label,\s*\.squared-frame\s+\.label\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(labelBlock.includes('color: #7a4900'), '.wave-band .label and .squared-frame .label must use #7a4900');
+  assert.equal(labelBlock.includes('#b87400'), false, '.wave-band .label and .squared-frame .label must not use #b87400');
+
+  // Requirement 4: Desktop text shadows for legibility without altering base rgba() alpha
+  assert.match(v5css, /\.promise-main\s*\{[^}]*text-shadow:/, '.promise-main must define a subtle dark text-shadow');
+  assert.match(v5css, /\.promise-exception\s*\{[^}]*text-shadow:/, '.promise-exception must define a subtle dark text-shadow');
+  assert.match(v5css, /\.glass-book\s+label,\s*\.glass-book\s+\.bfield-label\s*\{[^}]*text-shadow:/, '.glass-book labels must define a subtle dark text-shadow');
+
+  // Requirements 2 & 3: Mobile contrast scrims and solid white 12px .promise-exception inside @media (max-width: 768px)
+  const mobileStart = v5css.indexOf('@media (max-width: 768px)');
+  assert.ok(mobileStart !== -1, 'v5.css must define @media (max-width: 768px)');
+  const media480Start = v5css.indexOf('@media (max-width: 480px)', mobileStart);
+  const reducedMotionStart = v5css.indexOf('@media (prefers-reduced-motion: reduce)', mobileStart);
+  const mobileEnd = media480Start !== -1 ? media480Start : reducedMotionStart;
+  const mobileBlock = mobileEnd !== -1 ? v5css.slice(mobileStart, mobileEnd) : v5css.slice(mobileStart);
+
+  assert.match(
+    mobileBlock,
+    /\.glass-book\s*\{[^}]*background:\s*rgba\(1,\s*28,\s*54,\s*0\.78\)/,
+    'Mobile media query must raise .glass-book background to rgba(1, 28, 54, 0.78)'
+  );
+  assert.match(
+    mobileBlock,
+    /\.squared-frame\s*\{[^}]*background:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Mobile media query must raise .squared-frame background to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    mobileBlock,
+    /\.promise-square\s*\{[^}]*background:\s*rgba\(1,\s*35,\s*66,\s*0\.88\)/,
+    'Mobile media query must raise .promise-square background to rgba(1, 35, 66, 0.88)'
+  );
+  assert.match(
+    mobileBlock,
+    /\.promise-exception\s*\{[^}]*font-size:\s*12px[^}]*color:\s*#ffffff/,
+    'Mobile media query must set .promise-exception to 12px solid #ffffff'
+  );
+});
