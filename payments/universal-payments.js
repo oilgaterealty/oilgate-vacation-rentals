@@ -88,6 +88,8 @@ const METHOD_DISPLAY_NAMES = Object.freeze({
 });
 
 function loadExternalScript(src, cacheRef) {
+  if (cacheRef === 'stripe' && typeof window !== 'undefined' && window.Stripe) return Promise.resolve(window.Stripe);
+  if (cacheRef === 'paypal' && typeof window !== 'undefined' && window.paypal) return Promise.resolve(window.paypal);
   if (cacheRef === 'stripe' && stripeScriptPromise) return stripeScriptPromise;
   if (cacheRef === 'paypal' && paypalScriptPromise) return paypalScriptPromise;
 
@@ -321,7 +323,7 @@ export async function mountUniversalCheckout({
       : Number(urlMode.guests || initialSelection?.guests || 2),
     urlParamError: urlMode.hasInvalidParams ? (urlMode.paramErrors[0] || 'Please check your dates and guest count.') : '',
     serverQuote: null,
-    quoteStatus: isDepositOnly ? 'ready' : 'idle',
+    quoteStatus: 'idle',
     quoteError: '',
     quoteRequestGen: 0,
     priceChangeNotice: '',
@@ -331,11 +333,9 @@ export async function mountUniversalCheckout({
       initialSelection?.channelSource ||
       (isDepositOnly ? 'lodgify' : 'direct'),
     explicitDepositAmountCents:
-      urlMode.depositAmountCents ||
       initialSelection?.depositAmountCents ||
       null,
     depositAmountCents:
-      urlMode.depositAmountCents ||
       initialSelection?.depositAmountCents ||
       defaultDepositCents,
     autoRefundDelayHours,
@@ -452,9 +452,19 @@ export async function mountUniversalCheckout({
       return quoteResolver({ ...state, pricesData: resolvedPrices });
     }
     if (isDepositOnly) {
+      if (state.quoteStatus === 'loading') {
+        return { ok: false, code: 'quote_loading', error: 'Checking deposit amount...' };
+      }
+      if (state.quoteError) {
+        return { ok: false, code: state.quoteStatus || 'price_unavailable', error: state.quoteError };
+      }
+      const serverDepCents = Number(state.serverQuote?.depositAmountCents);
+      const resolvedDepOverride = Number.isInteger(serverDepCents) && serverDepCents > 0
+        ? serverDepCents
+        : (state.explicitDepositAmountCents || undefined);
       return calculateDepositQuote({
         propertyId: state.propertyId,
-        depositAmountCents: state.explicitDepositAmountCents || undefined,
+        depositAmountCents: resolvedDepOverride,
         lodgifyReservationId: state.lodgifyReservationId,
         channelSource: state.channelSource,
         arrival: state.arrival,
@@ -550,6 +560,7 @@ export async function mountUniversalCheckout({
               <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>Room rate</dt><dd data-up-subtotal>$0.00</dd></div>
               <div data-up-discount-row hidden><dt data-up-discount-label>Discount</dt><dd class="up-free" data-up-discount>-$0.00</dd></div>
               <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
+              <div data-up-fees-row hidden><dt data-up-fees-label>Property &amp; booking fees</dt><dd data-up-fees>$0.00</dd></div>
               <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
               <div data-up-points-row hidden>
                 <dt data-up-points-label>Oilgate ID Rewards</dt>
@@ -1239,10 +1250,12 @@ export async function mountUniversalCheckout({
         const rateLabelEl = root.querySelector('[data-up-rate-label]');
         const subtotalEl = root.querySelector('[data-up-subtotal]');
         const discountRowEl = root.querySelector('[data-up-discount-row]');
+        const feesRowEl = root.querySelector('[data-up-fees-row]');
         const taxEl = root.querySelector('[data-up-tax]');
         if (rateLabelEl) rateLabelEl.textContent = quote.code === 'quote_loading' ? 'Checking live price\u2026' : 'Select valid dates';
         if (subtotalEl) subtotalEl.textContent = '\u2014';
         if (discountRowEl) discountRowEl.hidden = true;
+        if (feesRowEl) feesRowEl.hidden = true;
         if (taxEl) taxEl.textContent = '\u2014';
       }
       const depEl = root.querySelector('[data-up-deposit]');
@@ -1281,6 +1294,11 @@ export async function mountUniversalCheckout({
         if (discountLabelEl) discountLabelEl.textContent = quote.discountName || 'Discount';
         if (discountValEl) discountValEl.textContent = quote.formatted.discount || formatUsd(quote.discountCents);
       }
+      const feesRowEl = root.querySelector('[data-up-fees-row]');
+      const feesValEl = root.querySelector('[data-up-fees]');
+      const feesCents = Math.max(0, Number(quote.feesCents || 0));
+      if (feesRowEl) feesRowEl.hidden = feesCents <= 0;
+      if (feesValEl) feesValEl.textContent = quote.formatted?.fees || formatUsd(feesCents);
       root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
     }
 
@@ -1601,10 +1619,8 @@ export async function mountUniversalCheckout({
     }
     stayRefreshTimer = setTimeout(async () => {
       stayRefreshTimer = null;
-      if (!isDepositOnly) {
-        const q = await fetchStayQuote();
-        if (!q?.ok) return;
-      }
+      const q = await fetchStayQuote();
+      if (!q?.ok) return;
       if (validation.capabilities.paypalSdkReady) {
         setPaypalControlsDisabled(false);
         mountPaypalVenmoButtons(renderQuote());
@@ -1766,10 +1782,14 @@ export async function mountUniversalCheckout({
       state.activeBookingRef = data.bookingRef || null;
       state.activeDepositRef = data.depositRef || null;
       const appearance = buildStripeAppearance(brandTokens || {});
-      const elements = stripe.elements({
+      const elementsOpts = {
         clientSecret: data.clientSecret,
-        appearance
-      });
+        appearance,
+        ...(lastOgSignedIn && authToken && data.customerSessionClientSecret
+          ? { customerSessionClientSecret: data.customerSessionClientSecret }
+          : {})
+      };
+      const elements = stripe.elements(elementsOpts);
       state.elements = elements;
 
       const mountTargetedExpress = (targetWallet, mountSelector, readyKey) => {
@@ -2417,7 +2437,7 @@ export async function mountUniversalCheckout({
   } else {
     let initialQuoteOk = true;
     let initialQuote = null;
-    if (!isDepositOnly && typeof quoteResolver !== 'function') {
+    if (typeof quoteResolver !== 'function') {
       initialQuote = await fetchStayQuote();
       initialQuoteOk = Boolean(initialQuote?.ok);
     }

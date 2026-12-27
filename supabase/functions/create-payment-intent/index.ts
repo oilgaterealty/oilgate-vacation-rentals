@@ -190,8 +190,10 @@ async function resolveOrCreateStripeCustomer(opts: {
     csForm.set('customer', customerId);
     csForm.set('components[payment_element][enabled]', 'true');
     csForm.set('components[payment_element][features][payment_method_redisplay]', 'enabled');
-    csForm.set('components[payment_element][features][payment_method_save]', 'enabled');
-    csForm.set('components[payment_element][features][payment_method_save_usage]', 'off_session');
+    csForm.set('components[payment_element][features][payment_method_save]', saveCard ? 'enabled' : 'disabled');
+    if (saveCard) {
+      csForm.set('components[payment_element][features][payment_method_save_usage]', 'off_session');
+    }
     const csRes = await fetchImpl('https://api.stripe.com/v1/customer_sessions', {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },

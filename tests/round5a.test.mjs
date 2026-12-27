@@ -314,3 +314,432 @@ test('Item 13: deposit-only refuses past checkout date and >90 nights across sta
   assert.equal(sq30.status, 200);
   assert.equal((await sq30.json()).depositAmountCents, 100000);
 });
+
+// ============================================================================
+// Reusable browser checkout DOM harness for mountUniversalCheckout tests
+// ============================================================================
+
+function createFakeEl(tag = 'div') {
+  const attrs = new Map();
+  const listeners = new Map();
+  const classes = new Set();
+  return {
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    min: '',
+    href: '',
+    src: '',
+    alt: '',
+    textContent: '',
+    dataset: {},
+    style: {},
+    _innerHTML: '',
+    children: [],
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      contains: (x) => classes.has(x),
+      toggle: (x, force) => (force === undefined ? (classes.has(x) ? classes.delete(x) : classes.add(x)) : (force ? classes.add(x) : classes.delete(x)))
+    },
+    get className() { return [...classes].join(' '); },
+    set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((x) => classes.add(x)); },
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    removeAttribute: (k) => attrs.delete(k),
+    addEventListener: (ev, fn) => { const arr = listeners.get(ev) || []; arr.push(fn); listeners.set(ev, arr); },
+    dispatchEvent: async (ev) => {
+      const e = typeof ev === 'string' ? { type: ev, preventDefault: () => {} } : { preventDefault: () => {}, ...ev };
+      const arr = listeners.get(e.type) || [];
+      for (const fn of arr) await fn(e);
+    },
+    focus: () => {},
+    scrollIntoView: () => {},
+    closest: () => null,
+    querySelector: () => createFakeEl('div'),
+    querySelectorAll: () => [],
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(v) { this._innerHTML = String(v || ''); }
+  };
+}
+
+function createFakeCheckoutEnv({ search = '', stripe = null, paypal = null, oilgateAccount = null, fetchImpl = null } = {}) {
+  const bySelector = new Map();
+  const ensure = (sel, tag = 'div') => {
+    if (!bySelector.has(sel)) bySelector.set(sel, createFakeEl(tag));
+    return bySelector.get(sel);
+  };
+  const fallbackLink = createFakeEl('a');
+  fallbackLink.href = 'https://checkout.lodgify.com/en/ogr/603326/reservation';
+  const docSelectors = new Map();
+  const ensureDoc = (sel, tag = 'div') => {
+    if (!docSelectors.has(sel)) docSelectors.set(sel, createFakeEl(tag));
+    return docSelectors.get(sel);
+  };
+  const winListeners = new Map();
+
+  for (const [sel, tag] of [
+    ['[data-up-pay-btn]', 'button'],
+    ['[data-up-express-wrap]', 'div'],
+    ['#up-paypal-venmo-slot', 'div'],
+    ['#up-paypal-btn-slot', 'div'],
+    ['#up-venmo-btn-slot', 'div'],
+    ['#up-payment-element', 'div'],
+    ['#up-arrival', 'input'],
+    ['#up-departure', 'input'],
+    ['#up-stay-select', 'select'],
+    ['#up-guests', 'select'],
+    ['#up-reservation-id', 'input'],
+    ['#up-channel-source', 'select'],
+    ['#up-guest-name', 'input'],
+    ['#up-guest-email', 'input'],
+    ['#up-guest-phone', 'input'],
+    ['#up-referral-code', 'input'],
+    ['#up-redeem-rewards', 'input'],
+    ['#up-save-card', 'input'],
+    ['#up-terms', 'input'],
+    ['[data-up-form]', 'form'],
+    ['[data-up-msg]', 'p'],
+    ['[data-up-preview-submit]', 'button'],
+    ['[data-up-preview-box]', 'div'],
+    ['[data-up-stripe-area]', 'div'],
+    ['[data-up-stripe-submit-row]', 'div'],
+    ['[data-up-method-grid]', 'div'],
+    ['[data-up-method-hint]', 'p'],
+    ['[data-up-return-status]', 'div'],
+    ['[data-up-didit-card]', 'div'],
+    ['[data-up-save-card-wrap]', 'div'],
+    ['[data-up-rewards-box]', 'div'],
+    ['[data-up-rewards-sub]', 'span'],
+    ['[data-up-ogid-status]', 'span'],
+    ['[data-up-ogid-signin]', 'button'],
+    ['[data-up-prop-img]', 'img'],
+    ['[data-up-prop-name]', 'strong'],
+    ['[data-up-prop-meta]', 'span'],
+    ['[data-up-rate-label]', 'dt'],
+    ['[data-up-subtotal]', 'dd'],
+    ['[data-up-discount-row]', 'div'],
+    ['[data-up-discount-label]', 'dt'],
+    ['[data-up-discount]', 'dd'],
+    ['[data-up-fees-row]', 'div'],
+    ['[data-up-fees-label]', 'dt'],
+    ['[data-up-fees]', 'dd'],
+    ['[data-up-tax]', 'dd'],
+    ['[data-up-points-row]', 'div'],
+    ['[data-up-points-label]', 'dt'],
+    ['[data-up-points-discount]', 'dd'],
+    ['[data-up-deposit-row]', 'div'],
+    ['[data-up-deposit-label]', 'dt'],
+    ['[data-up-deposit]', 'dd'],
+    ['[data-up-deposit-card]', 'li'],
+    ['[data-up-total]', 'dd'],
+    ['[data-up-btn-total]', 'span'],
+    ['.up-shell', 'div'],
+    ['[data-up-stay-review]', 'aside'],
+    ['.up-panel-head', 'div'],
+    ['.up-lead', 'p']
+  ]) {
+    ensure(sel, tag);
+  }
+  const root = createFakeEl('div');
+  root.querySelector = (sel) => ensure(sel);
+  root.querySelectorAll = (sel) => (sel === '[data-up-fallback-link]' ? [fallbackLink] : []);
+
+  const storage = new Map();
+  const session = new Map();
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  const mockWindow = {
+    location: { search, href: `https://vacationrentals.oilgaterealty.com/direct/checkout.html${search}` },
+    localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    sessionStorage: { getItem: (k) => session.get(k) ?? null, setItem: (k, v) => session.set(k, String(v)), removeItem: (k) => session.delete(k) },
+    addEventListener: (ev, fn) => { const arr = winListeners.get(ev) || []; arr.push(fn); winListeners.set(ev, arr); },
+    dispatchEvent: async (ev) => { for (const fn of (winListeners.get(ev.type) || [])) await fn(ev); },
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    matchMedia: () => ({ matches: false }),
+    ...(stripe ? { Stripe: stripe } : {}),
+    ...(paypal ? { paypal } : {}),
+    ...(oilgateAccount ? { OilgateAccount: oilgateAccount } : {})
+  };
+  globalThis.window = mockWindow;
+  globalThis.document = {
+    querySelector: (sel) => {
+      if (sel === '[data-universal-checkout]') return null;
+      if (sel.startsWith('script[src=')) return createFakeEl('script');
+      return ensureDoc(sel);
+    },
+    querySelectorAll: () => [],
+    head: { appendChild: (s) => { if (typeof s?.onload === 'function') queueMicrotask(s.onload); } },
+    createElement: (tag) => createFakeEl(tag)
+  };
+  if (fetchImpl) globalThis.fetch = fetchImpl;
+
+  return {
+    root,
+    bySelector,
+    storage,
+    session,
+    window: mockWindow,
+    restore: () => {
+      globalThis.window = origWindow;
+      globalThis.document = origDocument;
+      globalThis.fetch = origFetch;
+    }
+  };
+}
+
+let cachedMountFn = null;
+async function loadMountUniversalCheckout() {
+  if (cachedMountFn) return cachedMountFn;
+  const origDoc = globalThis.document;
+  globalThis.document = { querySelector: () => null, querySelectorAll: () => [], head: { appendChild: () => {} }, createElement: (t) => createFakeEl(t) };
+  try {
+    const mod = await import(`../payments/universal-payments.js?t=${Date.now()}`);
+    cachedMountFn = mod.mountUniversalCheckout;
+    return cachedMountFn;
+  } finally {
+    globalThis.document = origDoc;
+  }
+}
+
+// ============================================================================
+// Item 11: PayPal stores verified oilgate_user_id even without points
+// ============================================================================
+
+test('Item 11: signed-in guest paying by PayPal WITHOUT points gets oilgate_user_id stored at create and kept after capture', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const db = createStrictFakeSupabase();
+  const orders = new Map();
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u === `${OGID_SUPABASE_URL}/auth/v1/user`) {
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (auth === 'Bearer valid-og-token-11') {
+        return new Response(JSON.stringify({ id: 'og-user-11', email: 'signed11@example.invalid' }), { status: 200 });
+      }
+      return new Response('{}', { status: 401 });
+    }
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP-ITEM11-ORD', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      orders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-ITEM11-ORD') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(orders.get('PP-ITEM11-ORD')), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-ITEM11-ORD/capture') && init?.method === 'POST') {
+      const ord = orders.get('PP-ITEM11-ORD');
+      ord.status = 'COMPLETED';
+      ord.purchase_units[0].payments.captures = [{ id: 'CAP-11', status: 'COMPLETED', amount: { currency_code: 'USD', value: '520.94' } }];
+      ord.payer = { name: { given_name: 'Signed', surname: 'Guest' }, email_address: 'signed11@example.invalid' };
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking')) return new Response('82011', { status: 200 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const cRes = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid-og-token-11' },
+      body: JSON.stringify({
+        mode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-02-01',
+        departure: '2027-02-04',
+        guests: 2,
+        redeemPoints: 0,
+        expectedTotalCents: 52094
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(cRes.status, 200);
+  const { orderId } = await cRes.json();
+  const pendingRow = db.tables.ovr_bookings.find((b) => b.paypal_order_id === orderId);
+  assert.ok(pendingRow);
+  assert.equal(pendingRow.oilgate_user_id, 'og-user-11', 'oilgate_user_id MUST be stored at create even without points');
+
+  const capRes = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid-og-token-11' },
+      body: JSON.stringify({
+        orderId,
+        mode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-02-01',
+        departure: '2027-02-04',
+        guests: 2,
+        guestName: 'Signed Guest',
+        guestEmail: 'signed11@example.invalid'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(capRes.status, 200);
+  const paidRow = db.tables.ovr_bookings.find((b) => b.paypal_order_id === orderId);
+  assert.equal(paidRow.payment_status, 'paid');
+  assert.equal(paidRow.oilgate_user_id, 'og-user-11');
+});
+
+// ============================================================================
+// Item 12: Fees row shown, ?amount= ignored, customerSessionClientSecret gated
+// ============================================================================
+
+test('Item 12a: Lodgify fee row is rendered when feesCents > 0 and hidden when 0', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  const env = createFakeCheckoutEnv({ search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2' });
+  try {
+    const quoteWithFee = {
+      ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+      nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+      discountCents: 0, discountName: null, feesCents: 2500, taxCents: 4594,
+      lodgingSubtotalCents: 37500, stayTotalCents: 44594, depositAmountCents: 10000, totalCents: 54594
+    };
+    const cfg = {
+      enabled: true, mode: 'test', stripePublishableKey: '', paymentIntentEndpoint: '',
+      stayQuoteEndpoint: 'https://fake.local/stay-quote',
+      securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+      wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+      paypalVenmo: { enabled: false, clientId: '' }
+    };
+    await mountUniversalCheckout({
+      root: env.root, config: cfg, pricesData: {},
+      quoteFetcher: async () => new Response(JSON.stringify(quoteWithFee), { status: 200 })
+    });
+    assert.ok(env.root.innerHTML.includes('data-up-fees-row'), 'breakdown markup must include data-up-fees-row');
+    assert.equal(env.bySelector.get('[data-up-fees-row]').hidden, false, 'fee row must be visible when feesCents > 0');
+    assert.equal(env.bySelector.get('[data-up-fees]').textContent, '$25.00');
+  } finally {
+    env.restore();
+  }
+});
+
+test('Item 12b: ?amount= on deposit links is ignored in favor of server stay-quote amount', async () => {
+  const { parseCheckoutUrlMode } = await import('../payments/payments-core.js');
+  const parsed = parseCheckoutUrlMode('?mode=deposit&stay=603326&reservation=RES-1&checkout=2027-02-10&amount=50&amountCents=5000');
+  assert.equal(parsed.depositAmountCents, null, 'URL ?amount= / ?amountCents= must be ignored');
+
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  let stayQuoteCalls = 0;
+  let cpiBody = null;
+  const env = createFakeCheckoutEnv({
+    search: '?mode=deposit&stay=603326&reservation=RES-1&checkout=2027-02-10&amount=50',
+    stripe: () => ({
+      elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) })
+    }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('stay-quote')) {
+        stayQuoteCalls += 1;
+        return new Response(JSON.stringify({
+          ok: true, available: true, source: 'db', checkoutMode: 'security_deposit_only',
+          propertyId: '603326', arrival: null, departure: '2027-02-10', nights: null, currency: 'USD',
+          depositAmountCents: 10000, totalCents: 10000
+        }), { status: 200 });
+      }
+      if (u.includes('create-payment-intent')) {
+        cpiBody = JSON.parse(String(init?.body || '{}'));
+        return new Response(JSON.stringify({ clientSecret: 'pi_d_secret', paymentIntentId: 'pi_d_1' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    const cfg = {
+      enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+      paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+      stayQuoteEndpoint: 'https://fake.local/stay-quote',
+      securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+      wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+      paypalVenmo: { enabled: false, clientId: '' }
+    };
+    await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {} });
+    assert.ok(stayQuoteCalls >= 1, 'deposit-only mount must fetch authoritative amount from stay-quote');
+    assert.equal(env.bySelector.get('[data-up-total]').textContent, '$100.00');
+    assert.equal(cpiBody?.expectedTotalCents, 10000);
+  } finally {
+    env.restore();
+  }
+});
+
+test('Item 12c: customerSessionClientSecret is passed to stripe.elements only for verified signed-in accounts', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  const seenOptsAnon = [];
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+    paypalVenmo: { enabled: false, clientId: '' }
+  };
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const makeFetch = () => async (url) => {
+    const u = String(url);
+    if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+    if (u.includes('create-payment-intent')) {
+      return new Response(JSON.stringify({
+        clientSecret: 'pi_cs_secret', paymentIntentId: 'pi_cs_1',
+        customerSessionClientSecret: 'cuss_secret_123'
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 200 });
+  };
+
+  // Anonymous: must NOT pass customerSessionClientSecret
+  const envAnon = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    stripe: () => ({
+      elements: (opts) => { seenOptsAnon.push(opts); return { create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }; }
+    }),
+    fetchImpl: makeFetch()
+  });
+  try {
+    await mountUniversalCheckout({ root: envAnon.root, config: cfg, pricesData: {}, quoteFetcher: makeFetch() });
+    assert.ok(seenOptsAnon.length >= 1);
+    assert.equal(seenOptsAnon[0].customerSessionClientSecret, undefined, 'unsigned guest must NOT pass customerSessionClientSecret');
+  } finally {
+    envAnon.restore();
+  }
+
+  // Signed in: MAY pass customerSessionClientSecret
+  const seenOptsAuth = [];
+  const envAuth = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    oilgateAccount: {
+      getState: () => ({ signedIn: true, profile: { fullName: 'Signed Guest', email: 's@example.invalid', phone: '3305550100' } }),
+      getToken: async () => 'valid-token'
+    },
+    stripe: () => ({
+      elements: (opts) => { seenOptsAuth.push(opts); return { create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }; }
+    }),
+    fetchImpl: makeFetch()
+  });
+  try {
+    await mountUniversalCheckout({ root: envAuth.root, config: cfg, pricesData: {}, quoteFetcher: makeFetch() });
+    assert.ok(seenOptsAuth.length >= 1);
+    assert.equal(seenOptsAuth[0].customerSessionClientSecret, 'cuss_secret_123');
+  } finally {
+    envAuth.restore();
+  }
+});

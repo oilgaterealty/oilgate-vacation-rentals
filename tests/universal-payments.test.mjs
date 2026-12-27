@@ -155,7 +155,8 @@ test('parseCheckoutUrlMode parses standalone deposit query params and checkin/ch
   assert.equal(parsed.lodgifyReservationId, 'LDG-90210');
   assert.equal(parsed.propertyId, '728474');
   assert.equal(parsed.channelSource, 'vrbo');
-  assert.equal(parsed.depositAmountCents, 12500);
+  // Item 12b: URL ?amount= / ?amountCents= is ignored; deposit comes from the server.
+  assert.equal(parsed.depositAmountCents, null);
   assert.equal(parsed.checkinDate, '2026-12-20');
   assert.equal(parsed.checkoutDate, '2026-12-24');
 

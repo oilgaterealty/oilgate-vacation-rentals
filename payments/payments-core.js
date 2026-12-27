@@ -466,6 +466,7 @@ export function calculateStayQuote({
       roomRate: formatUsd(roomRateCents),
       nightlyRate: formatUsd(nightlyRateCents),
       discount: formatUsd(discountCents),
+      fees: formatUsd(feesCents),
       lodgingSubtotal: formatUsd(lodgingSubtotalCents),
       cleaningFee: formatUsd(cleaningFeeCents),
       estimatedTax: formatUsd(estimatedTaxCents),
@@ -607,20 +608,9 @@ export function parseCheckoutUrlMode(search = '', { now = new Date() } = {}) {
       ? 'lodgify'
       : 'direct';
 
-  let depositAmountCents = null;
-  const amountCentsParam = params.get('amountCents');
-  const amountDollarsParam = params.get('amount');
-  if (amountCentsParam !== null && amountCentsParam !== '') {
-    const parsed = Number(amountCentsParam);
-    if (Number.isInteger(parsed) && parsed >= MIN_DEPOSIT_CENTS && parsed <= MAX_DEPOSIT_CENTS) {
-      depositAmountCents = parsed;
-    }
-  } else if (amountDollarsParam !== null && amountDollarsParam !== '') {
-    const parsedCents = Math.round(Number(amountDollarsParam) * 100);
-    if (Number.isInteger(parsedCents) && parsedCents >= MIN_DEPOSIT_CENTS && parsedCents <= MAX_DEPOSIT_CENTS) {
-      depositAmountCents = parsedCents;
-    }
-  }
+  // Item 12b: Ignore ?amount= / ?amountCents= query params on deposit links.
+  // Deposit amounts must always come from the server stay-quote endpoint.
+  const depositAmountCents = null;
 
   const paramErrors = [];
   const rawGuestsParam = params.get('guests');

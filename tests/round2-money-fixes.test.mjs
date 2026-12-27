@@ -1430,6 +1430,13 @@ test('FIX 14b: Deposit-only checkout unlocks automatically after typing a reserv
   await withFakeGlobals({
     search: '?mode=deposit&stay=603326&checkin=2027-02-01&checkout=2027-02-04',
     fetchImpl: async (url, init = {}) => {
+      if (String(url).includes('/stay-quote')) {
+        return createJsonResponse({
+          ok: true, available: true, source: 'db', checkoutMode: 'security_deposit_only',
+          propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', nights: 3, currency: 'USD',
+          depositAmountCents: 10000, totalCents: 10000
+        }, 200);
+      }
       if (String(url).includes('/create-payment-intent')) {
         cpiCalls.push(JSON.parse(String(init.body || '{}')));
         return createJsonResponse({ clientSecret: 'pi_dep_secret', depositRef: 'OVR-DEP-1' }, 200);
