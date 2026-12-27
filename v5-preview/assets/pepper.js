@@ -8,8 +8,10 @@ import {
   isHostEscalationReply,
   isInsult,
   parseStayIntent,
+  resolveInitialPropertyId,
   safeReply,
   sanitizeHistory,
+  seedPendingStayWithProperty,
 } from './pepper-core.js?v=20261215fix7';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
@@ -39,13 +41,13 @@ if (root) {
               const pAvg = prop?.channels?.direct?.averageNightly;
               if (typeof pAvg === 'number' && Number.isFinite(pAvg)) {
                 byProperty[id] = pAvg;
-                allowed.push(`${pAvg.toFixed(2)}`);
+                allowed.push(`$${pAvg.toFixed(2)}`);
               }
             }
           }
           if (typeof avg === 'number' && Number.isFinite(avg)) {
             const formatted = avg.toFixed(2);
-            allowed.push(`${formatted}`);
+            allowed.push(`$${formatted}`);
             livePricing = { directAvg: formatted, byProperty, allowedAmounts: [...new Set(allowed)] };
           }
         }
@@ -348,17 +350,10 @@ if (root) {
     }
 
     // Auto-detect active property internally from data-property or URL slug (no visible selector clutter)
-    const detectPagePropertyId = () => {
-      const pageProp = root.getAttribute('data-property');
-      if (pageProp && knowledge.properties?.[pageProp]) return pageProp;
-      const slug = String(window.location.pathname || '').toLowerCase();
-      if (slug.includes('unit-2')) return '603323';
-      if (slug.includes('parkgate')) return '728474';
-      if (slug.includes('unit-1')) return '603326';
-      return null;
-    };
-    const pagePropertyId = detectPagePropertyId();
-    let currentPropertyId = pagePropertyId || '603326';
+    const detectInitialPropertyId = () =>
+      resolveInitialPropertyId(root.getAttribute('data-property'), window.location.pathname, knowledge.properties);
+    let currentPropertyId = detectInitialPropertyId();
+    const pagePropertyId = currentPropertyId !== 'all' ? currentPropertyId : null;
     if (pagePropertyId && pendingStay?.unitId && pendingStay.unitId !== pagePropertyId) {
       pendingStay = { ...pendingStay, unitId: null, unitSlug: null };
       savePendingStay(pendingStay);
@@ -564,6 +559,7 @@ if (root) {
     clearBtn.addEventListener('click', () => {
       pendingStay = null;
       savePendingStay(null);
+      currentPropertyId = detectInitialPropertyId();
       history = [{
         role: 'assistant',
         text: "Chat cleared! I'm Pepper — ask me anything about our three private 3-bedroom Akron homes or tell me your dates to reserve.",
@@ -609,7 +605,7 @@ if (root) {
       if (mentioned && knowledge.properties?.[mentioned]) {
         currentPropertyId = mentioned;
       }
-      const propId = currentPropertyId || '603326';
+      const propId = currentPropertyId || 'all';
       history.push({ role: 'user', text });
       saveHistory(history);
       renderThread();
@@ -628,19 +624,10 @@ if (root) {
       }
 
       // Smart multi-turn stay/date/duration booking engine (deterministic, instant, with one-click Reserve CTA)
-      const fallbackUnitId = (!mentioned && pagePropertyId && currentPropertyId && UNIT_CATALOG?.[currentPropertyId])
-        ? currentPropertyId
-        : null;
-      const seededStay = fallbackUnitId
-        ? {
-            ...(pendingStay || {}),
-            unitId: pendingStay?.unitId || fallbackUnitId,
-            unitSlug: pendingStay?.unitSlug || UNIT_CATALOG[fallbackUnitId].slug,
-          }
-        : pendingStay;
-      const stayResult = parseStayIntent(text, seededStay, new Date());
+      const staySeed = seedPendingStayWithProperty(pendingStay, currentPropertyId);
+      const stayResult = parseStayIntent(text, staySeed, new Date());
       if (stayResult.matched) {
-        pendingStay = normalizeStayState(stayResult.stay, fallbackUnitId);
+        pendingStay = normalizeStayState(seedPendingStayWithProperty(stayResult.stay, stayResult.stay?.unitId || currentPropertyId));
         savePendingStay(pendingStay);
         if (pendingStay?.unitId && knowledge.properties?.[pendingStay.unitId]) {
           currentPropertyId = pendingStay.unitId;
@@ -734,7 +721,8 @@ if (root) {
           signal: AbortSignal.timeout(15000),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            propertyId: currentPropertyId || '603326',
+            // the host inbox takes a single home's ID; without one, keep sending the first home so no message is refused
+            propertyId: currentPropertyId && currentPropertyId !== 'all' ? currentPropertyId : '603326',
             session,
             guest_name: guestName,
             guest_contact: guestContact,

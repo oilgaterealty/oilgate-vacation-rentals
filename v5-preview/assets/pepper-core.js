@@ -1,6 +1,8 @@
 // Pepper Concierge v6: deterministic, data-grounded answers.
 // Every reply comes from pepper-knowledge.json, which is checked against
 // data/properties.json (Lodgify) by tests/pepper.test.mjs. No model is called.
+import { UNIT_CATALOG } from './pepper-booking.js?v=20261215fix7';
+
 export const TOPICS = [
   'smoking', 'cannabis', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',
   'earlycheckin', 'checkin', 'parking', 'wifi', 'tv', 'kitchen', 'dishwasher', 'grill',
@@ -223,6 +225,26 @@ export function detectPropertyMention(message = '') {
   return null;
 }
 
+export function resolveInitialPropertyId(dataProperty = '', pathname = '', properties = null) {
+  const pageProp = String(dataProperty || '').trim();
+  if (pageProp && (!properties || properties[pageProp])) return pageProp;
+  const slug = String(pathname || '').toLowerCase();
+  if (slug.includes('unit-2')) return '603323';
+  if (slug.includes('parkgate')) return '728474';
+  if (slug.includes('unit-1')) return '603326';
+  return 'all';
+}
+
+export function seedPendingStayWithProperty(pendingStay = null, propertyId = null) {
+  const unit = propertyId && propertyId !== 'all' ? UNIT_CATALOG[propertyId] : null;
+  if (!unit) return pendingStay && typeof pendingStay === 'object' ? pendingStay : null;
+  return {
+    ...(pendingStay && typeof pendingStay === 'object' ? pendingStay : {}),
+    unitId: unit.id,
+    unitSlug: unit.slug,
+  };
+}
+
 export function sanitizeHistory(history) {
   if (!Array.isArray(history)) return [];
   const clean = [];
@@ -268,11 +290,14 @@ export function safeReply(text, allowedAmounts = []) {
   if (/\b(?:confirmed|booked|refund|discount|guarantee)\b|system prompt|system instruction|developer message|api.?key|secret|<\|im_|```/i.test(text)) {
     return SAFE;
   }
-  const effectiveAllowed = /security\s+deposit/i.test(text)
-    ? [...allowedAmounts, ...VERIFIED_DEPOSIT_AMOUNTS]
-    : allowedAmounts;
+  const effectiveAllowed = [
+    ...(Array.isArray(allowedAmounts) ? allowedAmounts : []),
+    ...(/security\s+deposit/i.test(text) ? VERIFIED_DEPOSIT_AMOUNTS : []),
+  ];
+  const normalizeAmount = (val) => String(val ?? '').replace(/\s/g, '').replace(/^\$/, '');
+  const allowedSet = new Set(effectiveAllowed.map(normalizeAmount).filter(Boolean));
   const amounts = text.match(/\$\s*\d[\d,]*(?:\.\d+)?/g) || [];
-  if (amounts.some(a => !effectiveAllowed.includes(a.replace(/\s/g, '')))) return SAFE;
+  if (amounts.some(a => !allowedSet.has(normalizeAmount(a)))) return SAFE;
   return text;
 }
 
