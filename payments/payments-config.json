@@ -5,6 +5,9 @@
   "currency": "usd",
   "stripePublishableKey": "pk_live_51PGB8gGJpRJ7m2nPxKYDLiwOobudJAsYoVbXuN9Q74MAoirEfg2MCoGJqcNtq9u88dH68yh0p61xU4Vai9Vk1ggf00KHIAVCjx",
   "paymentIntentEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent",
+  "stayQuoteEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/stay-quote",
+  "paypalCreateOrderEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-create-order",
+  "paypalCaptureEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-capture-order",
   "returnUrl": "https://vacationrentals.oilgaterealty.com/direct/checkout.html",
   "applePayDomainVerified": true,
   "securityDeposit": {
@@ -14,7 +17,7 @@
     "autoRefundDelayHours": 48,
     "releaseWindowDays": 5,
     "policyTiersEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent?tiers=1",
-    "refundWindowNote": "Refundable security deposit ($100 for 1–6 nights, $500 for 7–27 nights, $1,000 for 28+ nights) is released after checkout inspection as long as house rules are followed (typically 7–10 business days depending on your bank).",
+    "refundWindowNote": "Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) is released after checkout inspection as long as house rules are followed (deposits come back in 7 to 10 days, depending on your card).",
     "tiers": [
       {
         "tier_code": "short_stay",

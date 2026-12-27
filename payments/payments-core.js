@@ -289,68 +289,126 @@ export function parseIsoDateUtc(value) {
 }
 
 /**
- * Resolve the effective nightly rate (in cents) for a property from prices.json or fallback.
+ * Return today's YYYY-MM-DD in Akron local time (America/New_York).
  */
-export function resolveNightlyRateCents(propertyId, pricesData = null) {
-  const prop = PROPERTIES[String(propertyId)];
-  if (!prop) return null;
-  const liveDirect = pricesData?.properties?.[prop.id]?.channels?.direct?.averageNightly;
-  const rateUsd =
-    typeof liveDirect === 'number' && Number.isFinite(liveDirect) && liveDirect > 0
-      ? liveDirect
-      : prop.fallbackNightlyUsd;
-  return Math.round(rateUsd * 100);
+export function getAkronTodayIso(now = new Date()) {
+  const safeNow = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  const parts = fmt.formatToParts(safeNow);
+  const y = parts.find((p) => p.type === 'year')?.value || '';
+  const m = parts.find((p) => p.type === 'month')?.value || '';
+  const d = parts.find((p) => p.type === 'day')?.value || '';
+  return `${y}-${m}-${d}`;
 }
 
 /**
- * Calculate a deterministic stay quote with $0 cleaning fee, estimated lodging tax,
- * and optional collected refundable security deposit (Option A: automatic capture).
+ * Disabled: stays must be priced strictly from server Lodgify quotes,
+ * never from averaged prices.json rates or static fallbacks.
+ */
+export function resolveNightlyRateCents(_propertyId, _pricesData = null) {
+  return null;
+}
+
+/**
+ * Validate and format a stay quote backed strictly by a live server Lodgify quote.
+ * Refuses past check-in dates in Akron time and never prices a stay from averageNightly.
  */
 export function calculateStayQuote({
   propertyId,
   arrival,
   departure,
   guests = 2,
-  pricesData = null,
   taxRate = DEFAULT_TAX_RATE,
   includeDeposit = false,
   depositAmountCents = null,
   depositTiers = DEFAULT_DEPOSIT_POLICY_TIERS,
-  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS
+  autoRefundDelayHours = DEFAULT_AUTO_REFUND_DELAY_HOURS,
+  serverQuote = null,
+  now = new Date()
 } = {}) {
   const prop = PROPERTIES[String(propertyId)];
   if (!prop) {
-    return { ok: false, error: 'Please select a valid Akron home.' };
+    return { ok: false, code: 'invalid_property', error: 'Please select a valid Akron home.' };
   }
 
   const startMs = parseIsoDateUtc(arrival);
   const endMs = parseIsoDateUtc(departure);
   if (!startMs || !endMs) {
-    return { ok: false, error: 'Please choose valid check-in and check-out dates.' };
+    return { ok: false, code: 'invalid_dates', error: 'Please choose valid check-in and check-out dates.' };
+  }
+
+  const todayAkron = getAkronTodayIso(now);
+  if (arrival < todayAkron) {
+    return { ok: false, code: 'past_checkin_date', error: 'Check-in date cannot be in the past.' };
   }
 
   const nights = Math.round((endMs - startMs) / 86400000);
   if (nights < 1) {
-    return { ok: false, error: 'Check-out must be at least one night after check-in.' };
+    return { ok: false, code: 'invalid_dates', error: 'Check-out must be at least one night after check-in.' };
   }
   if (nights > MAX_NIGHTS) {
-    return { ok: false, error: `Stays over ${MAX_NIGHTS} nights require a direct request.` };
+    return { ok: false, code: 'invalid_nights', error: `Stays over ${MAX_NIGHTS} nights require a direct request.` };
   }
 
   const guestCount = Number(guests);
   if (!Number.isInteger(guestCount) || guestCount < 1 || guestCount > prop.maxGuests) {
     return {
       ok: false,
+      code: 'invalid_guests',
       error: `Guest count must be between 1 and ${prop.maxGuests} for ${prop.name}.`
     };
   }
 
-  const nightlyRateCents = resolveNightlyRateCents(prop.id, pricesData);
-  const lodgingSubtotalCents = nightlyRateCents * nights;
+  if (!serverQuote || typeof serverQuote !== 'object') {
+    return {
+      ok: false,
+      code: 'server_quote_required',
+      error: "We can't load your price right now. Please try again."
+    };
+  }
+
+  const qCurrency = String(serverQuote.currency || '').toUpperCase();
+  const qPropId = String(serverQuote.propertyId || '').trim();
+  const qArrival = String(serverQuote.arrival || '').trim();
+  const qDeparture = String(serverQuote.departure || '').trim();
+  const qGuests = Number(serverQuote.guests);
+  const roomRateCents = Number(serverQuote.roomRateCents);
+  const discountCents = Number(serverQuote.discountCents ?? 0);
+  const feesCents = Number(serverQuote.feesCents ?? 0);
+  const taxCents = Number(serverQuote.taxCents ?? serverQuote.estimatedTaxCents);
+  const stayTotalCents = Number(serverQuote.stayTotalCents);
+
+  if (
+    qCurrency !== 'USD' ||
+    qPropId !== prop.id ||
+    qArrival !== arrival ||
+    qDeparture !== departure ||
+    qGuests !== guestCount ||
+    !Number.isInteger(roomRateCents) || roomRateCents <= 0 ||
+    !Number.isInteger(discountCents) || discountCents > 0 ||
+    !Number.isInteger(feesCents) || feesCents < 0 ||
+    !Number.isInteger(taxCents) || taxCents < 0 ||
+    !Number.isInteger(stayTotalCents) || stayTotalCents <= 0 ||
+    Math.abs((roomRateCents + discountCents + feesCents + taxCents) - stayTotalCents) > 1
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_server_quote',
+      error: "We can't load your price right now. Please try again."
+    };
+  }
+
+  const nightlyRateCents = Math.round(roomRateCents / nights);
+  const lodgingSubtotalCents = roomRateCents + discountCents;
   const cleaningFeeCents = 0;
+  const estimatedTaxCents = taxCents;
+  const discountName = discountCents < 0 ? String(serverQuote.discountName || 'Discount') : null;
   const safeTaxRate = Number.isFinite(Number(taxRate)) && Number(taxRate) >= 0 ? Number(taxRate) : DEFAULT_TAX_RATE;
-  const estimatedTaxCents = Math.round(lodgingSubtotalCents * safeTaxRate);
-  const stayTotalCents = lodgingSubtotalCents + cleaningFeeCents + estimatedTaxCents;
 
   let resolvedDepositCents = 0;
   let depositRule = null;
@@ -390,17 +448,24 @@ export function calculateStayQuote({
     nights,
     guests: guestCount,
     currency: 'usd',
+    roomRateCents,
     nightlyRateCents,
+    discountCents,
+    discountName,
+    feesCents,
     lodgingSubtotalCents,
     cleaningFeeCents,
     taxRate: safeTaxRate,
+    taxCents: estimatedTaxCents,
     estimatedTaxCents,
     stayTotalCents,
     depositAmountCents: resolvedDepositCents,
     depositRule,
     totalCents,
     formatted: {
+      roomRate: formatUsd(roomRateCents),
       nightlyRate: formatUsd(nightlyRateCents),
+      discount: formatUsd(discountCents),
       lodgingSubtotal: formatUsd(lodgingSubtotalCents),
       cleaningFee: formatUsd(cleaningFeeCents),
       estimatedTax: formatUsd(estimatedTaxCents),
@@ -515,7 +580,7 @@ export function calculateDepositQuote({
 /**
  * Parse checkout query parameters for direct stay or standalone deposit mode.
  */
-export function parseCheckoutUrlMode(search = '') {
+export function parseCheckoutUrlMode(search = '', { now = new Date() } = {}) {
   const raw = typeof search === 'string' ? search : '';
   const params = new URLSearchParams(raw.startsWith('?') ? raw.slice(1) : raw);
   const modeParam = (params.get('mode') || '').trim().toLowerCase();
@@ -557,13 +622,54 @@ export function parseCheckoutUrlMode(search = '') {
     }
   }
 
-  const guestsRaw = Number(params.get('guests'));
-  const guests = Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6 ? guestsRaw : null;
+  const paramErrors = [];
+  const rawGuestsParam = params.get('guests');
+  const hasGuestsParam = rawGuestsParam !== null && rawGuestsParam.trim() !== '';
+  const guestsRaw = hasGuestsParam ? Number(rawGuestsParam) : NaN;
+  let guests = null;
+  let invalidGuests = false;
+  if (hasGuestsParam) {
+    if (Number.isInteger(guestsRaw) && guestsRaw >= 1 && guestsRaw <= 6) {
+      guests = guestsRaw;
+    } else {
+      invalidGuests = true;
+      paramErrors.push('Guest count must be between 1 and 6.');
+    }
+  }
 
-  const arrivalRaw = (params.get('checkin_date') || params.get('checkin') || params.get('arrival') || '').trim();
-  const departureRaw = (params.get('checkout_date') || params.get('checkout') || params.get('departure') || '').trim();
-  const safeArrival = parseIsoDateUtc(arrivalRaw) ? arrivalRaw : '';
-  const safeDeparture = parseIsoDateUtc(departureRaw) ? departureRaw : '';
+  const rawArrival = (params.get('checkin_date') || params.get('checkin') || params.get('arrival') || '').trim();
+  const rawDeparture = (params.get('checkout_date') || params.get('checkout') || params.get('departure') || '').trim();
+  const todayAkron = getAkronTodayIso(now);
+  let safeArrival = '';
+  let safeDeparture = '';
+  let invalidArrival = false;
+  let invalidDeparture = false;
+
+  if (rawArrival) {
+    if (!parseIsoDateUtc(rawArrival)) {
+      invalidArrival = true;
+      paramErrors.push('Check-in date in link is invalid.');
+    } else if (checkoutMode !== 'security_deposit_only' && rawArrival < todayAkron) {
+      invalidArrival = true;
+      paramErrors.push('Check-in date cannot be in the past.');
+    } else {
+      safeArrival = rawArrival;
+    }
+  }
+
+  if (rawDeparture) {
+    if (!parseIsoDateUtc(rawDeparture)) {
+      invalidDeparture = true;
+      paramErrors.push('Check-out date in link is invalid.');
+    } else {
+      safeDeparture = rawDeparture;
+    }
+  }
+
+  if (safeArrival && safeDeparture && safeDeparture <= safeArrival) {
+    invalidDeparture = true;
+    paramErrors.push('Check-out date must be after check-in date.');
+  }
 
   const refRaw = (params.get('ref') || params.get('referral') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
 
@@ -577,7 +683,15 @@ export function parseCheckoutUrlMode(search = '') {
     departure: safeDeparture,
     checkinDate: safeArrival,
     checkoutDate: safeDeparture,
+    rawArrival,
+    rawDeparture,
+    rawGuests: hasGuestsParam ? rawGuestsParam.trim() : '',
     guests,
+    invalidArrival,
+    invalidDeparture,
+    invalidGuests,
+    hasInvalidParams: paramErrors.length > 0,
+    paramErrors,
     referralCode: refRaw
   };
 }
@@ -604,7 +718,9 @@ export function buildPaymentIntentPayload({
   channelSource = 'direct',
   saveCard = false,
   referralCode = '',
-  redeemPoints = 0
+  redeemPoints = 0,
+  expectedTotalCents = null,
+  expectedStayTotalCents = null
 } = {}) {
   const mode = CHECKOUT_MODES.includes(checkoutMode) ? checkoutMode : 'stay_with_deposit';
   const cleanChannel = CHANNEL_SOURCES.includes(channelSource)
@@ -650,6 +766,8 @@ export function buildPaymentIntentPayload({
     depositAmountCents: resolvedDepositCents,
     lodgifyReservationId: cleanReservation,
     channelSource: cleanChannel,
+    ...(expectedTotalCents != null ? { expectedTotalCents: Number(expectedTotalCents) } : {}),
+    ...(expectedStayTotalCents != null ? { expectedStayTotalCents: Number(expectedStayTotalCents) } : {}),
     metadata: {
       purpose: resolvedDepositCents > 0 ? 'refundable_security_deposit' : 'direct_stay',
       checkout_mode: mode,
