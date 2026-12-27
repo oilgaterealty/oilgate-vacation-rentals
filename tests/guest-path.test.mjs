@@ -2695,3 +2695,91 @@ test('10. Editable HTML pages use production og:image, canonical/noindex metadat
     }
   }
 });
+
+test('10. Shared mobile tap targets in v5.css meet 44px touch height and 404.html loads Oilgate ID assets', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+  const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
+
+  // .plate keeps at least 44px height in base, <=768px, and <=480px rules
+  assert.match(
+    v5css,
+    /\.plate\s*\{[^}]*min-height:\s*44px/,
+    'Base .plate rule must declare min-height: 44px'
+  );
+
+  // .top ul a meets 44px touch height in base rule
+  assert.match(
+    v5css,
+    /\.top\s+ul\s+a\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*min-height:\s*44px/s,
+    'Base .top ul a rule must use inline-flex with min-height: 44px'
+  );
+
+  // Mobile media queries preserve 44px tap height for .plate and .top ul a
+  const mobile768Start = v5css.indexOf('@media (max-width: 768px)');
+  const mobile480Start = v5css.indexOf('@media (max-width: 480px)', mobile768Start);
+  const reducedMotionStart = v5css.indexOf('@media (prefers-reduced-motion: reduce)', mobile480Start);
+  assert.ok(mobile768Start !== -1 && mobile480Start !== -1 && reducedMotionStart !== -1);
+
+  const mobile768Block = v5css.slice(mobile768Start, mobile480Start);
+  const mobile480Block = v5css.slice(mobile480Start, reducedMotionStart);
+
+  assert.match(
+    mobile768Block,
+    /\.plate\s*\{[^}]*min-height:\s*44px/,
+    '@media (max-width: 768px) .plate must keep min-height: 44px'
+  );
+  assert.match(
+    mobile768Block,
+    /\.top\s+ul\s+a\s*\{[^}]*min-height:\s*44px/,
+    '@media (max-width: 768px) .top ul a must keep min-height: 44px'
+  );
+  assert.match(
+    mobile480Block,
+    /\.plate\s*\{[^}]*min-height:\s*44px/,
+    '@media (max-width: 480px) .plate must keep min-height: 44px'
+  );
+
+  // .faq moves vertical row padding from .faq details onto .faq summary
+  assert.match(
+    v5css,
+    /\.faq\s+details\s*\{[^}]*padding:\s*0\s+2px/,
+    '.faq details must remove vertical padding so .faq summary owns the tap area'
+  );
+  assert.match(
+    v5css,
+    /\.faq\s+summary\s*\{[^}]*min-height:\s*44px[^}]*padding:\s*14px\s+0/s,
+    '.faq summary must own the 14px vertical padding and min-height: 44px'
+  );
+
+  // .social a is enlarged to 44x44px while keeping 16x16px SVG icon centered
+  assert.match(
+    v5css,
+    /\.social\s+a\s*\{[^}]*width:\s*44px[^}]*height:\s*44px[^}]*display:\s*grid[^}]*place-items:\s*center/s,
+    '.social a must be 44x44px with grid centering'
+  );
+  assert.match(
+    v5css,
+    /\.social\s+svg\s*\{[^}]*width:\s*16px[^}]*height:\s*16px/,
+    '.social svg must remain 16x16px'
+  );
+
+  // Stacked footer links reach 44px height while .footer-credits a remains readable inline
+  assert.match(
+    v5css,
+    /footer\.site-footer\s+\.wrap\s+p\s*>\s*a\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*min-height:\s*44px/s,
+    'Stacked footer links (footer.site-footer .wrap p > a) must enforce min-height: 44px'
+  );
+  const creditsLinkRule = v5css.match(/\.footer-credits\s+a\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(creditsLinkRule.length > 0, '.footer-credits a rule must remain defined');
+  assert.equal(creditsLinkRule.includes('display: block'), false, '.footer-credits a must remain inline and readable');
+
+  // 404.html loads root-relative Oilgate ID CSS and JS assets matching index.html version
+  assert.ok(
+    html404.includes('<link rel="stylesheet" href="/v5-preview/assets/og-account.css?v=20261218acct1">'),
+    '404.html must load root-relative /v5-preview/assets/og-account.css?v=20261218acct1'
+  );
+  assert.ok(
+    html404.includes('<script type="module" src="/v5-preview/assets/og-account.js?v=20261218acct1"></script>'),
+    '404.html must load root-relative /v5-preview/assets/og-account.js?v=20261218acct1'
+  );
+});
