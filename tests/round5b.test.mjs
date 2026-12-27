@@ -1881,3 +1881,41 @@ test('5B Item 2 (workflow): prints curl response before exiting with curl exit c
   assert.match(wf, /exit 1/);
   assert.doesNotMatch(wf, /exit 0/);
 });
+
+// ============================================================================
+// GROUP F: Release & Undo Runbooks (#14)
+// ============================================================================
+
+test('5B Item 14 (release-notes): RELEASE.md covers 8 Stripe webhook events (noting refund.failed missing), workflow branch/owner check, PayPal pre-release SQL; UNDO.md excludes old never-paid rows', () => {
+  const rel = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/RELEASE.md'), 'utf8');
+  const undo = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/UNDO.md'), 'utf8');
+
+  const requiredEvents = [
+    'payment_intent.succeeded',
+    'payment_intent.processing',
+    'payment_intent.payment_failed',
+    'payment_intent.canceled',
+    'charge.refunded',
+    'charge.refund.updated',
+    'refund.updated',
+    'refund.failed'
+  ];
+  for (const ev of requiredEvents) {
+    assert.ok(rel.includes(ev), `RELEASE.md must list Stripe webhook event ${ev}`);
+  }
+  assert.match(rel, /refund\.failed.*missing|missing.*refund\.failed|add.*refund\.failed/i);
+  assert.match(rel, /oilgaterealty\/oilgate-vacation-rentals/);
+  assert.match(rel, /default branch/i);
+  assert.match(rel, /last edited/i);
+  assert.match(rel, /op_paypal:pending/);
+  assert.match(rel, /op_paypal:processing/);
+  assert.match(rel, /payment_status\s*=\s*'processing'/);
+  assert.match(rel, /deposit_status\s*=\s*'pending'/);
+  assert.ok(!/sk_live_|sk_test_|whsec_/.test(rel), 'RELEASE.md must never contain secret values');
+
+  // UNDO.md must exclude old never-paid pending_payment rows (not bare IN ('pending_payment', 'processing'))
+  assert.doesNotMatch(undo, /WHERE payment_status IN \('pending_payment', 'processing'\)/);
+  assert.match(undo, /INTERVAL '7 days'/i);
+  assert.match(undo, /op_paypal:pending/);
+  assert.match(undo, /op_paypal:processing/);
+});
