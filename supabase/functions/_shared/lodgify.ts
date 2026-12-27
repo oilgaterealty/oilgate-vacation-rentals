@@ -714,8 +714,8 @@ export async function syncPaidBookingToLodgify(
     if (!createRes.ok) {
       const errCode = safeDbErrorCode('lodgify_create', createRes.status);
       safeLog('error', { op: 'lodgify_create', status: createRes.status, code: errCode, id: opKeyRef });
-      // For ambiguous 5xx, keep creating timestamp so stale recovery looks up by ref first instead of double-POSTing.
-      if (createRes.status < 500) {
+      // Temporary 401/408/409/429 and 5xx keep op_lodgify:creating so recovery looks up by ref first instead of double-POSTing.
+      if (createRes.status >= 400 && createRes.status < 500 && ![401, 408, 409, 429].includes(createRes.status)) {
         await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: errCode });
         await transitionOp(sb, {
           key: opJournalKey,

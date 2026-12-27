@@ -17,6 +17,13 @@ import { assertDbOkSafe, safeLog, SafeOperationError } from './safe-error.ts';
 export const DEPOSIT_LOCK_TTL_MS = 10 * 60 * 1000;
 export const STUCK_REFUND_OP_AGE_MS = 10 * 60 * 1000;
 export const PROVIDER_IDEMPOTENCY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+export const TEMPORARY_PROVIDER_4XX_STATUSES = new Set([401, 408, 409, 429]);
+
+export function isDefiniteProviderRefusal(httpStatus: number): boolean {
+  return httpStatus >= 400 && httpStatus < 500 && !TEMPORARY_PROVIDER_4XX_STATUSES.has(httpStatus);
+}
 
 export const DEPOSIT_REFUND_PURPOSES = new Set([
   'auto_refundable_security_deposit_refund',
@@ -151,6 +158,335 @@ export function depositRefundOpKey(depositId: string, seq: number): string {
 
 export function depositReviewKey(depositId: string): string {
   return `op:deposit-review:${depositId}`;
+}
+
+export function depositRefundAttributionKey(depositId: string, refundId: string): string {
+  return `op:refund-attribution:${depositId}:${refundId}`;
+}
+
+export function depositFailedAckKey(depositId: string, refundId: string): string {
+  return `op:deposit-failed-ack:${depositId}:${refundId}`;
+}
+
+export function depositPendingTrackKey(depositId: string, refundId: string): string {
+  return `op:deposit-pending:${depositId}:${refundId}`;
+}
+
+export interface DepositAuxOps {
+  ok: boolean;
+  status: number;
+  attributions: Map<string, 'stay' | 'deposit'>;
+  ackedFailedIds: Set<string>;
+  knownOpKeys: Set<string>;
+  knownIdempotencyKeys: Set<string>;
+  refundOps: OpJournalRow[];
+  pendingTrackOps: OpJournalRow[];
+}
+
+export async function readDepositAuxOps(sb: SupabaseCtx, depositId: string): Promise<DepositAuxOps> {
+  const res = await listOpsByChargeId(sb, depositChargeGroupKey(depositId));
+  const attributions = new Map<string, 'stay' | 'deposit'>();
+  const ackedFailedIds = new Set<string>();
+  const knownOpKeys = new Set<string>();
+  const knownIdempotencyKeys = new Set<string>();
+  const refundOps: OpJournalRow[] = [];
+  const pendingTrackOps: OpJournalRow[] = [];
+
+  if (!res.ok) {
+    return { ok: false, status: res.status || 503, attributions, ackedFailedIds, knownOpKeys, knownIdempotencyKeys, refundOps, pendingTrackOps };
+  }
+
+  const refundPrefix = `op:deposit-refund:${depositId}:`;
+  const attrPrefix = `op:refund-attribution:${depositId}:`;
+  const ackPrefix = `op:deposit-failed-ack:${depositId}:`;
+  const pendingPrefix = `op:deposit-pending:${depositId}:`;
+
+  for (const r of res.rows) {
+    const key = String(r.stripe_event_id || '');
+    const evType = String(r.event_type || '');
+    const sum = r.payload_summary || {};
+    const rid = String(r.refund_id || sum.refund_id || '').trim();
+
+    if (key.startsWith(refundPrefix)) {
+      refundOps.push(r);
+      knownOpKeys.add(key);
+      if (sum.idempotency_key) knownIdempotencyKeys.add(String(sum.idempotency_key));
+    } else if (key.startsWith(attrPrefix)) {
+      if (rid && evType === 'op_refund_attribution:stay') attributions.set(rid, 'stay');
+      else if (rid && evType === 'op_refund_attribution:deposit') attributions.set(rid, 'deposit');
+    } else if (key.startsWith(ackPrefix)) {
+      if (rid && evType === 'op_deposit_failed_ack:acked') ackedFailedIds.add(rid);
+    } else if (key.startsWith(pendingPrefix)) {
+      pendingTrackOps.push(r);
+    }
+  }
+
+  refundOps.sort((a, b) => Number(a.payload_summary?.seq ?? 0) - Number(b.payload_summary?.seq ?? 0));
+  return { ok: true, status: 200, attributions, ackedFailedIds, knownOpKeys, knownIdempotencyKeys, refundOps, pendingTrackOps };
+}
+
+export async function recordRefundAttribution(
+  sb: SupabaseCtx,
+  row: DepositRowLike,
+  refundId: string,
+  attribution: 'stay' | 'deposit',
+  provider: 'stripe' | 'paypal',
+  nowIso: string
+): Promise<{ ok: boolean; status: number }> {
+  const key = depositRefundAttributionKey(row.id, refundId);
+  const toState = `op_refund_attribution:${attribution}`;
+  const summary: Record<string, unknown> = {
+    deposit_id: row.id,
+    deposit_ref: row.deposit_ref,
+    refund_id: refundId,
+    action: attribution,
+    reason_code: attribution === 'stay' ? 'manual_attributed_stay' : 'manual_attributed_deposit',
+    provider
+  };
+  const claim = await tryClaimOp(sb, {
+    key,
+    state: toState,
+    chargeId: depositChargeGroupKey(row.id),
+    refundId,
+    summary,
+    nowIso
+  });
+  if (claim.claimed) return { ok: true, status: 200 };
+  if (claim.error) return { ok: false, status: claim.status || 503 };
+  if (claim.row?.event_type === toState) return { ok: true, status: 200 };
+  const tr = await transitionOp(sb, {
+    key,
+    fromStates: [String(claim.row?.event_type || 'op_refund_attribution:stay')],
+    toState,
+    chargeId: depositChargeGroupKey(row.id),
+    refundId,
+    summary,
+    nowIso
+  });
+  return { ok: tr.ok, status: tr.status || (tr.ok ? 200 : 409) };
+}
+
+export async function ackFailedRefundId(
+  sb: SupabaseCtx,
+  depositId: string,
+  depositRef: string,
+  failedRefundId: string,
+  nowIso: string
+): Promise<void> {
+  if (!failedRefundId) return;
+  const key = depositFailedAckKey(depositId, failedRefundId);
+  const summary = { deposit_id: depositId, deposit_ref: depositRef, refund_id: failedRefundId, reason_code: 'failed_refund_acknowledged' };
+  const claim = await tryClaimOp(sb, {
+    key,
+    state: 'op_deposit_failed_ack:acked',
+    chargeId: depositChargeGroupKey(depositId),
+    refundId: failedRefundId,
+    summary,
+    nowIso
+  });
+  if (!claim.claimed && !claim.error && claim.row && claim.row.event_type !== 'op_deposit_failed_ack:acked') {
+    await transitionOp(sb, {
+      key,
+      fromStates: [claim.row.event_type],
+      toState: 'op_deposit_failed_ack:acked',
+      chargeId: depositChargeGroupKey(depositId),
+      refundId: failedRefundId,
+      summary,
+      nowIso
+    });
+  }
+}
+
+export async function trackPendingRefundOp(
+  sb: SupabaseCtx,
+  row: DepositRowLike,
+  refundId: string,
+  provider: 'stripe' | 'paypal',
+  nowIso: string
+): Promise<void> {
+  if (!refundId) return;
+  const key = depositPendingTrackKey(row.id, refundId);
+  // Check if an active op:deposit-refund row already tracks this refundId as pending.
+  const opsRes = await listDepositRefundOps(sb, row.id);
+  if (opsRes.ok) {
+    const hasPendingOp = opsRes.ops.some(
+      (o) => o.event_type === 'op_deposit_refund:pending' && (o.refund_id === refundId || String(o.payload_summary?.refund_id || '') === refundId)
+    );
+    if (hasPendingOp) return;
+  }
+  await tryClaimOp(sb, {
+    key,
+    state: 'op_deposit_pending:active',
+    chargeId: depositChargeGroupKey(row.id),
+    refundId,
+    summary: {
+      deposit_id: row.id,
+      deposit_ref: row.deposit_ref,
+      refund_id: refundId,
+      provider,
+      started_at: nowIso
+    },
+    nowIso
+  });
+}
+
+export async function recordDepositReviewFlag(
+  sb: SupabaseCtx,
+  row: DepositRowLike,
+  reasonCode: string,
+  refundId: string | null,
+  nowIso: string
+): Promise<void> {
+  const revKey = depositReviewKey(row.id);
+  const revSummary: Record<string, unknown> = {
+    deposit_id: row.id,
+    deposit_ref: row.deposit_ref,
+    booking_ref: row.booking_ref || null,
+    failed_refund_id: refundId,
+    reason_code: reasonCode,
+    needs_review_code: reasonCode
+  };
+  const revClaim = await tryClaimOp(sb, {
+    key: revKey,
+    state: 'op_deposit_review:needs_review',
+    chargeId: depositChargeGroupKey(row.id),
+    refundId,
+    summary: revSummary,
+    nowIso
+  });
+  if (!revClaim.claimed && !revClaim.error && revClaim.row) {
+    await transitionOp(sb, {
+      key: revKey,
+      fromStates: [revClaim.row.event_type],
+      toState: 'op_deposit_review:needs_review',
+      chargeId: depositChargeGroupKey(row.id),
+      refundId,
+      receivedAt: nowIso,
+      summary: revSummary,
+      nowIso
+    });
+  }
+}
+
+export async function resolveDepositReviewOp(
+  sb: SupabaseCtx,
+  depositId: string,
+  depositRef: string,
+  reasonCode: string,
+  nowIso: string,
+  opts: { resolveRefundNeedsReview?: boolean; ackFailed?: boolean } = {}
+): Promise<void> {
+  const revKey = depositReviewKey(depositId);
+  const revRead = await readOp(sb, revKey);
+  if (revRead.ok && revRead.row) {
+    if (opts.ackFailed) {
+      const failedId = String(revRead.row.refund_id || revRead.row.payload_summary?.failed_refund_id || '').trim();
+      if (failedId) {
+        await ackFailedRefundId(sb, depositId, depositRef, failedId, nowIso);
+      }
+    }
+    if (revRead.row.event_type === 'op_deposit_review:needs_review') {
+      await transitionOp(sb, {
+        key: revKey,
+        fromStates: ['op_deposit_review:needs_review'],
+        toState: 'op_deposit_review:resolved',
+        chargeId: depositChargeGroupKey(depositId),
+        summary: { deposit_id: depositId, deposit_ref: depositRef, reason_code: reasonCode },
+        nowIso
+      });
+    }
+  }
+
+  const aux = await readDepositAuxOps(sb, depositId);
+  if (!aux.ok) return;
+
+  if (opts.resolveRefundNeedsReview) {
+    for (const op of aux.refundOps) {
+      if (op.event_type === 'op_deposit_refund:needs_review') {
+        await transitionOp(sb, {
+          key: op.stripe_event_id,
+          fromStates: ['op_deposit_refund:needs_review'],
+          toState: 'op_deposit_refund:resolved',
+          chargeId: depositChargeGroupKey(depositId),
+          summary: { ...(op.payload_summary || {}), reason_code: reasonCode },
+          nowIso
+        });
+      }
+    }
+  }
+
+  if (reasonCode === 'deposit_refunded_full' || reasonCode === 'deposit_retained') {
+    for (const pOp of aux.pendingTrackOps) {
+      if (pOp.event_type === 'op_deposit_pending:active') {
+        await transitionOp(sb, {
+          key: pOp.stripe_event_id,
+          fromStates: ['op_deposit_pending:active'],
+          toState: 'op_deposit_pending:resolved',
+          chargeId: depositChargeGroupKey(depositId),
+          summary: { ...(pOp.payload_summary || {}), reason_code: reasonCode },
+          nowIso
+        });
+      }
+    }
+  }
+}
+
+export async function reconcileDepositRefundOpsFromEntries(
+  sb: SupabaseCtx,
+  depositId: string,
+  entries: LedgerRefundEntry[],
+  nowIso: string
+): Promise<void> {
+  if (!entries.length) return;
+  const aux = await readDepositAuxOps(sb, depositId);
+  if (!aux.ok) return;
+
+  for (const e of entries) {
+    if (!e?.id) continue;
+    if (e.state === 'settled') {
+      for (const op of aux.refundOps) {
+        const matches = op.refund_id === e.id || String(op.payload_summary?.refund_id || '') === e.id;
+        if (matches && (op.event_type === 'op_deposit_refund:pending' || op.event_type === 'op_deposit_refund:creating')) {
+          await transitionOp(sb, {
+            key: op.stripe_event_id,
+            fromStates: [op.event_type],
+            toState: 'op_deposit_refund:settled',
+            chargeId: depositChargeGroupKey(depositId),
+            refundId: e.id,
+            summary: { ...(op.payload_summary || {}), refund_id: e.id },
+            nowIso
+          });
+        }
+      }
+      const pKey = depositPendingTrackKey(depositId, e.id);
+      const pOp = aux.pendingTrackOps.find((p) => p.stripe_event_id === pKey);
+      if (pOp && pOp.event_type === 'op_deposit_pending:active') {
+        await transitionOp(sb, {
+          key: pKey,
+          fromStates: ['op_deposit_pending:active'],
+          toState: 'op_deposit_pending:resolved',
+          chargeId: depositChargeGroupKey(depositId),
+          refundId: e.id,
+          summary: { ...(pOp.payload_summary || {}), reason_code: 'refund_settled' },
+          nowIso
+        });
+      }
+    } else if (e.state === 'failed' || e.state === 'canceled') {
+      const pKey = depositPendingTrackKey(depositId, e.id);
+      const pOp = aux.pendingTrackOps.find((p) => p.stripe_event_id === pKey);
+      if (pOp && pOp.event_type === 'op_deposit_pending:active') {
+        await transitionOp(sb, {
+          key: pKey,
+          fromStates: ['op_deposit_pending:active'],
+          toState: 'op_deposit_pending:resolved',
+          chargeId: depositChargeGroupKey(depositId),
+          refundId: e.id,
+          summary: { ...(pOp.payload_summary || {}), reason_code: `refund_${e.state}` },
+          nowIso
+        });
+      }
+    }
+  }
 }
 
 function latestRowTimestampMs(row: OpJournalRow | null | undefined): number {
@@ -523,7 +859,9 @@ export async function flagDepositRefundFailedNeedsReview(
   row: DepositRowLike,
   ledger: DepositLedgerSummary,
   failedRefundId: string,
-  nowIso: string
+  nowIso: string,
+  reasonCode: string = 'refund_failed_needs_review',
+  opReasonCode: string = 'refund_failed_after_settled'
 ): Promise<{ newStatus: string; settledCents: number }> {
   const depositCap = Math.max(0, Math.round(Number(row.deposit_amount_cents || 0)));
   const newSettled = Math.min(depositCap, Math.max(0, ledger.settledCents));
@@ -540,10 +878,10 @@ export async function flagDepositRefundFailedNeedsReview(
     ...(isPaypal ? {} : { stripe_refund_id: nextRefundId }),
     refunded_at: newSettled > 0 ? nowIso : null,
     claim_hold: true,
-    claim_hold_reason: 'refund_failed_needs_review',
+    claim_hold_reason: reasonCode,
     claim_hold_at: nowIso,
     claim_hold_by: 'system_refund_failed',
-    auto_refund_error: 'refund_failed_needs_review',
+    auto_refund_error: reasonCode,
     updated_at: nowIso
   };
 
@@ -568,7 +906,7 @@ export async function flagDepositRefundFailedNeedsReview(
     ...(isPaypal ? {} : { stripe_refund_id: nextRefundId }),
     refunded_at: newSettled > 0 ? nowIso : null,
     claim_hold: true,
-    claim_hold_reason: 'refund_failed_needs_review',
+    claim_hold_reason: reasonCode,
     claim_hold_at: nowIso,
     claim_hold_by: 'system_refund_failed',
     deposit_released_at: newStatus === 'refunded_full' ? nowIso : null,
@@ -576,7 +914,7 @@ export async function flagDepositRefundFailedNeedsReview(
   };
   await syncLinkedBookingForDeposit(sb, row, bkPatch);
 
-  // Mark matching op:deposit-refund row as failed.
+  // Mark matching op:deposit-refund row as failed & close pending tracker if any.
   const opsRes = await listDepositRefundOps(sb, row.id);
   if (opsRes.ok) {
     for (const op of opsRes.ops) {
@@ -588,12 +926,23 @@ export async function flagDepositRefundFailedNeedsReview(
             toState: 'op_deposit_refund:failed',
             chargeId: depositChargeGroupKey(row.id),
             refundId: failedRefundId,
-            summary: { ...(op.payload_summary || {}), error_code: 'refund_failed_after_settled' },
+            summary: { ...(op.payload_summary || {}), error_code: opReasonCode },
             nowIso
           });
         }
       }
     }
+  }
+  if (failedRefundId) {
+    await transitionOp(sb, {
+      key: depositPendingTrackKey(row.id, failedRefundId),
+      fromStates: ['op_deposit_pending:active'],
+      toState: 'op_deposit_pending:resolved',
+      chargeId: depositChargeGroupKey(row.id),
+      refundId: failedRefundId,
+      summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, refund_id: failedRefundId, reason_code: opReasonCode },
+      nowIso
+    });
   }
 
   // Record review flag in op-journal for safety sweep alerting.
@@ -603,8 +952,8 @@ export async function flagDepositRefundFailedNeedsReview(
     deposit_ref: row.deposit_ref,
     booking_ref: row.booking_ref || null,
     failed_refund_id: failedRefundId,
-    reason_code: 'refund_failed_after_settled',
-    needs_review_code: 'refund_failed_needs_review',
+    reason_code: opReasonCode,
+    needs_review_code: reasonCode,
     settled_cents: newSettled
   };
   const revClaim = await tryClaimOp(sb, {
@@ -628,7 +977,7 @@ export async function flagDepositRefundFailedNeedsReview(
     });
   }
 
-  safeLog('error', { op: 'deposit_refund_failed_reopen', status: 409, code: 'refund_failed_needs_review', id: row.deposit_ref || row.id });
+  safeLog('error', { op: 'deposit_refund_failed_reopen', status: 409, code: reasonCode, id: row.deposit_ref || row.id });
   return { newStatus, settledCents: newSettled };
 }
 
@@ -888,11 +1237,15 @@ export async function claimNextRefundSeqOp(
 export function classifyStripeRefundAttribution(
   r: Record<string, unknown>,
   row: DepositRowLike,
-  knownDepositRefundIds: Set<string> = new Set()
+  knownDepositRefundIds: Set<string> = new Set(),
+  manualAttributions?: Map<string, 'stay' | 'deposit'>
 ): 'deposit' | 'other' | 'ambiguous' {
   const meta = (r?.metadata || {}) as Record<string, unknown>;
   const purpose = String(meta.purpose || '').trim();
-  const rid = typeof r?.id === 'string' ? r.id : '';
+  const rid = typeof r?.id === 'string' ? r.id.trim() : '';
+  if (rid && manualAttributions?.has(rid)) {
+    return manualAttributions.get(rid) === 'stay' ? 'other' : 'deposit';
+  }
   if (rid && knownDepositRefundIds.has(rid)) return 'deposit';
   if (meta.deposit_id && String(meta.deposit_id) === String(row.id)) return 'deposit';
   if (meta.deposit_ref && String(meta.deposit_ref) === String(row.deposit_ref)) return 'deposit';
@@ -926,15 +1279,65 @@ export function parseMoneyToCentsStrict(val: unknown): number | null {
   return Math.round(num * 100);
 }
 
+async function isStripeChargeFullyRefunded(
+  stripeSecret: string,
+  row: DepositRowLike,
+  ambChargeObj: Record<string, unknown> | null,
+  ambChargeId: string | null,
+  fetchImpl: typeof fetch
+): Promise<boolean> {
+  if (ambChargeObj) {
+    const chAmt = Number(ambChargeObj.amount || 0);
+    const chRef = Number(ambChargeObj.amount_refunded || 0);
+    if (ambChargeObj.refunded === true || (chAmt > 0 && chRef >= chAmt)) return true;
+    return false;
+  }
+  const chId = ambChargeId || (typeof row.deposit_charge_id === 'string' && !row.deposit_charge_id.startsWith('paypal:') ? row.deposit_charge_id : null);
+  try {
+    if (chId) {
+      const chRes = await fetchImpl(`https://api.stripe.com/v1/charges/${encodeURIComponent(chId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${stripeSecret}` }
+      });
+      if (!chRes.ok) return false;
+      const chJson = (await chRes.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!chJson) return false;
+      const chAmt = Number(chJson.amount || 0);
+      const chRef = Number(chJson.amount_refunded || 0);
+      return chJson.refunded === true || (chAmt > 0 && chRef >= chAmt);
+    }
+    if (row.deposit_payment_intent_id) {
+      const piRes = await fetchImpl(
+        `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(row.deposit_payment_intent_id)}?expand[]=latest_charge`,
+        { method: 'GET', headers: { Authorization: `Bearer ${stripeSecret}` } }
+      );
+      if (!piRes.ok) return false;
+      const piJson = (await piRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const lc = piJson?.latest_charge && typeof piJson.latest_charge === 'object'
+        ? (piJson.latest_charge as Record<string, unknown>)
+        : null;
+      if (!lc) return false;
+      const chAmt = Number(lc.amount || 0);
+      const chRef = Number(lc.amount_refunded || 0);
+      return lc.refunded === true || (chAmt > 0 && chRef >= chAmt);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function fetchAllStripeDepositRefunds(
   stripeSecret: string,
   row: DepositRowLike,
   fetchImpl: typeof fetch,
-  knownDepositRefundIds: Set<string> = new Set()
+  knownDepositRefundIds: Set<string> = new Set(),
+  opts: { manualAttributions?: Map<string, 'stay' | 'deposit'>; chargeFullRefunded?: boolean } = {}
 ): Promise<{
   ok: boolean;
   status: number;
   code: string;
+  ambiguousRefundId?: string | null;
   refunds: LedgerRefundEntry[];
   settledCents: number;
   pendingCents: number;
@@ -963,6 +1366,7 @@ export async function fetchAllStripeDepositRefunds(
   }
 
   const allEntries: LedgerRefundEntry[] = [];
+  const ambiguousEntries: Array<LedgerRefundEntry & { chargeObj: Record<string, unknown> | null }> = [];
   let latestChargeId: string | null = null;
   let startingAfter: string | null = null;
   const seenIds = new Set<string>();
@@ -1027,27 +1431,38 @@ export async function fetchAllStripeDepositRefunds(
       if (seenIds.has(rid)) continue;
       seenIds.add(rid);
 
-      const attribution = classifyStripeRefundAttribution(r, row, knownDepositRefundIds);
+      const attribution = classifyStripeRefundAttribution(r, row, knownDepositRefundIds, opts.manualAttributions);
+      const chargeObj = r?.charge && typeof r.charge === 'object' ? (r.charge as Record<string, unknown>) : null;
+      const chargeId = typeof r?.charge === 'string'
+        ? r.charge
+        : (typeof chargeObj?.id === 'string' ? chargeObj.id : null);
+      if (!latestChargeId && chargeId) latestChargeId = chargeId;
+      const meta = (r?.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>;
+      const entryState = mapStripeRefundStatus(r?.status);
+
       if (attribution === 'ambiguous') {
-        const st = mapStripeRefundStatus(r?.status);
-        if (st === 'settled' || st === 'pending') {
-          safeLog('error', { op: 'stripe_list_refunds', status: 409, code: 'ambiguous_refund_attribution', id: row.id });
-          return {
-            ok: false, status: 409, code: 'ambiguous_refund_attribution',
-            refunds: [], settledCents: 0, pendingCents: 0, reservedCents: 0,
-            latestRefundId: null, latestSettledRefundId: null, latestChargeId: null
-          };
+        if (entryState === 'settled' || entryState === 'pending') {
+          ambiguousEntries.push({
+            id: rid,
+            cents: rawAmt,
+            state: entryState,
+            source: 'stripe',
+            chargeId,
+            chargeObj,
+            opKey: typeof meta.op_key === 'string' ? meta.op_key : null,
+            idempotencyKey: typeof meta.idempotency_key === 'string' ? meta.idempotency_key : null,
+            claimKey: typeof meta.claim_key === 'string' ? meta.claim_key : null,
+            verifiedFromProvider: true
+          });
         }
+        continue;
       }
       if (attribution !== 'deposit') continue;
 
-      const chargeId = typeof r?.charge === 'string' ? r.charge : null;
-      const meta = (r?.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>;
-      if (!latestChargeId && chargeId) latestChargeId = chargeId;
       allEntries.push({
         id: rid,
         cents: rawAmt,
-        state: mapStripeRefundStatus(r?.status),
+        state: entryState,
         source: 'stripe',
         chargeId,
         opKey: typeof meta.op_key === 'string' ? meta.op_key : null,
@@ -1058,6 +1473,34 @@ export async function fetchAllStripeDepositRefunds(
     }
 
     if (!hasMore) {
+      if (ambiguousEntries.length > 0) {
+        const firstAmb = ambiguousEntries[0];
+        const fullRefunded = opts.chargeFullRefunded === true || await isStripeChargeFullyRefunded(
+          stripeSecret,
+          row,
+          firstAmb.chargeObj,
+          firstAmb.chargeId || latestChargeId,
+          fetchImpl
+        );
+        const hasSettledAmb = ambiguousEntries.some((e) => e.state === 'settled');
+        if (fullRefunded && hasSettledAmb) {
+          const cap = Math.max(0, Math.round(Number(row.deposit_amount_cents || 0)));
+          for (const ae of ambiguousEntries) {
+            if (ae.state !== 'settled') continue;
+            const { chargeObj: _drop, ...clean } = ae;
+            allEntries.push({ ...clean, cents: Math.min(clean.cents, cap) });
+          }
+        } else {
+          safeLog('error', { op: 'stripe_list_refunds', status: 409, code: 'ambiguous_refund_attribution', id: row.id });
+          return {
+            ok: false, status: 409, code: 'ambiguous_refund_attribution',
+            ambiguousRefundId: firstAmb.id,
+            refunds: [], settledCents: 0, pendingCents: 0, reservedCents: 0,
+            latestRefundId: null, latestSettledRefundId: null, latestChargeId
+          };
+        }
+      }
+
       const map: Record<string, { cents: number; state: RefundEntryState; source?: string }> = {};
       for (const e of allEntries) map[e.id] = { cents: e.cents, state: e.state, source: e.source };
       const totals = computeLedgerTotals(map, row.deposit_amount_cents);
@@ -1090,6 +1533,37 @@ export async function fetchAllStripeDepositRefunds(
   };
 }
 
+export function classifyPaypalRefundAttribution(
+  r: Record<string, unknown>,
+  row: DepositRowLike,
+  knownDepositRefundIds: Set<string> = new Set(),
+  opts: { manualAttributions?: Map<string, 'stay' | 'deposit'>; knownOpKeys?: Set<string>; knownIdempotencyKeys?: Set<string> } = {}
+): 'deposit' | 'other' | 'ambiguous' {
+  const rid = typeof r?.id === 'string' ? r.id.trim() : '';
+  if (rid && opts.manualAttributions?.has(rid)) {
+    return opts.manualAttributions.get(rid) === 'stay' ? 'other' : 'deposit';
+  }
+  if (rid && knownDepositRefundIds.has(rid)) return 'deposit';
+
+  const custom = String(r?.custom_id || '').trim();
+  const invoice = String(r?.invoice_id || '').trim();
+  const isOurs =
+    (custom && opts.knownOpKeys?.has(custom)) ||
+    (invoice && opts.knownIdempotencyKeys?.has(invoice)) ||
+    custom.startsWith(`op:deposit-refund:${row.id}:`) ||
+    invoice.startsWith(`ovr-pp-auto-refund-${row.id}`) ||
+    invoice.startsWith(`ovr-pp-claim-resolve-${row.id}`) ||
+    (Boolean(row.deposit_ref) && (custom.includes(row.deposit_ref) || invoice.includes(row.deposit_ref))) ||
+    custom.includes('security_deposit_refund') ||
+    custom.includes('damage_claim_resolution_refund') ||
+    custom.includes('auto_refundable_security_deposit_refund');
+  if (isOurs) return 'deposit';
+
+  if (isStayOnlyPaypalRefund(r)) return 'other';
+  const isLinkedCombined = Boolean(row.booking_ref || row.booking_id);
+  return isLinkedCombined ? 'ambiguous' : 'deposit';
+}
+
 function isStayOnlyPaypalRefund(r: Record<string, unknown>): boolean {
   const custom = String(r?.custom_id || '').toLowerCase();
   const invoice = String(r?.invoice_id || '').toLowerCase();
@@ -1108,11 +1582,13 @@ export async function fetchPayPalDepositRefunds(
   orderId: string | null,
   row: DepositRowLike,
   fetchImpl: typeof fetch,
-  knownDepositRefundIds: Set<string> = new Set()
+  knownDepositRefundIds: Set<string> = new Set(),
+  opts: { manualAttributions?: Map<string, 'stay' | 'deposit'>; knownOpKeys?: Set<string>; knownIdempotencyKeys?: Set<string> } = {}
 ): Promise<{
   ok: boolean;
   status: number;
   code: string;
+  ambiguousRefundId?: string | null;
   refunds: LedgerRefundEntry[];
   settledCents: number;
   pendingCents: number;
@@ -1201,6 +1677,8 @@ export async function fetchPayPalDepositRefunds(
   }
 
   const capStatus = String((capJson as Record<string, unknown>).status || '').toUpperCase();
+  const capAmountObj = ((capJson as Record<string, unknown>).amount || {}) as Record<string, unknown>;
+  const capAmountCents = parseMoneyToCentsStrict(capAmountObj.value);
   const list = rawRefunds || [];
   if ((capStatus === 'REFUNDED' || capStatus === 'PARTIALLY_REFUNDED') && list.length === 0) {
     safeLog('error', { op: 'paypal_get_capture', status: 502, code: 'paypal_refund_history_incomplete', id: row.id });
@@ -1212,6 +1690,9 @@ export async function fetchPayPalDepositRefunds(
   }
 
   const entries: LedgerRefundEntry[] = [];
+  const ambiguousEntries: LedgerRefundEntry[] = [];
+  let totalAllSettledCents = 0;
+
   for (const r of list) {
     const rid = typeof r?.id === 'string' ? r.id.trim() : '';
     const amountObj = (r?.amount || {}) as Record<string, unknown>;
@@ -1223,18 +1704,52 @@ export async function fetchPayPalDepositRefunds(
         latestRefundId: null, latestSettledRefundId: null
       };
     }
-    if (isStayOnlyPaypalRefund(r) && !knownDepositRefundIds.has(rid)) {
-      continue;
-    }
-    entries.push({
+    const rState = mapPaypalRefundStatus(r?.status);
+    if (rState === 'settled') totalAllSettledCents += cents;
+
+    const attribution = classifyPaypalRefundAttribution(r, row, knownDepositRefundIds, opts);
+    if (attribution === 'other') continue;
+
+    const entry: LedgerRefundEntry = {
       id: rid,
       cents,
-      state: mapPaypalRefundStatus(r?.status),
+      state: rState,
       source: 'paypal',
       invoiceId: typeof r?.invoice_id === 'string' ? r.invoice_id : null,
       customId: typeof r?.custom_id === 'string' ? r.custom_id : null,
       verifiedFromProvider: true
-    });
+    };
+    if (attribution === 'ambiguous') {
+      if (rState === 'settled' || rState === 'pending') {
+        ambiguousEntries.push(entry);
+      }
+      continue;
+    }
+    entries.push(entry);
+  }
+
+  if (ambiguousEntries.length > 0) {
+    const isFullCaptureRefund =
+      capStatus === 'REFUNDED' &&
+      capAmountCents !== null &&
+      capAmountCents > 0 &&
+      totalAllSettledCents >= capAmountCents;
+    const hasSettledAmb = ambiguousEntries.some((e) => e.state === 'settled');
+    if (isFullCaptureRefund && hasSettledAmb) {
+      const cap = Math.max(0, Math.round(Number(row.deposit_amount_cents || 0)));
+      for (const ae of ambiguousEntries) {
+        if (ae.state !== 'settled') continue;
+        entries.push({ ...ae, cents: Math.min(ae.cents, cap) });
+      }
+    } else {
+      safeLog('error', { op: 'paypal_get_capture', status: 409, code: 'ambiguous_refund_attribution', id: row.id });
+      return {
+        ok: false, status: 409, code: 'ambiguous_refund_attribution',
+        ambiguousRefundId: ambiguousEntries[0].id,
+        refunds: [], settledCents: 0, pendingCents: 0, reservedCents: 0,
+        latestRefundId: null, latestSettledRefundId: null
+      };
+    }
   }
 
   const map: Record<string, { cents: number; state: RefundEntryState; source?: string }> = {};
