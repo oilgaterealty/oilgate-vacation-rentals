@@ -282,6 +282,7 @@ async function releaseSweepLock(sb: SupabaseCtx, leaseToken: string | undefined,
 }
 
 async function runSafetySweep(opts: {
+  getEnv: (key: string) => string | undefined;
   sb: SupabaseCtx;
   dryRun: boolean;
   includeAllOpen?: boolean;
@@ -411,7 +412,7 @@ async function runSafetySweep(opts: {
           source,
           lodgifyApiKey,
           sb.fetchImpl,
-          { nowMs }
+          { nowMs, getEnv: opts.getEnv }
         );
         if (syncRes.action === 'synced' || syncRes.action === 'skipped_already_synced') {
           sweep.unsyncedSynced += 1;
@@ -744,7 +745,7 @@ async function runSafetySweep(opts: {
               'PayPal',
               lodgifyApiKey,
               sb.fetchImpl,
-              { nowMs }
+              { nowMs, getEnv: opts.getEnv }
             );
             if (syncRes.action !== 'synced' && syncRes.action !== 'skipped_already_synced' && syncRes.action !== 'skipped_deposit_only') {
               addCandidate(syncRes.error || `lodgify_${syncRes.action}`, ref);
@@ -957,6 +958,29 @@ async function runSafetySweep(opts: {
           if (/ambiguous|needs_review|refund_failed/i.test(errStr)) {
             addCandidate(errStr, d.deposit_ref || d.id);
           }
+        }
+      }
+    }
+
+    // Reconcile only by alert. A missing webhook is never a reason to charge or refund again.
+    if (!dryRun && stripeSecret && budget > 0) {
+      const range = new URLSearchParams({
+        payment_status: 'in.(pending_payment,failed,processing)', stripe_payment_intent_id: 'not.is.null',
+        created_at: 'gte.' + new Date(nowMs - SEVEN_DAYS_MS).toISOString(),
+        select: 'booking_ref,stripe_payment_intent_id', order: 'created_at.desc', limit: String(budget)
+      });
+      range.append('created_at', 'lte.' + tenMinAgoIso);
+      const res = await sb.fetchImpl(`${sb.supabaseUrl}/rest/v1/ovr_bookings?${range}`, { headers: sb.dbHeaders }).catch(() => null);
+      const rows = res?.ok ? await res.json().catch(() => null) : null;
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const pi = String(row.stripe_payment_intent_id || '');
+          if (!pi.startsWith('pi_')) continue;
+          const live = await sb.fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(pi)}`, {
+            headers: { Authorization: `Bearer ${stripeSecret}` }
+          }).catch(() => null);
+          const data = live?.ok ? await live.json().catch(() => null) : null;
+          if (data?.status === 'succeeded') addCandidate('stripe_succeeded_booking_unpaid', row.booking_ref || pi);
         }
       }
     }
@@ -1830,6 +1854,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   };
 
   const { sweep, needsPerson } = await runSafetySweep({
+    getEnv,
     sb,
     dryRun,
     includeAllOpen,

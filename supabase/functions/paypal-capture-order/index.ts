@@ -585,7 +585,7 @@ export async function handlePaypalCaptureOrder(
               fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
               lodgifyApiKey,
               fetchImpl,
-              { nowMs: now.getTime() }
+              { nowMs: now.getTime(), getEnv }
             );
             return jsonResponse({
               ok: true,
@@ -1484,7 +1484,7 @@ export async function handlePaypalCaptureOrder(
         fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
         lodgifyApiKey,
         fetchImpl,
-        { nowMs: now.getTime() }
+        { nowMs: now.getTime(), getEnv }
       );
     } catch {
       safeLog('error', { op: 'paypal_capture_lodgify_sync', status: 503, code: 'lodgify_sync_exception', id: orderId });

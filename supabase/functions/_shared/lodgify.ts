@@ -440,7 +440,7 @@ export async function syncPaidBookingToLodgify(
   paymentSource: string,
   apiKey: string,
   fetchImpl: typeof fetch = fetch,
-  opts: { nowMs?: number; staleAfterMs?: number; skipAvailabilityCheck?: boolean } = {}
+  opts: { nowMs?: number; staleAfterMs?: number; skipAvailabilityCheck?: boolean; getEnv?: (key: string) => string | undefined } = {}
 ): Promise<SyncBookingResult> {
   const mode = String(booking.checkout_mode || '').trim();
   if (mode !== 'stay_with_deposit' && mode !== 'stay_only') {
@@ -651,6 +651,29 @@ export async function syncPaidBookingToLodgify(
         summary: { booking_ref: opKeyRef, error_code: 'lodgify_dates_unavailable' },
         nowIso
       });
+      // The hourly sweep remains the fallback. Only the booking reference leaves the app.
+      const mailKey = opts.getEnv?.('RESEND_API_KEY');
+      const owner = opts.getEnv?.('OVR_OWNER_EMAIL');
+      if (mailKey && owner) {
+        const sent = await fetchImpl('https://api.resend.com/emails', {
+          method: 'POST', signal: AbortSignal.timeout(5000),
+          headers: {
+            Authorization: `Bearer ${mailKey}`, 'Content-Type': 'application/json',
+            'Idempotency-Key': `ovr-dates-${opKeyRef}`
+          },
+          body: JSON.stringify({
+            from: opts.getEnv?.('OVR_FROM_EMAIL') || 'Oilgate Vacation Rentals <vacationrentals@oilgaterealty.com>',
+            to: [owner], subject: 'Paid stay needs a date check',
+            text: `Lodgify reports unavailable dates for paid booking ${opKeyRef}. Check the calendar and contact the guest. No stay refund was issued.`
+          })
+        }).catch(() => null);
+        if (sent?.ok) {
+          await tryClaimOp(sb, {
+            key: `op:alert:${opKeyRef}:${nowIso.slice(0, 10)}`, state: 'op_alert:sent',
+            summary: { reason_code: 'lodgify_dates_unavailable', booking_ref: opKeyRef }, nowIso
+          });
+        }
+      }
       return { action: 'needs_review', error: 'lodgify_dates_unavailable' };
     }
   }

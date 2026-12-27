@@ -1058,6 +1058,31 @@ export async function mountUniversalCheckout({
     }
   }
 
+  function showDatesUnderReview() {
+    if (form) form.hidden = true;
+    if (diditCardEl) diditCardEl.hidden = true;
+    if (summaryAsideEl) summaryAsideEl.hidden = true;
+    returnStatusEl.hidden = false;
+    returnStatusEl.className = 'up-status-banner is-info';
+    returnStatusEl.textContent = 'We have your payment and are checking your dates. Please do not pay again.';
+    const title = document.querySelector('[data-checkout-hero-title]');
+    if (title) title.textContent = 'Payment received';
+  }
+
+  async function checkPaidStay(bookingRef, paymentIntentId) {
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 1000));
+      const res = await fetch(resolvedConfig.paymentIntentEndpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'booking_status', bookingRef, paymentIntentId })
+      }).catch(() => null);
+      const data = res?.ok ? await res.json().catch(() => null) : null;
+      if (data?.status === 'synced') return true;
+      if (data?.status !== 'pending') break;
+    }
+    return false;
+  }
+
   async function triggerDiditVerification(bookingCtx = {}) {
     if (isDepositOnly) return;
     const previous = loadPendingBookingContext() || {};
@@ -2298,6 +2323,10 @@ export async function mountUniversalCheckout({
           msgEl.className = 'up-form-msg is-success';
           msgEl.textContent = 'Payment captured cleanly.';
           clearCheckoutAttempt();
+          if (!isDepositOnly && captureData?.lodgifySync?.action === 'needs_review') {
+            showDatesUnderReview();
+            return;
+          }
           savePendingBookingContext(bookingRef, captureData?.totalCents);
           triggerDiditVerification({
             bookingRef,
@@ -2720,7 +2749,11 @@ export async function mountUniversalCheckout({
             const bookingRef = urlParams.get('booking_ref') ||
               (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.bookingRef) ||
               loadPendingBookingContext()?.bookingRef || paymentIntent.id;
-            await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
+            if (!isDepositOnly && bookingRef !== paymentIntent.id && !(await checkPaidStay(bookingRef, paymentIntent.id))) {
+              showDatesUnderReview();
+            } else {
+              await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
+            }
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.className = 'up-status-banner is-info';

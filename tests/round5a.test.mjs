@@ -508,6 +508,10 @@ test('R7-B12 refresh checks the stored payment before quoting and releases an un
         elements: () => ({ create: () => ({ mount() {}, on() {}, unmount() {}, destroy() {} }) })
       }),
       fetchImpl: async (url, init) => {
+        if (url.includes('create-payment-intent') && JSON.parse(init.body).action === 'booking_status') {
+          assert.equal(JSON.parse(init.body).bookingRef, 'BR7');
+          return Response.json({ status: 'synced' });
+        }
         if (url.includes('create-payment-intent')) {
           created = JSON.parse(init.body);
           return Response.json({ paymentIntentId: 'pi_new', clientSecret: 'pi_new_secret_test' });
@@ -544,6 +548,25 @@ test('R7-B12 refresh checks the stored payment before quoting and releases an un
       }
     } finally { env.restore(); }
   }
+});
+
+test('R7-B8 Stripe review messaging hides confirmation and all ways to pay again', async () => {
+  const mount = await loadMountUniversalCheckout();
+  const env = createFakeCheckoutEnv({
+    search: '?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2&booking_ref=BR7&payment_intent_client_secret=test',
+    stripe: () => ({ retrievePaymentIntent: async () => ({ paymentIntent: { id: 'pi_r7', status: 'succeeded' } }) }),
+    fetchImpl: async () => Response.json({ status: 'needs_review' })
+  });
+  try {
+    await mount({ root: env.root, pricesData: {}, config: { enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+      paymentIntentEndpoint: 'https://fake.local/create-payment-intent', stayQuoteEndpoint: 'https://fake.local/stay-quote',
+      wallets: { cards: true } } });
+    const notice = env.bySelector.get('[data-up-return-status]');
+    assert.equal(notice.hidden, false);
+    assert.match(notice.textContent, /We have your payment and are checking your dates/);
+    assert.equal(env.bySelector.get('[data-up-form]').hidden, true);
+    assert.doesNotMatch(env.bySelector.get('[data-up-didit-card]').innerHTML, /Booking confirmed/);
+  } finally { env.restore(); }
 });
 
 let cachedMountFn = null;

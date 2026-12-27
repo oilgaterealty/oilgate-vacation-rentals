@@ -489,7 +489,7 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
 
         const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
         const mergedBooking = { ...booking, ...bookingPatch } as OvrBookingRow;
-        const syncRes = await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', lodgifyApiKey, fetchImpl, { nowMs: now.getTime() });
+        const syncRes = await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', lodgifyApiKey, fetchImpl, { nowMs: now.getTime(), getEnv });
         if (lodgifyApiKey && (syncRes.retryable || syncRes.action === 'failed' || syncRes.action === 'partial' || syncRes.action === 'in_progress')) {
           throw new SafeOperationError('stripe_webhook_lodgify', syncRes.error || `lodgify_${syncRes.action}`, 503);
         }

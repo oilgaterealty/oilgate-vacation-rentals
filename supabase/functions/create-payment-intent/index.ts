@@ -381,6 +381,23 @@ export async function handleCreatePaymentIntent(
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400, origin);
   }
 
+  if (body.action === 'booking_status') {
+    const ref = String(body.bookingRef || '').trim();
+    const pi = String(body.paymentIntentId || '').trim();
+    if (!ref || !pi.startsWith('pi_')) return jsonResponse({ status: 'unknown' }, 400, origin);
+    const query = new URLSearchParams({
+      booking_ref: 'eq.' + ref, stripe_payment_intent_id: 'eq.' + pi,
+      select: 'payment_status,lodgify_sync_status', limit: '1'
+    });
+    const res = await fetchImpl(`${requiredDbUrl}/rest/v1/ovr_bookings?${query}`, {
+      headers: { apikey: requiredDbKey, Authorization: `Bearer ${requiredDbKey}` }
+    }).catch(() => null);
+    const rows = res?.ok ? await res.json().catch(() => null) : null;
+    if (!Array.isArray(rows)) return jsonResponse({ status: 'unknown' }, 503, origin);
+    const status = rows[0]?.payment_status === 'paid' ? rows[0].lodgify_sync_status : null;
+    return jsonResponse({ status: status === 'synced' || status === 'needs_review' ? status : 'pending' }, 200, origin);
+  }
+
   const cancelUnpaidIntentAndReleasePoints = async (
     targetPiId: string,
     ogUserForOwner: { id: string } | null,

@@ -358,6 +358,69 @@ test('R7-B7 retry a definite refund refusal only after 24h and an empty live his
   assert.equal(h.db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
 });
 
+test('R7-B8 paid dates conflict alerts owner immediately, exposes review status and never refunds', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  for (const paypal of [false, true]) {
+    const h = createJoinedHarness();
+    h.env = makeEnv({ RESEND_API_KEY: 'test-only', OVR_OWNER_EMAIL: 'owner@example.invalid' });
+    const transport = h.fetchImpl;
+    let taken = false;
+    const notices = [];
+    h.fetchImpl = async (url, init) => {
+      if (url === 'https://api.resend.com/emails') {
+        notices.push(JSON.parse(init.body));
+        return Response.json({ id: 'test' });
+      }
+      const res = await transport(url, init);
+      if (url.includes('/availability/') && taken) {
+        const rows = await res.json();
+        rows[0].periods[0].available = 0;
+        return Response.json(rows);
+      }
+      if (url.endsWith('/capture')) taken = true;
+      return res;
+    };
+    if (paypal) {
+      const { capture } = await r7Paypal(h);
+      const result = await (await capture()).json();
+      assert.equal(result.lodgifySync?.action, 'needs_review');
+    } else {
+      const { paymentIntentId, bookingRef } = await (await r7Post(handleCreatePaymentIntent, h, r7Cart())).json();
+      const pi = h.stripe.pis.get(paymentIntentId);
+      Object.assign(pi, { status: 'succeeded', amount_received: pi.amount, latest_charge: 'ch_r7' });
+      taken = true;
+      assert.equal((await r7Webhook(h, pi, 'succeeded')).status, 200);
+      const check = await r7Post(handleCreatePaymentIntent, h, { action: 'booking_status', bookingRef, paymentIntentId });
+      assert.deepEqual(await check.json(), { status: 'needs_review' });
+    }
+    assert.equal(notices.length, 1);
+    assert.doesNotMatch(JSON.stringify(notices), /guest@example|Test Guest|330555/);
+    assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'paid');
+    assert.equal(h.db.tables.ovr_bookings[0].lodgify_sync_error, 'lodgify_dates_unavailable');
+    assert.equal(h.stripe.refunds.size, 0);
+  }
+});
+
+test('R7-B14 unpaid Stripe success alerts once per day inside the age window only', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness();
+  for (const [id, minutes, status] of [['fresh', 9, 'succeeded'], ['old', 10081, 'succeeded'],
+    ['open', 15, 'requires_payment_method'], ['missed', 11, 'succeeded']]) {
+    const piId = 'pi_' + id;
+    h.stripe.pis.set(piId, { id: piId, status });
+    h.db.tables.ovr_bookings.push({ id, booking_ref: 'BR-' + id, payment_status: 'pending_payment',
+      stripe_payment_intent_id: piId, created_at: new Date(+h.now() - minutes * 60000).toISOString() });
+  }
+  const run = async () => (await r7Post(handleAutoRefundDeposits, h, {}, { Authorization: 'Bearer ' + CRON_SECRET })).json();
+  const alert = [{ code: 'stripe_succeeded_booking_unpaid', ref: 'BR-missed' }];
+  assert.deepEqual((await run()).needsPerson, alert);
+  assert.deepEqual((await run()).needsPerson, []);
+  h.stripe.pis.get('pi_fresh').status = 'canceled';
+  h.advanceMs(86400000);
+  assert.deepEqual((await run()).needsPerson, alert);
+  assert.ok(h.db.tables.ovr_bookings.every(row => row.payment_status === 'pending_payment'));
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
