@@ -26,7 +26,7 @@
     "safety": "For any emergency, call 911. For a safety hazard, notify management right away by emailing oilgaterealty@gmail.com. Every home has smoke and carbon monoxide detectors.",
     "trash": "Trash and recycling go out Sunday night for pickup Monday morning. Put everything in the right bins, set the bins at the curb Sunday night, bring them back Monday, and don't park in front of the trash cans then.",
     "cancellation": "All paid prepayments are non-refundable. Your exact terms are shown at Reserve checkout before you pay.",
-    "deposit": "A refundable security deposit is collected at Reserve checkout based on stay length: $100 for 1–6 nights, $500 for 7–27 nights, and $1,000 for 28+ nights. It is released after checkout inspection as long as house rules are followed (bank posting times vary, typically up to 7 days).",
+    "deposit": "A refundable security deposit is collected at Reserve checkout based on stay length: $100 for 1–6 nights, $500 for 7–27 nights, and $1,000 for 28+ nights. It is released after checkout inspection as long as house rules are followed. It usually reaches you in 7 to 10 days, depending on your card.",
     "payment": "100% of the total is due at the time of reservation. Pay only through Reserve checkout, never in chat.",
     "rules": "House rules at every home:\n• No parties. Up to 3 visitors at a time; no overnight visitors unless approved and paid for.\n• No smoking in the home.\n• No pets.\n• Quiet hours 10:00 PM to 10:00 AM, and no excessive noise at any time.\n• Up to 6 overnight guests, all listed on the booking. Person booking must be 18+.\n• Check-in from 3:00 PM, checkout by 11:00 AM.\n• Trash and recycling to the curb Sunday night for Monday pickup.\n• No alterations, like rearranging furniture, without permission.\n• Guests are responsible for damage they cause.",
     "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, downtown Akron, LeBron James' I PROMISE School, and the LeBron James Home Court museum. Parkgate is also close to Sand Run Metro Park. Around Akron you'll find Cuyahoga Valley National Park, the Akron Zoo, Stan Hywet Hall & Gardens, and Blossom Music Center. Use the Reserve section's map, or your maps app, for exact drive times from the home you book.",
@@ -103,7 +103,7 @@
       "dishwasher": "Oakdale Unit 1 doesn't list a dishwasher. Parkgate is the home with a dishwasher.",
       "piano": "Yes, Oakdale Unit 1 has a piano.",
       "outdoor": "Oakdale Unit 1 has a charcoal grill. A deck and big yard are features of our Parkgate home.",
-      "accessibility": "Oakdale Unit 1 is listed as not wheelchair accessible. Parkgate is the home listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs.",
+      "accessibility": "Oakdale Unit 1 is listed as not wheelchair accessible. Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
       "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
     },
     "603323": {
@@ -121,7 +121,7 @@
       "dishwasher": "Oakdale Unit 2 doesn't list a dishwasher. Parkgate is the home with a dishwasher.",
       "piano": "Yes, Oakdale Unit 2 has a piano.",
       "outdoor": "Oakdale Unit 2 has a grill. A deck and big yard are features of our Parkgate home.",
-      "accessibility": "Oakdale Unit 2 is an upper-level unit and is listed as not wheelchair accessible. Parkgate is the home listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs.",
+      "accessibility": "Oakdale Unit 2 is an upper-level unit and is listed as not wheelchair accessible. Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
       "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
     },
     "728474": {
@@ -139,7 +139,7 @@
       "dishwasher": "Yes, Parkgate has a dishwasher.",
       "piano": "Parkgate doesn't have a piano. Both Oakdale units do.",
       "outdoor": "Parkgate has a private deck and a big backyard.",
-      "accessibility": "Parkgate is listed as wheelchair accessible. Email oilgaterealty@gmail.com with any specific access needs before booking.",
+      "accessibility": "Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
       "cameras": "Parkgate has outdoor security cameras and a security system for peace of mind. No camera is listed inside the home."
     }
   },
@@ -152,7 +152,7 @@
     "dishwasher": "Parkgate has a dishwasher. The Oakdale units don't list one.",
     "piano": "Both Oakdale units have a piano. Parkgate doesn't.",
     "outdoor": "Parkgate has a private deck and a big backyard. The Oakdale units each have a grill.",
-    "accessibility": "Parkgate is listed as wheelchair accessible. The Oakdale units aren't, and Unit 2 is upstairs. Email oilgaterealty@gmail.com with any specific access needs.",
+    "accessibility": "The Oakdale units are not wheelchair accessible (and Unit 2 is upstairs). Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
     "cameras": "Parkgate has outdoor security cameras and a security system. The Oakdale listing doesn't mention cameras. No camera is listed inside any home."
   },
   "gatewayBase": "https://pepper-chat.oilgaterealty.workers.dev",

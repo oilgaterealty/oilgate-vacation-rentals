@@ -3065,3 +3065,135 @@ test('11. Pepper policies, 6-guest availability fallback, 720px resize clamp, an
     assert.match(pcss, re, `${sel} must declare min-width: 44px and min-height: 44px in pepper.css`);
   }
 });
+
+test('10. v5.js preserves baked placeholders when a property OTA quote is null/invalid and hydrates data-prop="all" from data.averages', async () => {
+  const mockedPricesPayload = {
+    averages: {
+      direct: { averageNightly: 115.41 },
+      airbnb: { averageNightly: 120.85 },
+      vrbo: { averageNightly: 125.29 },
+      booking: { averageNightly: 130.66 },
+    },
+    properties: {
+      '603326': {
+        channels: {
+          direct: { averageNightly: 112.76 },
+          airbnb: { averageNightly: 118.71 },
+          vrbo: { averageNightly: 125.29 },
+          booking: { averageNightly: 123.71 },
+        },
+      },
+      '603323': {
+        channels: {
+          direct: { averageNightly: 116.74 },
+          airbnb: { averageNightly: 122.99 },
+          vrbo: { averageNightly: null },
+          booking: { averageNightly: 128.4 },
+        },
+      },
+      '728474': {
+        channels: {
+          direct: { averageNightly: 116.74 },
+          airbnb: { averageNightly: null },
+          vrbo: { averageNightly: null },
+          booking: { averageNightly: 139.88 },
+        },
+      },
+      '999999': {
+        channels: {
+          direct: { averageNightly: 0 },
+          airbnb: { averageNightly: -42 },
+          vrbo: { averageNightly: Number.NaN },
+        },
+      },
+    },
+  };
+
+  const priceEls = [
+    // Oakdale Unit 2 (Vrbo is null -> must keep baked '—', not $125 average)
+    createElement({ attrs: { 'data-prop': '603323', 'data-channel': 'direct' }, textContent: '$100' }),
+    createElement({ attrs: { 'data-prop': '603323', 'data-channel': 'vrbo' }, textContent: '—' }),
+    // Parkgate (Airbnb and Vrbo are null -> must keep baked '—', not $121/$125 averages)
+    createElement({ attrs: { 'data-prop': '728474', 'data-channel': 'airbnb' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '728474', 'data-channel': 'vrbo' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '728474', 'data-channel': 'booking' }, textContent: '$100' }),
+    // Invalid / non-positive unit quotes must preserve baked placeholders
+    createElement({ attrs: { 'data-prop': '999999', 'data-channel': 'direct' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '999999', 'data-channel': 'airbnb' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '999999', 'data-channel': 'vrbo' }, textContent: '—' }),
+    // Homepage aggregate (data-prop="all") must still hydrate from data.averages
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'direct' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'airbnb' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'vrbo' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'booking' }, textContent: '—' }),
+  ];
+
+  const priceRoot = createElement({ attrs: { 'data-prices-url': 'data/prices.json' } });
+  priceRoot.querySelectorAll = (sel) => (sel === '[data-price-val]' ? priceEls : []);
+
+  const fetchedUrls = [];
+  const location = {
+    origin: 'https://vacationrentals.oilgaterealty.com',
+    pathname: '/unit-2-at-oilgate-at-oakdale.html',
+    search: '',
+    assign: () => {},
+  };
+
+  const sandbox = {
+    window: {
+      matchMedia: () => ({ matches: true }),
+      location,
+      addEventListener: () => {},
+    },
+    document: {
+      getElementById: () => null,
+      querySelector: (sel) => (sel === '[data-prices-url]' ? priceRoot : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      body: { style: {} },
+    },
+    location,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    Promise,
+    encodeURIComponent,
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      return { ok: true, json: async () => mockedPricesPayload };
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+
+  vm.runInNewContext(V5_JS_SRC, sandbox, { filename: 'v5-preview/assets/v5.js' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.ok(fetchedUrls.includes('data/prices.json'), 'v5.js must fetch data/prices.json');
+
+  assert.equal(priceEls[0].textContent, '$117', 'Unit 2 direct should hydrate from property quote');
+  assert.equal(priceEls[1].textContent, '—', 'Unit 2 Vrbo null quote must preserve baked "—" placeholder');
+  assert.equal(priceEls[2].textContent, '—', 'Parkgate Airbnb null quote must preserve baked "—" placeholder');
+  assert.equal(priceEls[3].textContent, '—', 'Parkgate Vrbo null quote must preserve baked "—" placeholder');
+  assert.equal(priceEls[4].textContent, '$140', 'Parkgate Booking.com should hydrate from property quote');
+
+  assert.equal(priceEls[5].textContent, '—', 'Zero property quote must preserve baked placeholder');
+  assert.equal(priceEls[6].textContent, '—', 'Negative property quote must preserve baked placeholder');
+  assert.equal(priceEls[7].textContent, '—', 'NaN property quote must preserve baked placeholder');
+
+  assert.equal(priceEls[8].textContent, '$115', 'data-prop="all" direct must hydrate from data.averages');
+  assert.equal(priceEls[9].textContent, '$121', 'data-prop="all" airbnb must hydrate from data.averages');
+  assert.equal(priceEls[10].textContent, '$125', 'data-prop="all" vrbo must hydrate from data.averages');
+  assert.equal(priceEls[11].textContent, '$131', 'data-prop="all" booking must hydrate from data.averages');
+});
