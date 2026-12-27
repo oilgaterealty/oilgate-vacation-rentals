@@ -543,6 +543,70 @@ test('R8-1 card retry recovers a completed PayPal capture instead of charging ag
   assert.equal(h.lodgify.bookingsCreated, 1);
 });
 
+test('R8-3 one deposit across devices: simultaneous cards, decline, processing and abandoned attempts', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder: paypal } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const h = createJoinedHarness();
+  const a = r7Cart(true), b = { ...a, attemptKey: 'other-device' };
+  const card = cart => r7Post(create, h, cart);
+  const pair = await Promise.all([card(a), card(b)]);
+  assert.equal(pair.filter(r => r.status === 200).length, 1);
+  assert.equal(h.stripe.pis.size, 1);
+  const pi = [...h.stripe.pis.values()][0];
+  assert.equal((await (await card(b)).json()).paymentIntentId, pi.id);
+  assert.equal((await r7Webhook(h, pi, 'payment_failed')).status, 200);
+  assert.equal((await (await card(a)).json()).paymentIntentId, pi.id);
+  for (const status of ['processing', 'succeeded']) {
+    pi.status = status;
+    for (const handler of [create, paypal]) {
+      const res = await r7Post(handler, h, b);
+      assert.equal(res.status, 409);
+      assert.match((await res.json()).error, /deposit.*(being paid|already paid)/i);
+    }
+  }
+  pi.status = 'canceled';
+  const retry = await card(b);
+  assert.equal(retry.status, 200);
+  assert.notEqual((await retry.json()).paymentIntentId, pi.id);
+});
+
+test('R8-3 PayPal and Venmo race for the same deposit, card cannot slip through capture', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness();
+  const cart = r7Cart(true);
+  const first = await r7Paypal(h, cart);
+  const second = await r7Paypal(h, { ...cart, fundingSource: 'venmo', attemptKey: 'venmo' });
+  const original = h.fetchImpl;
+  let during;
+  h.fetchImpl = async (url, init) => {
+    if (url.endsWith('/capture')) during = await r7Post(create, h, { ...cart, attemptKey: 'mobile' });
+    return original(url, init);
+  };
+  const pair = await Promise.all([first.capture(), second.capture()]);
+  assert.equal(pair.filter(r => r.status === 200).length, 1);
+  assert.equal(h.paypal.capSeq, 2);
+  assert.equal(during.status, 409);
+  assert.equal(h.stripe.pis.size, 0);
+  assert.equal((await second.capture()).status, pair[1].status);
+});
+
+test('R8-3 PayPal cannot capture if the other device submitted its card during cancellation', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness(), cart = r7Cart(true);
+  const pp = await r7Paypal(h, cart);
+  const card = await r7Post(create, h, { ...cart, attemptKey: 'different' });
+  const pi = h.stripe.pis.get((await card.json()).paymentIntentId);
+  h.hooks.onStripeCancelAttempt = () => { pi.status = 'processing'; };
+  assert.equal((await pp.capture()).status, 409);
+  assert.equal(h.paypal.capSeq, 1);
+  pi.status = 'requires_payment_method';
+  h.hooks.onStripeCancelAttempt = null;
+  h.paypal.nextCaptureStatus = 422;
+  assert.equal((await pp.capture()).status, 422);
+  assert.equal(pi.status, 'canceled');
+  assert.equal((await r7Post(create, h, cart)).status, 200);
+});
+
 test('R8-1 lost late-refund reply is never submitted twice', async () => {
   const h = createJoinedHarness();
   const { capture, orderId } = await r7Paypal(h);

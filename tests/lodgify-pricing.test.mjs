@@ -114,8 +114,16 @@ function makeFakeBackendFetch({
     if (u.hostname === 'api.stripe.com' && u.pathname === '/v1/payment_intents' && method === 'POST') {
       const params = new URLSearchParams(String(init.body || ''));
       const amount = Number(params.get('amount'));
-      calls.stripePaymentIntents.push({ amount, params });
+      calls.stripePaymentIntents.push({ amount, params, status: 'requires_payment_method' });
       return createJsonResponse({ id: `pi_fake_${calls.stripePaymentIntents.length}`, client_secret: `pi_fake_secret_${calls.stripePaymentIntents.length}`, amount });
+    }
+
+    const intent = u.pathname.match(/^\/v1\/payment_intents\/(pi_fake_(\d+))(\/cancel)?$/);
+    if (u.hostname === 'api.stripe.com' && intent) {
+      const pi = calls.stripePaymentIntents[Number(intent[2]) - 1];
+      if (!pi) return createJsonResponse({}, 404);
+      if (intent[3] && method === 'POST' && pi.status === 'requires_payment_method') pi.status = 'canceled';
+      return createJsonResponse({ id: intent[1], status: pi.status });
     }
 
     if (u.hostname === 'api.stripe.com' && u.pathname === '/v1/customers') {
@@ -219,7 +227,8 @@ function makeFakeBackendFetch({
           const row = dbPaymentEvents.get(keyEq.slice(3));
           return createJsonResponse(row ? [row] : []);
         }
-        return createJsonResponse([...dbPaymentEvents.values()]);
+        const group = u.searchParams.get('charge_id');
+        return createJsonResponse([...dbPaymentEvents.values()].filter(row => !group || group === 'eq.' + row.charge_id));
       }
       if (u.pathname === '/rest/v1/ovr_payment_events' && method === 'POST') {
         const body = JSON.parse(String(init.body || '{}'));
@@ -274,6 +283,14 @@ function makeFakeBackendFetch({
           const targetPi = piEq.slice(3);
           const match = calls.dbDepositsInsert.find((d) => d.deposit_payment_intent_id === targetPi);
           return createJsonResponse(match ? [match] : []);
+        }
+        const reservation = u.searchParams.get('lodgify_reservation_id');
+        if (reservation) {
+          const status = u.searchParams.get('deposit_status');
+          return createJsonResponse(calls.dbDepositsInsert.filter(d =>
+            reservation === 'eq.' + d.lodgify_reservation_id &&
+            u.searchParams.get('property_id') === 'eq.' + d.property_id &&
+            (!status || status.slice(4, -1).split(',').includes(d.deposit_status))));
         }
         return createJsonResponse([]);
       }
@@ -764,6 +781,7 @@ test('6. Reward points redemption and deposit-only links for Airbnb, Vrbo, Booki
       })
     }), deps);
     assert.equal(ppDepCap.status, 200);
+    assert.equal(backend.calls.stripePaymentIntents.at(-1).status, 'canceled');
     assert.equal((await ppDepCap.json()).totalCents, expectedDep);
   }
 });

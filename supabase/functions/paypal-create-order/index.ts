@@ -4,6 +4,7 @@
 // refuses stale/mismatched expectedTotalCents with 409 price_changed, and binds order fields
 // into a signed HMAC custom_id verified before capture in paypal-capture-order.
 
+import { depositAvailable, depositBusy } from '../_shared/deposit-checkout.ts';
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
@@ -235,6 +236,10 @@ export async function handlePaypalCreateOrder(
     const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
     if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
     if (existing === 'unknown') return jsonResponse({ code: 'deposit_lookup_failed', error: 'Unable to check your deposit. Please try again.' }, 503, origin);
+    const sb = { supabaseUrl, dbHeaders: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` }, fetchImpl };
+    if (!(await depositAvailable(sb, propertyId, lodgifyReservationId, getEnv('STRIPE_SECRET_KEY') || '', 'inspect'))) {
+      return jsonResponse(depositBusy, 409, origin);
+    }
     if (depDates.nights !== null) nights = depDates.nights;
     const tierNights = depDates.arrival ? nights : 1;
     const dep = calcDeposit(tierNights, loadedTiers.tiers, loadedTiers.source);
@@ -307,7 +312,9 @@ export async function handlePaypalCreateOrder(
   const rawAttemptKey = typeof body.attemptKey === 'string'
     ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
-  const cartAttemptId = rawAttemptKey
+  const cartAttemptId = checkoutMode === 'security_deposit_only'
+    ? (await sha256Hex(`attempt:deposit:${propertyId}:${lodgifyReservationId}`)).slice(0, 32)
+    : rawAttemptKey
     ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
     : '';
   const dbHeadersPre = {
@@ -470,7 +477,7 @@ export async function handlePaypalCreateOrder(
       }
     }
     attemptHash = (await sha256Hex([
-      'paypal', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
+      'paypal', rawAttemptKey, checkoutMode, propertyId, ...(checkoutMode === 'security_deposit_only' ? [lodgifyReservationId] : []), arrival || '', departure || '',
       guests, totalCents, depositAmountCents, pointsRedeemed, verifiedOgUserId || ''
     ].join('|'))).slice(0, 24);
     attemptOpKey = `op:checkout:paypal:${attemptHash}`;

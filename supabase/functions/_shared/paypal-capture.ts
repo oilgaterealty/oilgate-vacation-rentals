@@ -22,6 +22,7 @@ import {
 } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
+import { depositAvailable, depositBusy, lockDeposit } from './deposit-checkout.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp } from './op-journal.ts';
 import { finalizePointsRedemption, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isTemporaryProviderStatus, pickBestPayPalCapture } from '../_shared/deposit-refund.ts';
@@ -931,6 +932,7 @@ export async function handlePaypalCaptureOrder(
           const piObj = await piGet.json().catch(() => null);
           const piSt = String(piObj?.status || '');
           if (piSt === 'succeeded' || piSt === 'processing') {
+            if (checkoutMode === 'security_deposit_only') return jsonResponse(depositBusy, 409, origin);
             return jsonResponse(safeErrorPayload('payment_already_submitted', 'A card payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
           }
           if (['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(piSt)) {
@@ -943,6 +945,7 @@ export async function handlePaypalCaptureOrder(
             }
             const cancelJson = cancelRes.ok ? await cancelRes.json().catch(() => null) : null;
             if (!cancelRes.ok || String(cancelJson?.status || '') !== 'canceled') {
+              if (checkoutMode === 'security_deposit_only') return jsonResponse(depositBusy, 409, origin);
               return jsonResponse(safeErrorPayload('stripe_cancel_failed', 'Unable to switch from card to PayPal safely right now. No payment was taken.'), 409, origin);
             }
           }
@@ -1022,13 +1025,25 @@ export async function handlePaypalCaptureOrder(
       reservedPaypalPoints = true;
     }
     if (orderStatus === 'APPROVED') {
-      if (opRead.row && opRead.row.event_type !== 'op_paypal:processing') {
-        const started = await transitionOp({ supabaseUrl, dbHeaders, fetchImpl }, {
-          key: opRead.row.stripe_event_id, fromStates: ['op_paypal:pending'],
-          toState: 'op_paypal:processing', receivedAt: nowIso,
-          summary: { ...opSummary, reason_code: 'capture_inflight' }, nowIso
-        });
-        if (!started.ok) return returnProcessing202('capture_state_changed');
+      const deposit = checkoutMode === 'security_deposit_only';
+      const release = deposit ? await lockDeposit(sb, propertyId, lodgifyReservationId!, now) : null;
+      if (deposit && !release) return jsonResponse(depositBusy, 409, origin);
+      try {
+        if (deposit && (!opRead.row || !pendingDepositRow || !(await depositAvailable(sb, propertyId,
+            lodgifyReservationId!, getEnv('STRIPE_SECRET_KEY') || '', 'capture')))) {
+          return jsonResponse(depositBusy, 409, origin);
+        }
+        if (opRead.row) {
+          const started = await transitionOp(sb, {
+            key: opRead.row.stripe_event_id, fromStates: ['op_paypal:pending'],
+            toState: 'op_paypal:processing', receivedAt: nowIso,
+            summary: { ...opSummary, reason_code: 'capture_inflight' }, nowIso
+          });
+          if (!started.ok) return returnProcessing202('capture_state_changed');
+        }
+      } finally {
+        // The durable processing row now blocks all other devices until reconciliation.
+        if (release) await release();
       }
       let capRes: Response;
       const uncertain = async () => {

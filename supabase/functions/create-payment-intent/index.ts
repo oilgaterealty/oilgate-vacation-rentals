@@ -1,3 +1,4 @@
+import { depositAvailable, depositBusy, lockDeposit } from '../_shared/deposit-checkout.ts';
 import { handlePaypalCaptureOrder } from '../_shared/paypal-capture.ts';
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
@@ -606,6 +607,7 @@ export async function handleCreatePaymentIntent(
     const peers = await checkAttemptPeersSubmitted(prepCartAttemptId, targetPiId);
     if (!peers.ok) return jsonResponse(safeErrorPayload('availability_unavailable', 'Unable to verify checkout state right now.'), 503, origin);
     if (peers.blocked) {
+      if (prepMode === 'security_deposit_only') return jsonResponse(depositBusy, 409, origin);
       return jsonResponse(safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
     }
 
@@ -615,6 +617,11 @@ export async function handleCreatePaymentIntent(
     let prepStayTotalCents = 0;
     let prepQuote: Record<string, unknown> | null = null;
     if (prepMode === 'security_deposit_only') {
+      const reservation = String(piObj?.metadata?.lodgify_reservation_id || '');
+      if (!reservation || piObj.metadata.property_id !== prepPropId ||
+          !(await depositAvailable(prepSb, prepPropId, reservation, stripeSecret, 'inspect'))) {
+        return jsonResponse(depositBusy, 409, origin);
+      }
       const dd = validateDepositOnlyDates({ arrival: prepArr, departure: prepDep, now });
       if (!dd.ok) return jsonResponse({ error: dd.error, code: dd.code }, dd.status, origin);
       const calc = calculateSecurityDepositCents(dd.arrival && dd.nights ? dd.nights : 1, prepTiers.tiers, prepTiers.source);
@@ -956,9 +963,11 @@ export async function handleCreatePaymentIntent(
     'Content-Type': 'application/json'
   };
   const sbCtx = { supabaseUrl, dbHeaders: ptsDbHeaders, fetchImpl };
-  const rawAttemptKey = typeof body.attemptKey === 'string'
+  const deviceKey = typeof body.attemptKey === 'string'
     ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
+  const standalone = checkoutMode === 'security_deposit_only';
+  const rawAttemptKey = standalone ? `deposit:${propertyId}:${lodgifyReservationId}` : deviceKey;
   const cartAttemptId = rawAttemptKey
     ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
     : '';
@@ -1096,9 +1105,19 @@ export async function handleCreatePaymentIntent(
   let attemptHash = '';
   let attemptOpKey: string | null = null;
   let attemptRetrySeq = 1;
+  const release = standalone ? await lockDeposit(sbCtx, propertyId, lodgifyReservationId, now) : null;
+  if (standalone && !release) return jsonResponse(depositBusy, 409, origin);
+  try {
+    return await issueIntent();
+  } finally {
+    if (release) await release();
+  }
+
+  async function issueIntent(): Promise<Response> {
   if (rawAttemptKey) {
     // Item 3b: refuse card PI if PayPal/Venmo or another PI for this same attempt is already paid/processing.
     const peers = await checkAttemptPeersSubmitted(cartAttemptId);
+    if (standalone && peers.blocked) return jsonResponse(depositBusy, 409, origin);
     if (!peers.ok) {
       return jsonResponse(safeErrorPayload('checkout_journal_unavailable', 'Unable to initialize payment. Please try again.'), 503, origin);
     }
@@ -1107,9 +1126,17 @@ export async function handleCreatePaymentIntent(
     }
     attemptHash = (await sha256Hex([
       'stripe', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
-      guests, totalCents, depositAmountCents, pointsRedeemed, ogUser?.id || ''
+      guests, totalCents, depositAmountCents, pointsRedeemed, ogUser?.id || '',
+      ...(standalone ? [guestEmail || '', channelSource] : [])
     ].join('|'))).slice(0, 24);
     attemptOpKey = `op:checkout:stripe:${attemptHash}`;
+    if (standalone) {
+      const prior = await readOp(sbCtx, attemptOpKey);
+      const reuse = prior.row?.event_type === 'op_checkout:ready' ? prior.row?.payment_intent_id : null;
+      if (!prior.ok || !(await depositAvailable(sbCtx, propertyId, lodgifyReservationId, stripeSecret, 'card', reuse || undefined))) {
+        return jsonResponse(depositBusy, 409, origin);
+      }
+    }
     const claim = await tryClaimOp(sbCtx, {
       key: attemptOpKey,
       state: 'op_checkout:creating',
@@ -1139,6 +1166,12 @@ export async function handleCreatePaymentIntent(
         }).catch(() => null);
         const savedPi = getRes?.ok ? await getRes.json().catch(() => null) : null;
         const savedStatus = String(savedPi?.status || '');
+        if (standalone && (savedPi?.id !== savedPiId || !['canceled', 'requires_payment_method', 'requires_confirmation', 'requires_action'].includes(savedStatus) ||
+            (savedStatus !== 'canceled' && (!savedPi.client_secret || savedPi.amount !== totalCents ||
+              savedPi.currency !== 'usd' || savedPi.metadata?.lodgify_reservation_id !== lodgifyReservationId ||
+              (savedPi.customer && savedPi.customer !== customerId))))) {
+          return jsonResponse(depositBusy, 409, origin);
+        }
         if (savedPi?.client_secret && ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(savedStatus)) {
           // Item 9: keep setup_future_usage synchronized with current saveCard consent on PI reuse.
           const wantSfu = Boolean(saveCard && customerId);
@@ -1156,7 +1189,8 @@ export async function handleCreatePaymentIntent(
             }).catch(() => null);
             if (!syncRes || !syncRes.ok) {
               consentOk = false;
-              await cancelUnpaidIntentAndReleasePoints(savedPiId, ogUser, 'consent_changed_rebuild');
+              const canceled = await cancelUnpaidIntentAndReleasePoints(savedPiId, ogUser, 'consent_changed_rebuild');
+              if (standalone && !canceled.canceled) return jsonResponse(depositBusy, 409, origin);
             }
           }
           if (consentOk) {
@@ -1595,7 +1629,7 @@ export async function handleCreatePaymentIntent(
   }
 
   if (attemptOpKey) {
-    await transitionOp(sbCtx, {
+    const published = await transitionOp(sbCtx, {
       key: attemptOpKey,
       fromStates: ['op_checkout:creating'],
       toState: 'op_checkout:ready',
@@ -1617,6 +1651,7 @@ export async function handleCreatePaymentIntent(
       },
       nowIso: now.toISOString()
     });
+    if (standalone && !published.ok) return jsonResponse(depositBusy, 409, origin);
   }
 
   return jsonResponse({
@@ -1642,6 +1677,7 @@ export async function handleCreatePaymentIntent(
     previousPaymentIntentCanceled,
     quote: authoritativeQuote
   }, 200, origin);
+  }
 }
 
 if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
