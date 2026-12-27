@@ -301,6 +301,16 @@ async function upsertDepositRow(opts: {
     depositAmountCents, dbStripeMode, orderId, captureId, nowIso, fetchImpl
   } = opts;
   const orderKey = `paypal-order:${orderId}`;
+  const checkRes = await fetchImpl(
+    `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(orderKey)}&select=id,deposit_ref,deposit_amount_cents,deposit_charge_id&limit=1`,
+    { headers: dbHeaders }
+  );
+  if (checkRes.ok) {
+    const existingRows = (await checkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    if (Array.isArray(existingRows) && existingRows[0]) {
+      return false;
+    }
+  }
   const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
     method: 'POST',
     headers: { ...dbHeaders, Prefer: 'return=representation,resolution=ignore-duplicates' },

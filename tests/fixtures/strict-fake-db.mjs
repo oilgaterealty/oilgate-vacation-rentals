@@ -17,7 +17,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'refund_id'
     ],
     required: ['stripe_event_id', 'event_type'],
-    unique: [['stripe_event_id']],
+    unique: [['id'], ['stripe_event_id']],
     defaults: () => ({
       id: crypto.randomUUID(),
       payload_summary: {},
@@ -67,7 +67,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'stripe_refund_id'
     ],
     required: ['deposit_ref', 'property_id', 'guest_name', 'guest_email', 'deposit_amount_cents'],
-    unique: [['deposit_ref'], ['deposit_payment_intent_id']],
+    unique: [['id'], ['deposit_ref'], ['deposit_payment_intent_id']],
     defaults: () => {
       const now = new Date().toISOString();
       return {
@@ -189,7 +189,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'lodging_subtotal_cents',
       'total_cents'
     ],
-    unique: [['booking_ref'], ['stripe_payment_intent_id'], ['paypal_order_id']],
+    unique: [['id'], ['booking_ref'], ['stripe_payment_intent_id'], ['paypal_order_id']],
     defaults: () => {
       const now = new Date().toISOString();
       return {
@@ -291,7 +291,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'created_at'
     ],
     required: ['oilgate_user_id', 'entry_type', 'points_delta'],
-    unique: [],
+    unique: [['id']],
     defaults: () => ({
       id: crypto.randomUUID(),
       usd_value_cents: 0,
@@ -328,7 +328,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'updated_at'
     ],
     required: ['oilgate_user_id', 'guest_email', 'referral_code'],
-    unique: [['oilgate_user_id'], ['referral_code']],
+    unique: [['id'], ['oilgate_user_id'], ['referral_code']],
     defaults: () => {
       const now = new Date().toISOString();
       return {
@@ -365,7 +365,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'completed_at'
     ],
     required: ['referrer_user_id', 'referral_code'],
-    unique: [['booking_ref']],
+    unique: [['id'], ['booking_ref']],
     defaults: () => ({
       id: crypto.randomUUID(),
       status: 'clicked',
@@ -428,7 +428,7 @@ export const LIVE_DB_SCHEMA = Object.freeze({
       'updated_at'
     ],
     required: ['ogid_user_id', 'email'],
-    unique: [['ogid_user_id']],
+    unique: [['id'], ['ogid_user_id']],
     defaults: () => ({
       id: crypto.randomUUID(),
       id_verified: false,
@@ -464,23 +464,140 @@ function pgJson(status, body) {
   });
 }
 
-function matchesFilter(row, col, expr) {
-  const val = row[col];
-  if (expr === 'is.null') return val === null || val === undefined;
-  if (expr === 'not.is.null') return val !== null && val !== undefined;
-  if (expr.startsWith('eq.')) {
-    const target = expr.slice(3);
-    if (val === null || val === undefined) return false;
-    if (typeof val === 'boolean') return String(val) === target;
-    return String(val) === target;
+const COLUMN_TYPES = Object.freeze({
+  nights: 'int',
+  guests: 'int',
+  nightly_rate_cents: 'int',
+  lodging_subtotal_cents: 'int',
+  cleaning_fee_cents: 'int',
+  estimated_tax_cents: 'int',
+  total_cents: 'int',
+  deposit_amount_cents: 'int',
+  deposit_cents: 'int',
+  refunded_amount_cents: 'int',
+  points_redeemed: 'int',
+  points_discount_cents: 'int',
+  points_delta: 'int',
+  usd_value_cents: 'int',
+  points_balance: 'int',
+  lifetime_points_earned: 'int',
+  pending_welcome_bonus_cents: 'int',
+  reward_points: 'int',
+  min_nights: 'int',
+  max_nights: 'int',
+  release_window_days: 'int',
+  sort_order: 'int',
+  claim_hold: 'bool',
+  door_code_eligible: 'bool',
+  id_verified: 'bool',
+  welcome_bonus_unlocked: 'bool',
+  active: 'bool',
+  received_at: 'ts',
+  created_at: 'ts',
+  updated_at: 'ts',
+  agreed_terms_at: 'ts',
+  inspected_at: 'ts',
+  refunded_at: 'ts',
+  auto_refund_at: 'ts',
+  auto_refund_attempted_at: 'ts',
+  claim_hold_at: 'ts',
+  lodgify_synced_at: 'ts',
+  deposit_released_at: 'ts',
+  completed_at: 'ts',
+  id_verified_at: 'ts'
+});
+
+function parseTypedValue(col, raw) {
+  const kind = COLUMN_TYPES[col] || 'text';
+  if (kind === 'int') {
+    if (!/^-?\d+$/.test(raw)) return { ok: false, error: `invalid input syntax for type integer: "${raw}"` };
+    return { ok: true, value: Number(raw), kind };
   }
-  if (expr.startsWith('lte.')) {
-    const target = expr.slice(4);
-    if (val === null || val === undefined) return false;
-    const dVal = Date.parse(String(val));
-    const dTarget = Date.parse(target);
-    if (Number.isFinite(dVal) && Number.isFinite(dTarget)) return dVal <= dTarget;
-    return String(val) <= target;
+  if (kind === 'bool') {
+    if (raw !== 'true' && raw !== 'false') {
+      return { ok: false, error: `invalid input syntax for type boolean: "${raw}"` };
+    }
+    return { ok: true, value: raw === 'true', kind };
+  }
+  if (kind === 'ts') {
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) {
+      return { ok: false, error: `invalid input syntax for type timestamp with time zone: "${raw}"` };
+    }
+    return { ok: true, value: ms, kind };
+  }
+  return { ok: true, value: String(raw), kind };
+}
+
+function rowTypedValue(col, val) {
+  const kind = COLUMN_TYPES[col] || 'text';
+  if (val === null || val === undefined) return null;
+  if (kind === 'int') return Number(val);
+  if (kind === 'bool') return Boolean(val);
+  if (kind === 'ts') {
+    const ms = Date.parse(String(val));
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return String(val);
+}
+
+function validateFilterExpr(col, expr) {
+  if (expr === 'is.null' || expr === 'not.is.null') return null;
+  if (expr.startsWith('in.(') && expr.endsWith(')')) {
+    const inner = expr.slice(4, -1);
+    const parts = inner ? inner.split(',').map((s) => s.trim().replace(/^"(.*)"$/, '$1')) : [];
+    for (const p of parts) {
+      const parsed = parseTypedValue(col, p);
+      if (!parsed.ok) return parsed.error;
+    }
+    return null;
+  }
+  for (const prefix of ['eq.', 'neq.', 'lte.', 'lt.', 'gte.', 'gt.']) {
+    if (expr.startsWith(prefix)) {
+      const parsed = parseTypedValue(col, expr.slice(prefix.length));
+      if (!parsed.ok) return parsed.error;
+      return null;
+    }
+  }
+  return null;
+}
+
+function matchesFilter(row, col, expr) {
+  const rawVal = row[col];
+  if (expr === 'is.null') return rawVal === null || rawVal === undefined;
+  if (expr === 'not.is.null') return rawVal !== null && rawVal !== undefined;
+  if (expr.startsWith('in.(') && expr.endsWith(')')) {
+    if (rawVal === null || rawVal === undefined) return false;
+    const inner = expr.slice(4, -1);
+    const parts = inner ? inner.split(',').map((s) => s.trim().replace(/^"(.*)"$/, '$1')) : [];
+    const rv = rowTypedValue(col, rawVal);
+    return parts.some((p) => {
+      const parsed = parseTypedValue(col, p);
+      return parsed.ok && parsed.value === rv;
+    });
+  }
+  if (expr.startsWith('eq.')) {
+    if (rawVal === null || rawVal === undefined) return false;
+    const parsed = parseTypedValue(col, expr.slice(3));
+    return parsed.ok && rowTypedValue(col, rawVal) === parsed.value;
+  }
+  if (expr.startsWith('neq.')) {
+    if (rawVal === null || rawVal === undefined) return false;
+    const parsed = parseTypedValue(col, expr.slice(4));
+    return parsed.ok && rowTypedValue(col, rawVal) !== parsed.value;
+  }
+  for (const [prefix, op] of [['lte.', '<='], ['lt.', '<'], ['gte.', '>='], ['gt.', '>']]) {
+    if (expr.startsWith(prefix)) {
+      if (rawVal === null || rawVal === undefined) return false;
+      const parsed = parseTypedValue(col, expr.slice(prefix.length));
+      if (!parsed.ok) return false;
+      const rv = rowTypedValue(col, rawVal);
+      if (rv === null) return false;
+      if (op === '<=') return rv <= parsed.value;
+      if (op === '<') return rv < parsed.value;
+      if (op === '>=') return rv >= parsed.value;
+      return rv > parsed.value;
+    }
   }
   return false;
 }
@@ -516,7 +633,8 @@ function projectRow(row, selectParam) {
   return out;
 }
 
-function hasUniqueConflict(schema, rows, candidate, ignoreIdx = -1) {
+function findUniqueConflicts(schema, rows, candidate, ignoreIdx = -1) {
+  const conflicts = [];
   for (const keyCols of schema.unique || []) {
     const allPresent = keyCols.every((c) => candidate[c] !== null && candidate[c] !== undefined && candidate[c] !== '');
     if (!allPresent) continue;
@@ -524,18 +642,57 @@ function hasUniqueConflict(schema, rows, candidate, ignoreIdx = -1) {
       if (i === ignoreIdx) continue;
       const r = rows[i];
       if (keyCols.every((c) => r[c] === candidate[c])) {
-        return i;
+        conflicts.push({ index: i, keyCols });
+        break;
       }
     }
   }
-  return -1;
+  return conflicts;
+}
+
+function sameKeyCols(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  return sa.every((v, i) => v === sb[i]);
+}
+
+function parseOnConflict(raw) {
+  if (!raw) return null;
+  const cols = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  return cols.length > 0 ? cols : null;
 }
 
 export function createStrictFakeSupabase({ seed = {}, failOnce = [] } = {}) {
   const tables = {};
   for (const [name, schema] of Object.entries(LIVE_DB_SCHEMA)) {
     const initial = name === 'ovr_deposit_policy_tiers' && !seed[name] ? DEFAULT_TIERS_SEED : (seed[name] || []);
-    tables[name] = initial.map((r) => ({ ...schema.defaults(), ...structuredClone(r) }));
+    const built = [];
+    for (let idx = 0; idx < initial.length; idx += 1) {
+      const rawItem = initial[idx];
+      const colErr = validateColumns(schema, rawItem, name);
+      if (colErr) {
+        throw new Error(`Invalid seed row ${name}[${idx}]: ${colErr}`);
+      }
+      const merged = { ...schema.defaults(), ...structuredClone(rawItem) };
+      for (const reqCol of schema.required) {
+        if (merged[reqCol] === undefined || merged[reqCol] === null || merged[reqCol] === '') {
+          throw new Error(`Invalid seed row ${name}[${idx}]: null value in required column "${reqCol}"`);
+        }
+      }
+      const checkErr = validateEnumsAndChecks(schema, merged);
+      if (checkErr) {
+        throw new Error(`Invalid seed row ${name}[${idx}]: ${checkErr}`);
+      }
+      const conflicts = findUniqueConflicts(schema, built, merged);
+      if (conflicts.length > 0) {
+        throw new Error(
+          `Invalid seed row ${name}[${idx}]: duplicate unique constraint (${conflicts[0].keyCols.join(',')})`
+        );
+      }
+      built.push(merged);
+    }
+    tables[name] = built;
   }
 
   const pendingFailures = Array.isArray(failOnce) ? failOnce.map((f) => ({ ...f })) : [];
@@ -575,6 +732,10 @@ export function createStrictFakeSupabase({ seed = {}, failOnce = [] } = {}) {
       if (RESERVED_QS_KEYS.has(k)) continue;
       if (!allowedCols.has(k)) {
         return pgError(400, `column ${tableName}.${k} does not exist`, '42703');
+      }
+      const typeErr = validateFilterExpr(k, v);
+      if (typeErr) {
+        return pgError(400, typeErr, '22P02');
       }
       filters.push([k, v]);
     }
@@ -628,6 +789,18 @@ export function createStrictFakeSupabase({ seed = {}, failOnce = [] } = {}) {
       const ignoreDuplicates = prefer.includes('resolution=ignore-duplicates');
       const mergeDuplicates = prefer.includes('resolution=merge-duplicates');
       const returnRep = prefer.includes('return=representation');
+      const onConflictCols = parseOnConflict(u.searchParams.get('on_conflict'));
+      if (onConflictCols) {
+        for (const c of onConflictCols) {
+          if (!allowedCols.has(c)) {
+            return pgError(400, `column ${tableName}.${c} does not exist`, '42703');
+          }
+        }
+        const isUniqueTarget = (schema.unique || []).some((uCols) => sameKeyCols(uCols, onConflictCols));
+        if (!isUniqueTarget) {
+          return pgError(400, `there is no unique or exclusion constraint matching the ON CONFLICT specification`, '42P10');
+        }
+      }
       const inserted = [];
 
       for (const item of items) {
@@ -643,22 +816,46 @@ export function createStrictFakeSupabase({ seed = {}, failOnce = [] } = {}) {
         const checkErr = validateEnumsAndChecks(schema, merged);
         if (checkErr) return pgError(400, checkErr, '23514');
 
-        const conflictIdx = hasUniqueConflict(schema, rows, merged);
-        if (conflictIdx >= 0) {
-          if (ignoreDuplicates) {
+        const conflicts = findUniqueConflicts(schema, rows, merged);
+        if (conflicts.length > 0) {
+          const matchedTarget = onConflictCols
+            ? conflicts.find((c) => sameKeyCols(c.keyCols, onConflictCols))
+            : null;
+          const otherConflict = onConflictCols
+            ? conflicts.find((c) => !sameKeyCols(c.keyCols, onConflictCols))
+            : conflicts[0];
+
+          if (otherConflict) {
+            return pgError(
+              409,
+              `duplicate key value violates unique constraint (${otherConflict.keyCols.join(',')}) on "${tableName}"`,
+              '23505'
+            );
+          }
+
+          if (matchedTarget && ignoreDuplicates) {
             writes.push({ method: 'POST', table: tableName, body: structuredClone(item), status: 'ignored_duplicate' });
             continue;
           }
-          if (mergeDuplicates) {
+          if (matchedTarget && mergeDuplicates) {
+            const conflictIdx = matchedTarget.index;
             const updated = { ...rows[conflictIdx], ...structuredClone(item) };
             const mergeErr = validateEnumsAndChecks(schema, updated);
             if (mergeErr) return pgError(400, mergeErr, '23514');
+            const mergeOthers = findUniqueConflicts(schema, rows, updated, conflictIdx);
+            if (mergeOthers.length > 0) {
+              return pgError(
+                409,
+                `duplicate key value violates unique constraint (${mergeOthers[0].keyCols.join(',')}) on "${tableName}"`,
+                '23505'
+              );
+            }
             rows[conflictIdx] = updated;
             inserted.push(updated);
             writes.push({ method: 'POST', table: tableName, body: structuredClone(item), status: 'merged_duplicate' });
             continue;
           }
-          return pgError(409, `duplicate key value violates unique constraint on "${tableName}"`, '23505');
+          return pgError(409, `duplicate key value violates unique constraint (${conflicts[0].keyCols.join(',')}) on "${tableName}"`, '23505');
         }
 
         rows.push(merged);
@@ -694,9 +891,9 @@ export function createStrictFakeSupabase({ seed = {}, failOnce = [] } = {}) {
         }
         const checkErr = validateEnumsAndChecks(schema, candidate);
         if (checkErr) return pgError(400, checkErr, '23514');
-        const conflictIdx = hasUniqueConflict(schema, rows, candidate, i);
-        if (conflictIdx >= 0) {
-          return pgError(409, `duplicate key value violates unique constraint on "${tableName}"`, '23505');
+        const conflicts = findUniqueConflicts(schema, rows, candidate, i);
+        if (conflicts.length > 0) {
+          return pgError(409, `duplicate key value violates unique constraint (${conflicts[0].keyCols.join(',')}) on "${tableName}"`, '23505');
         }
         rows[i] = candidate;
         updated.push(candidate);

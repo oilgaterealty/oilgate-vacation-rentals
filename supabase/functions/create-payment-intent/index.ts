@@ -745,7 +745,7 @@ export async function handleCreatePaymentIntent(
 
     let createdBookingId: string | null = null;
     if (bookingRef) {
-      const bookingRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
+      const bookingRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?on_conflict=stripe_payment_intent_id`, {
         method: 'POST',
         headers: {
           ...dbHeaders,
@@ -800,7 +800,7 @@ export async function handleCreatePaymentIntent(
     }
 
     if (depositAmountCents > 0 && depositRef) {
-      await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits`, {
+      await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
         method: 'POST',
         headers: {
           ...dbHeaders,
