@@ -492,6 +492,69 @@ function createFakeCheckoutEnv({ search = '', stripe = null, paypal = null, oilg
   };
 }
 
+test('R8-2 empty browser return keeps an unknown deposit absent, real money visible and only server zero waived', async () => {
+  const mount = await loadMountUniversalCheckout();
+  for (const depositCents of [10000, null, undefined, 0]) {
+    let request;
+    const env = createFakeCheckoutEnv({
+      search: '?booking_ref=BR8&payment_intent_client_secret=pi_return_secret_test',
+      stripe: () => ({ retrievePaymentIntent: async () => ({ paymentIntent: { status: 'succeeded', id: 'pi_return', amount: 40000 } }) }),
+      fetchImpl: async (url, init) => {
+        if (url.includes('didit-create-session')) {
+          request = JSON.parse(init.body);
+          return Response.json({ depositCents, verificationUrl: 'https://example.test/verify' });
+        }
+        return Response.json({ status: 'synced', depositCents });
+      }
+    });
+    try {
+      await mount({ root: env.root, pricesData: {}, config: { enabled: true, mode: 'test',
+        stripePublishableKey: 'pk_test_12345', paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+        wallets: { cards: true }, securityDeposit: { enabled: true, defaultAmountCents: 10000 } } });
+      const html = env.bySelector.get('[data-up-didit-card]').innerHTML;
+      assert.equal(html.includes('security deposit waived'), depositCents === 0);
+      assert.equal(html.includes('data-up-deposit-status'), depositCents != null);
+      if (depositCents) assert.match(html, /\$100 refundable deposit/);
+      assert.match(html, /example.test\/verify/);
+      assert.equal(request.paymentIntentId, 'pi_return');
+    } finally { env.restore(); }
+  }
+});
+
+test('R8-2 Didit resolves paid contact privately and returns nullable server cents', async () => {
+  const oldDeno = globalThis.Deno, oldFetch = globalThis.fetch;
+  let handler, sent;
+  const booking = { booking_ref: 'BR8', payment_status: 'paid', stripe_payment_intent_id: 'pi_return',
+    guest_email: 'stored@example.test', guest_name: 'Private Guest', guest_phone: '3305550100', deposit_amount_cents: 10000 };
+  try {
+    const vars = { SUPABASE_URL: 'https://fake.local', SUPABASE_SERVICE_ROLE_KEY: 'fake',
+      DIDIT_API_KEY: 'fake', DIDIT_WORKFLOW_ID: 'fake', RESEND_API_KEY: 'fake' };
+    globalThis.Deno = { env: { get: k => vars[k] }, serve: fn => { handler = fn; } };
+    globalThis.fetch = async (url, init) => {
+      if (url.includes('/ovr_bookings?')) return Response.json([booking]);
+      if (url.includes('verification.didit.me')) return Response.json({ url: 'https://example.test/id', session_id: 'sid' });
+      if (url.includes('resend.com')) sent = JSON.parse(init.body).to;
+      return Response.json([]);
+    };
+    await import('../supabase/functions/didit-create-session/index.ts?round8');
+    const res = await handler(new Request('https://fake.local', { method: 'POST',
+      body: JSON.stringify({ bookingRef: 'BR8', paymentIntentId: 'pi_return' }) }));
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).depositCents, 10000);
+    assert.equal(String(sent), booking.guest_email);
+    for (const cents of [10000, null, 0]) {
+      booking.deposit_amount_cents = cents;
+      const data = await (await handler(new Request('https://fake.local?bookingRef=BR8'))).json();
+      assert.equal(data.booking.depositCents, cents);
+      assert.doesNotMatch(JSON.stringify(data), /Private Guest|stored@|3305550100/);
+    }
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldDeno === undefined) delete globalThis.Deno;
+    else globalThis.Deno = oldDeno;
+  }
+});
+
 for (const status of ['succeeded', 'requires_payment_method', 'read_failed']) {
   test(`R7-B12 refresh checks the stored payment before quoting: ${status}`, async () => {
     const mount = await loadMountUniversalCheckout();

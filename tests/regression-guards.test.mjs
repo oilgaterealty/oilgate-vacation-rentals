@@ -602,7 +602,10 @@ test('28. Canonical 3-tier security deposit matrix ($100 / $500 / $1,000) backed
   assert.deepEqual(cfg.securityDeposit.tiers.map((t) => t.deposit_cents), [10000, 50000, 100000], 'payments-config.json tiers must be $100 / $500 / $1,000');
   assert.ok(upJs.includes('data-up-deposit-label') && upJs.includes('formatDepositRowLabel') && upJs.includes('formatDepositPolicyNote') && upJs.includes('policyTiersEndpoint'), 'universal-payments.js must hydrate and render dynamic 3-tier deposit label and policy note');
   assert.ok(cpi.includes('ovr_deposit_policy_tiers') && cpi.includes('loadActiveDepositTiers') && cpi.includes('calculateSecurityDepositCents'), 'create-payment-intent must read ovr_deposit_policy_tiers with 3-tier fallback');
-  assert.ok(didit.includes('formatDepositAmountText') && didit.includes('select=deposit_cents,deposit_amount_cents'), 'didit-create-session must read booking deposit_cents for SMS and email');
+  assert.match(didit, /select: '[^']*deposit_cents,deposit_amount_cents/);
+  assert.match(didit, /resolvedDepositCents = bookingDeposit\(b\)/);
+  assert.match(didit, /sendVerificationSms\(phoneE164, verificationUrl, resolvedDepositCents\)/);
+  assert.match(didit, /sendVerificationEmail\(guestEmail, guestName, verificationUrl, bookingRef, resolvedDepositCents\)/);
   assert.ok(idxHtml.includes('1&ndash;6 nights: $100') && idxHtml.includes('7&ndash;27 nights: $500') && idxHtml.includes('28+ nights: $1,000'), 'index.html must display the exact 3-tier deposit schedule in Rules & Terms and FAQ');
   assert.equal(chkHtml.includes('$100 refundable deposit'), false, 'checkout.html meta tags must not hardcode flat $100 deposit');
 });

@@ -798,7 +798,7 @@ export async function mountUniversalCheckout({
         nights: calcNightsIso(state.arrival, state.departure),
         totalCents,
         totalDisplay: totalCents > 0 ? formatUsd(totalCents) : '',
-        depositCents: Number(quote?.depositAmountCents || 0),
+        depositCents: quote?.depositAmountCents > 0 ? quote.depositAmountCents : null,
         isDepositOnly: Boolean(isDepositOnly),
         savedAt: new Date().toISOString()
       };
@@ -826,9 +826,10 @@ export async function mountUniversalCheckout({
     return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   }
   function formatDepositStatusText(depositCents, depositStatus, depositReleasedAt) {
-    const cents = Number.isFinite(Number(depositCents)) ? Number(depositCents) : 0;
+    if (!Number.isSafeInteger(depositCents) || depositCents < 0) return '';
+    const cents = depositCents;
     const s = String(depositStatus || (cents > 0 ? 'held' : 'none')).toLowerCase();
-    if (cents <= 0 || s === 'none' || s === 'not_applicable') return '$0 (security deposit waived)';
+    if (cents === 0) return '$0 (security deposit waived)';
     const amt = cents % 100 === 0 ? '$' + (cents / 100) : formatUsd(cents);
     if (s === 'released' || s === 'refunded_full') return amt + ' refundable deposit · Released' + (depositReleasedAt ? ' on ' + formatShortDateUtc(depositReleasedAt) : '');
     if (s === 'refunded_partial') return amt + ' refundable deposit · Partially released';
@@ -866,12 +867,9 @@ export async function mountUniversalCheckout({
     let totalDisplay = model.totalDisplay || saved.totalDisplay || '';
     if (!totalDisplay && Number.isFinite(rawTotalCents) && rawTotalCents > 0) totalDisplay = formatUsd(rawTotalCents);
     if (!totalDisplay && allowDefault) totalDisplay = q?.formatted?.total || '';
-    const hasExplicitDep = (model.depositCents !== undefined && model.depositCents !== null)
-      || (saved.depositCents !== undefined && saved.depositCents !== null);
-    const rawDep = model.depositCents ?? saved.depositCents ?? (allowDefault ? q?.depositAmountCents : null);
-    const depositCents = hasExplicitDep || (allowDefault && Number.isFinite(Number(rawDep)))
-      ? (Number.isFinite(Number(rawDep)) ? Number(rawDep) : 0)
-      : null;
+    const rawDep = model.depositCents !== undefined ? model.depositCents : saved.depositCents;
+    const depositCents = Number.isSafeInteger(rawDep) && (rawDep > 0 || (rawDep === 0 && model.depositCents === 0))
+      ? rawDep : null;
     const depositStatus = model.depositStatus || saved.depositStatus || (depositCents != null && depositCents > 0 ? 'held' : 'none');
     const depositReleasedAt = model.depositReleasedAt || saved.depositReleasedAt || null;
     const lodgifyBookingId = String(model.lodgifyBookingId || saved.lodgifyBookingId || '').trim();
@@ -904,7 +902,7 @@ export async function mountUniversalCheckout({
     const nightsPart = stay.nights ? ' (' + stay.nights + (stay.nights === 1 ? ' night' : ' nights') + ')' : '';
     const datesLine = stay.hasDates ? escapeHtml(stay.arrival + ' \u2192 ' + stay.departure + nightsPart) : 'Loading confirmed dates\u2026';
     const guestsLine = stay.guests ? escapeHtml(String(stay.guests) + (stay.guests === 1 ? ' guest' : ' guests')) : '?';
-    const depCents = Number(stay.depositCents ?? 0);
+    const depCents = stay.depositCents;
     const hasDep = stay.depositCents !== null && stay.depositCents !== undefined;
     const depAmt = depCents > 0 ? (depCents % 100 === 0 ? '$' + (depCents / 100).toLocaleString('en-US') : formatUsd(depCents)) : '$0';
     const depNote = hasDep ? (depCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)') : '';
@@ -926,7 +924,7 @@ export async function mountUniversalCheckout({
       '<li><strong>Check-in:</strong> 3:00 PM</li>' +
       '<li><strong>Door code activates:</strong> 2:45 PM on check-in day</li>' +
       '<li><strong>Check-out:</strong> 11:00 AM</li>' +
-      '<li><strong>Security deposit:</strong> <span data-up-deposit-status>' + escapeHtml(depLine) + '</span></li>' +
+      (depLine ? '<li><strong>Security deposit:</strong> <span data-up-deposit-status>' + escapeHtml(depLine) + '</span></li>' : '') +
       '<li><strong>Included:</strong> Free parking &amp; Wi-Fi</li></ul></div>';
   }
 
@@ -1026,9 +1024,9 @@ export async function mountUniversalCheckout({
         guests: b.guests ?? saved.guests ?? null,
         totalCents: b.totalCents ?? saved.totalCents ?? null,
         totalDisplay: Number.isFinite(Number(b.totalCents)) && Number(b.totalCents) > 0 ? formatUsd(Number(b.totalCents)) : (saved.totalDisplay || ''),
-        depositCents: b.depositCents ?? saved.depositCents ?? 0,
-        guestName: normalizeGuestName(b.guestName || saved.guestName || ''),
-          depositStatus: b.depositStatus || saved.depositStatus || '',
+        depositCents: b.depositCents ?? null,
+        guestName: normalizeGuestName(saved.guestName || ''),
+        depositStatus: b.depositStatus || saved.depositStatus || '',
         lodgifyBookingId: b.lodgifyBookingId || saved.lodgifyBookingId || ''
       } : {};
       if (b) {
@@ -1095,13 +1093,8 @@ export async function mountUniversalCheckout({
     const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
     const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
     let totalDisplay = bookingCtx.totalCents > 0 ? formatUsd(bookingCtx.totalCents) : saved.totalDisplay || '';
-    let liveDepositCents = 0;
-    try {
-      const liveQ = computeQuote();
-      if (!totalDisplay && state.effectiveTotalCents > 0) totalDisplay = formatUsd(state.effectiveTotalCents);
-      liveDepositCents = Number(liveQ?.depositAmountCents || 0);
-    } catch {}
-    const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
+    if (!totalDisplay && state.effectiveTotalCents > 0) totalDisplay = formatUsd(state.effectiveTotalCents);
+    const depositCents = bookingCtx.depositCents ?? null;
     const stayContext = {
       propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId,
       arrival: bookingCtx.arrival || saved.arrival || state.arrival,
@@ -1112,7 +1105,8 @@ export async function mountUniversalCheckout({
     try {
       const res = await fetch(getDiditEndpoint(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingRef, guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, depositCents: depositCents > 0 ? depositCents : undefined, returnUrl })
+        body: JSON.stringify({ bookingRef, paymentIntentId: bookingCtx.paymentIntentId, orderId: bookingCtx.orderId,
+          guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, returnUrl })
       });
       const data = await res.json().catch(() => ({}));
       if (data.verificationUrl || data.sessionId) {
@@ -1120,12 +1114,13 @@ export async function mountUniversalCheckout({
       }
       renderDiditCard({
         ...stayContext, bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
+        depositCents: data.depositCents ?? depositCents,
         status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
         note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
       });
     } catch {
-      renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
+      renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending_setup', configured: false });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
@@ -2337,6 +2332,7 @@ export async function mountUniversalCheckout({
           savePendingBookingContext(bookingRef, captureData?.totalCents);
           triggerDiditVerification({
             bookingRef,
+            orderId: finalOrderId, depositCents: captureData?.depositAmountCents ?? null,
             totalCents: captureData?.totalCents,
             guestName: normalizeGuestName(state.guestName),
             guestEmail: state.guestEmail,
@@ -2759,7 +2755,7 @@ export async function mountUniversalCheckout({
             if (!isDepositOnly && bookingRef !== paymentIntent.id && (await checkPaidStay(bookingRef, paymentIntent.id)) === 'needs_review') {
               showDatesUnderReview();
             } else {
-              await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
+              await triggerDiditVerification({ bookingRef, paymentIntentId: paymentIntent.id, totalCents: paymentIntent.amount_received || paymentIntent.amount });
             }
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {

@@ -160,6 +160,11 @@ async function sendVerificationEmail(guestEmail: string, guestName: string, didi
   console.warn('[didit-create-session] Resend not configured or missing email', { hasKey: Boolean(resendKey), hasEmail: Boolean(guestEmail), bookingRef });
   return { sent: false, provider: 'unconfigured' };
 }
+function bookingDeposit(b: Record<string, unknown>): number | null {
+  const value = b.deposit_amount_cents ?? b.deposit_cents;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -185,14 +190,13 @@ Deno.serve(async (req: Request) => {
       if (!cleanRef) return null;
       try {
         const bRes = await fetch(
-          `${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(cleanRef)}&select=booking_ref,property_id,checkout_mode,arrival,departure,nights,guests,guest_name,total_cents,deposit_cents,deposit_amount_cents,deposit_status,payment_status,lodgify_booking_id,lodgify_reservation_id,id_verification_status,door_code_eligible&limit=1`,
+          `${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(cleanRef)}&select=booking_ref,property_id,checkout_mode,arrival,departure,nights,guests,total_cents,deposit_cents,deposit_amount_cents,deposit_status,payment_status,lodgify_booking_id,lodgify_reservation_id,id_verification_status,door_code_eligible&limit=1`,
           { headers: dbHeaders }
         );
         if (!bRes.ok) return null;
         const rows = await bRes.json().catch(() => []);
         const b = Array.isArray(rows) && rows[0] ? rows[0] : null;
         if (!b) return null;
-        const depCents = Number(b.deposit_cents ?? b.deposit_amount_cents ?? 0);
         return {
           bookingRef: b.booking_ref || cleanRef,
           propertyId: b.property_id || null,
@@ -202,7 +206,7 @@ Deno.serve(async (req: Request) => {
           nights: Number.isFinite(Number(b.nights)) ? Number(b.nights) : null,
           guests: Number.isFinite(Number(b.guests)) ? Number(b.guests) : null,
           totalCents: Number.isFinite(Number(b.total_cents)) ? Number(b.total_cents) : null,
-          depositCents: Number.isFinite(depCents) ? depCents : 0,
+          depositCents: bookingDeposit(b),
           depositStatus: b.deposit_status || null,
           paymentStatus: b.payment_status || null,
           lodgifyBookingId: b.lodgify_booking_id || b.lodgify_reservation_id || null,
@@ -228,8 +232,8 @@ Deno.serve(async (req: Request) => {
           const booking = await fetchBookingSummary(bookingRef || row.booking_ref || '');
           const isApproved = row.status === 'approved' || Boolean(row.door_code_eligible || booking?.doorCodeEligible || booking?.idVerificationStatus === 'approved');
           return jsonResponse({
-            found: true, status: isApproved ? 'approved' : row.status, sessionId: row.didit_session_id,
-            verificationUrl: row.didit_url,
+            found: true, status: isApproved ? 'approved' : row.status,
+            ...(sessionId && sessionId === row.didit_session_id ? { sessionId, verificationUrl: row.didit_url } : {}),
             doorCodeEligible: isApproved,
             verifiedAt: row.verified_at, smsStatus: row.sms_status,
             ...(booking ? { booking } : {})
@@ -266,11 +270,37 @@ Deno.serve(async (req: Request) => {
   try { body = await req.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, origin); }
 
   const bookingRef = String(body.bookingRef || '').trim();
-  const guestName = String(body.guestName || '').trim();
-  const guestEmail = String(body.guestEmail || '').trim().toLowerCase();
-  const guestPhone = String(body.guestPhone || '').trim();
-  const oilgateUserId = String(body.oilgateUserId || '').trim();
-  const returnUrl = String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
+  let guestName = String(body.guestName || '').trim();
+  let guestEmail = String(body.guestEmail || '').trim().toLowerCase();
+  let guestPhone = String(body.guestPhone || '').trim();
+  let oilgateUserId = String(body.oilgateUserId || '').trim();
+  let resolvedDepositCents: number | null = null;
+  const returnUrl = bookingRef
+    ? 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1&booking_ref=' + encodeURIComponent(bookingRef)
+    : String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
+  if (bookingRef) {
+    if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ status: 'pending_setup' }, 503, origin);
+    const query = new URLSearchParams({
+      booking_ref: 'eq.' + bookingRef, payment_status: 'eq.paid',
+      select: 'guest_name,guest_email,guest_phone,oilgate_user_id,deposit_cents,deposit_amount_cents,stripe_payment_intent_id,paypal_order_id,payment_status,lodgify_sync_status',
+      limit: '1'
+    });
+    const res = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?${query}`, { headers: dbHeaders }).catch(() => null);
+    const rows = res?.ok ? await res.json().catch(() => null) : null;
+    const b = Array.isArray(rows) ? rows[0] : null;
+    // A public reference can retrieve status, never contact details or a new identity-session URL.
+    const match = body.paymentIntentId ? body.paymentIntentId === b?.stripe_payment_intent_id
+      : body.orderId ? body.orderId === b?.paypal_order_id
+      : guestEmail && guestEmail === String(b?.guest_email || '').toLowerCase();
+    if (!match || b?.payment_status !== 'paid' || b.lodgify_sync_status === 'needs_review') {
+      return jsonResponse({ status: 'pending' }, 409, origin);
+    }
+    guestName = String(b.guest_name || '');
+    guestEmail = String(b.guest_email || '').trim().toLowerCase();
+    guestPhone = String(b.guest_phone || '');
+    oilgateUserId = String(b.oilgate_user_id || '');
+    resolvedDepositCents = bookingDeposit(b);
+  }
 
   if (!guestEmail && !oilgateUserId) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);
 
@@ -289,7 +319,7 @@ Deno.serve(async (req: Request) => {
               body: JSON.stringify({ id_verification_status: 'approved', door_code_eligible: true, updated_at: new Date().toISOString() })
             }).catch(() => {});
           }
-          return jsonResponse({ alreadyVerified: true, status: 'approved', doorCodeEligible: true, verifiedAt: profiles[0].id_verified_at || null }, 200, origin);
+          return jsonResponse({ alreadyVerified: true, status: 'approved', depositCents: resolvedDepositCents, doorCodeEligible: true, verifiedAt: profiles[0].id_verified_at || null }, 200, origin);
         }
       }
     }
@@ -352,17 +382,6 @@ Deno.serve(async (req: Request) => {
 
   const sessionId = String(diditData.session_id);
   const verificationUrl = String(diditData.url);
-  let resolvedDepositCents: number | null = Number(body.depositCents ?? body.depositAmountCents ?? 0) || null;
-  if (bookingRef && supabaseUrl && serviceRoleKey) {
-    try {
-      const bRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRef)}&select=deposit_cents,deposit_amount_cents&limit=1`, { headers: dbHeaders });
-      if (bRes.ok) {
-        const bRows = await bRes.json().catch(() => []);
-        const bDep = Number(bRows?.[0]?.deposit_cents ?? bRows?.[0]?.deposit_amount_cents ?? 0);
-        if (Number.isFinite(bDep) && bDep > 0) resolvedDepositCents = bDep;
-      }
-    } catch { /* fallback to request depositCents */ }
-  }
   let smsResult = phoneE164 ? await sendVerificationSms(phoneE164, verificationUrl, resolvedDepositCents) : { sent: false, status: 'not_requested' };
   const emailResult = await sendVerificationEmail(guestEmail, guestName, verificationUrl, bookingRef, resolvedDepositCents);
   const nowIso = new Date().toISOString();
@@ -408,7 +427,7 @@ Deno.serve(async (req: Request) => {
   }
 
   return jsonResponse({
-    configured: true, alreadyVerified: false, sessionId, verificationUrl, status: 'pending',
+    configured: true, alreadyVerified: false, sessionId, verificationUrl, status: 'pending', depositCents: resolvedDepositCents,
     emailSent: emailResult.sent, smsSent: smsResult.sent, smsStatus: smsResult.status,
     smsProvider: smsResult.sent ? smsResult.status.replace(/^sent_/, '') : (phoneE164 ? 'google_voice_cloud' : null)
   }, 200, origin);
