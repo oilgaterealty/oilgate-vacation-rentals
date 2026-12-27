@@ -191,6 +191,7 @@ export async function reservePoints(
           ...(existing?.payload_summary || {}),
           ledger_id: ledgerId,
           balance_done: false,
+          started_at: nowIso,
           ...(input.attemptId ? { claim_key: input.attemptId } : {})
         },
         nowIso
@@ -318,6 +319,7 @@ export async function reservePoints(
       points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
       ledger_id: ledgerId,
       balance_done: true,
+      started_at: nowIso,
       ...(input.attemptId ? { claim_key: input.attemptId } : {})
     },
     nowIso

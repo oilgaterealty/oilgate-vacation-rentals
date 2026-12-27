@@ -7,6 +7,7 @@
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
+import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
 import { isStaleOp, listOpsByChargeId, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { findOpenAttemptPointsReservations } from '../_shared/loyalty-redemption.ts';
@@ -507,7 +508,15 @@ export async function handlePaypalCreateOrder(
         } catch {
           getRes = null;
         }
-        if (getRes?.ok) {
+        if (!getRes || isTemporaryProviderStatus(getRes.status)) {
+          safeLog('error', { op: 'paypal_reuse_get_order', status: getRes?.status || 503, code: 'paypal_unavailable', id: savedOrderId });
+          return jsonResponse(
+            { ...safeErrorPayload('paypal_unavailable', 'PayPal is temporarily unavailable. Please try again in a moment.'), retryable: true },
+            503,
+            origin
+          );
+        }
+        if (getRes.ok) {
           const existingOrder = await getRes.json().catch(() => null);
           const existingStatus = String(existingOrder?.status || '').toUpperCase();
           const exPu = existingOrder?.purchase_units?.[0];
@@ -667,7 +676,12 @@ export async function handlePaypalCreateOrder(
   if (!orderRes.ok) {
     await markAttemptFailed('paypal_order_create_failed');
     safeLog('error', { op: 'paypal_create_order', status: orderRes.status, code: 'paypal_order_create_failed' });
-    return jsonResponse(safeErrorPayload('paypal_order_create_failed', 'Unable to create PayPal order. Please try again.'), 502, origin);
+    const temp = isTemporaryProviderStatus(orderRes.status);
+    return jsonResponse(
+      { ...safeErrorPayload('paypal_order_create_failed', 'Unable to create PayPal order. Please try again.'), ...(temp ? { retryable: true } : {}) },
+      temp ? 503 : 502,
+      origin
+    );
   }
   const orderData = await orderRes.json().catch(() => null);
   const orderId = orderData?.id ? String(orderData.id) : '';

@@ -25,6 +25,21 @@ export function isDefiniteProviderRefusal(httpStatus: number): boolean {
   return httpStatus >= 400 && httpStatus < 500 && !TEMPORARY_PROVIDER_4XX_STATUSES.has(httpStatus);
 }
 
+export function isTemporaryProviderStatus(httpStatus: number): boolean {
+  return httpStatus >= 500 || TEMPORARY_PROVIDER_4XX_STATUSES.has(httpStatus);
+}
+
+export function pickBestPayPalCapture(
+  captures: Array<Record<string, unknown>> | null | undefined
+): Record<string, unknown> | null {
+  if (!Array.isArray(captures) || captures.length === 0) return null;
+  const completed = captures.find((c) => String(c?.status || '').toUpperCase() === 'COMPLETED');
+  if (completed) return completed;
+  const pending = captures.find((c) => String(c?.status || '').toUpperCase() === 'PENDING');
+  if (pending) return pending;
+  return captures[captures.length - 1] || null;
+}
+
 export const DEPOSIT_REFUND_PURPOSES = new Set([
   'auto_refundable_security_deposit_refund',
   'damage_claim_resolution_refund',

@@ -1939,7 +1939,7 @@ export async function mountUniversalCheckout({
             return;
           }
           savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
-          const { error } = await stripe.confirmPayment({
+          const { error, paymentIntent } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
               return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
@@ -1963,6 +1963,14 @@ export async function mountUniversalCheckout({
               msgEl.className = 'up-form-msg is-error';
               msgEl.textContent = error.message || 'Payment could not be completed.';
             }
+          } else if (paymentIntent?.status === 'processing') {
+            clearCheckoutAttempt();
+            if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+            if (paypalSlotEl) paypalSlotEl.hidden = true;
+            if (expressWrapEl) expressWrapEl.hidden = true;
+            if (methodGrid) methodGrid.hidden = true;
+            msgEl.className = 'up-form-msg is-info';
+            msgEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
           }
         });
         expressEl.mount(mountEl);
@@ -2561,7 +2569,7 @@ export async function mountUniversalCheckout({
 
     savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
     try {
-      const { error } = await state.stripeInstance.confirmPayment({
+      const { error, paymentIntent } = await state.stripeInstance.confirmPayment({
         elements: state.elements,
         confirmParams: {
           return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
@@ -2585,6 +2593,14 @@ export async function mountUniversalCheckout({
           msgEl.className = 'up-form-msg is-error';
           msgEl.textContent = error.message || 'Check your payment details and try again.';
         }
+      } else if (paymentIntent?.status === 'processing') {
+        clearCheckoutAttempt();
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+        if (paypalSlotEl) paypalSlotEl.hidden = true;
+        if (expressWrapEl) expressWrapEl.hidden = true;
+        if (methodGrid) methodGrid.hidden = true;
+        msgEl.className = 'up-form-msg is-info';
+        msgEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
       }
     } catch (err) {
       msgEl.className = 'up-form-msg is-error';

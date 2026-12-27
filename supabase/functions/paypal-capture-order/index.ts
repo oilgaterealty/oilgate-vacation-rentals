@@ -24,6 +24,7 @@ import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, va
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
 import { listOpsByChargeId, readOp, sha256Hex, transitionOp } from '../_shared/op-journal.ts';
 import { finalizePointsRedemption, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
+import { isTemporaryProviderStatus, pickBestPayPalCapture } from '../_shared/deposit-refund.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -306,7 +307,19 @@ async function upsertDepositRow(opts: {
         );
         await assertDbOk(patchRes, 'patch_ovr_security_deposits_collected');
         const patched = (await patchRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-        return Array.isArray(patched) && patched.length > 0;
+        if (Array.isArray(patched) && patched.length > 0) return true;
+        // Re-read on 0 rows to verify row exists in a collected/terminal state (For 5A #1).
+        const verifyRes = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(ex.id))}&select=id,deposit_status&limit=1`,
+          { headers: dbHeaders }
+        );
+        await assertDbOk(verifyRes, 'verify_ovr_security_deposits_collected');
+        const vRows = (await verifyRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const vStatus = String(vRows[0]?.deposit_status || '');
+        if (!vRows[0] || vStatus === 'pending' || vStatus === 'failed') {
+          throw new SafeOperationError('paypal_deposit_verify', 'deposit_update_failed', 503);
+        }
+        return false;
       }
       return false;
     }
@@ -343,7 +356,19 @@ async function upsertDepositRow(opts: {
   });
   await assertDbOk(res, 'insert_ovr_security_deposits');
   const inserted = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
-  return Array.isArray(inserted) && inserted.length > 0;
+  if (Array.isArray(inserted) && inserted.length > 0) return true;
+  // Re-read on ignore-duplicates 0 rows to verify row exists in a collected/terminal state (For 5A #1).
+  const verifyRes = await fetchImpl(
+    `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(orderKey)}&select=id,deposit_status&limit=1`,
+    { headers: dbHeaders }
+  );
+  await assertDbOk(verifyRes, 'verify_insert_ovr_security_deposits');
+  const vRows = (await verifyRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+  const vStatus = String(vRows[0]?.deposit_status || '');
+  if (!vRows[0] || vStatus === 'pending' || vStatus === 'failed') {
+    throw new SafeOperationError('paypal_deposit_verify', 'deposit_update_failed', 503);
+  }
+  return false;
 }
 
 export interface PaypalCaptureOrderDeps {
@@ -584,7 +609,10 @@ export async function handlePaypalCaptureOrder(
 
   const orderRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
-  });
+  }).catch(() => null);
+  if (!orderRes || isTemporaryProviderStatus(orderRes.status)) {
+    return jsonResponse({ error: 'PayPal is temporarily unavailable. Please try again shortly.', code: 'paypal_unavailable', retryable: true }, 503, origin);
+  }
   if (!orderRes.ok) return jsonResponse({ error: 'Unable to verify PayPal order.' }, 400, origin);
   let orderData = await orderRes.json().catch(() => null);
   let orderStatus = String(orderData?.status || '').toUpperCase();
@@ -865,8 +893,11 @@ export async function handlePaypalCaptureOrder(
               method: 'POST',
               headers: { Authorization: `Bearer ${stripeSecret}` }
             }).catch(() => null);
-            const cancelJson = cancelRes?.ok ? await cancelRes.json().catch(() => null) : null;
-            if (!cancelRes?.ok || String(cancelJson?.status || '') !== 'canceled') {
+            if (!cancelRes || isTemporaryProviderStatus(cancelRes.status)) {
+              return jsonResponse({ ...safeErrorPayload('stripe_unavailable', 'Unable to switch from card to PayPal safely right now. No payment was taken.'), retryable: true }, 503, origin);
+            }
+            const cancelJson = cancelRes.ok ? await cancelRes.json().catch(() => null) : null;
+            if (!cancelRes.ok || String(cancelJson?.status || '') !== 'canceled') {
               return jsonResponse(safeErrorPayload('stripe_cancel_failed', 'Unable to switch from card to PayPal safely right now. No payment was taken.'), 409, origin);
             }
           }
@@ -1015,7 +1046,7 @@ export async function handlePaypalCaptureOrder(
   const captures = Array.isArray(orderData?.purchase_units?.[0]?.payments?.captures)
     ? orderData.purchase_units[0].payments.captures
     : [];
-  const captureObj = captures[0] || null;
+  const captureObj = pickBestPayPalCapture(captures);
   const captureId = captureObj?.id ? String(captureObj.id).trim() : null;
   const captureStatus = String(captureObj?.status || '').toUpperCase();
   const capturedCurrency = String(captureObj?.amount?.currency_code || '').toUpperCase();
@@ -1137,7 +1168,21 @@ export async function handlePaypalCaptureOrder(
         );
         await assertDbOk(patchDep, 'patch_paypal_deposit_collected');
         const patchedRows = (await patchDep.json().catch(() => [])) as Array<Record<string, unknown>>;
-        inserted = Array.isArray(patchedRows) && patchedRows.length > 0;
+        if (Array.isArray(patchedRows) && patchedRows.length > 0) {
+          inserted = true;
+        } else {
+          const verifyDep = await fetchImpl(
+            `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(pendingDepositRow.id))}&select=id,deposit_status&limit=1`,
+            { headers: dbHeaders }
+          );
+          await assertDbOk(verifyDep, 'verify_paypal_deposit_collected');
+          const vRows = (await verifyDep.json().catch(() => [])) as Array<Record<string, unknown>>;
+          const vStatus = String(vRows[0]?.deposit_status || '');
+          if (!vRows[0] || vStatus === 'pending' || vStatus === 'failed') {
+            throw new SafeOperationError('paypal_deposit_verify', 'deposit_update_failed', 503);
+          }
+          inserted = false;
+        }
       } else {
         inserted = await upsertDepositRow({
           supabaseUrl,
@@ -1167,7 +1212,7 @@ export async function handlePaypalCaptureOrder(
           { supabaseUrl, dbHeaders, fetchImpl },
           {
             key: `op:paypal:${orderId}`,
-            fromStates: ['op_paypal:pending', 'op_paypal:processing'],
+            fromStates: ['op_paypal:pending', 'op_paypal:processing', 'op_paypal:closed'],
             toState: 'op_paypal:paid',
             summary: { ...(opSummary || {}), capture_id: captureId },
             nowIso
@@ -1340,19 +1385,6 @@ export async function handlePaypalCaptureOrder(
     return returnProcessing202('capture_save_pending', bookingRef);
   }
 
-  if (opRead.ok && opRead.row) {
-    await transitionOp(
-      { supabaseUrl, dbHeaders, fetchImpl },
-      {
-        key: `op:paypal:${orderId}`,
-        fromStates: ['op_paypal:pending', 'op_paypal:processing'],
-        toState: 'op_paypal:paid',
-        summary: { ...(opSummary || {}), capture_id: captureId },
-        nowIso
-      }
-    );
-  }
-
   try {
     if (bookingRow && expectedDepositCents > 0) {
       const depRef = `OVR-DEP-${String(bookingRow.booking_ref || bookingRef).replace(/^OVR-/, '')}`;
@@ -1392,6 +1424,20 @@ export async function handlePaypalCaptureOrder(
         fetchImpl,
         nowIso
       });
+    }
+
+    // Only transition op:paypal -> paid AFTER deposit and loyalty writes are verified (For 5A #1).
+    if (opRead.ok && opRead.row) {
+      await transitionOp(
+        { supabaseUrl, dbHeaders, fetchImpl },
+        {
+          key: `op:paypal:${orderId}`,
+          fromStates: ['op_paypal:pending', 'op_paypal:processing', 'op_paypal:closed'],
+          toState: 'op_paypal:paid',
+          summary: { ...(opSummary || {}), capture_id: captureId },
+          nowIso
+        }
+      );
     }
   } catch (err) {
     const code = err instanceof SafeOperationError ? err.code : 'booking_finalize_failed';

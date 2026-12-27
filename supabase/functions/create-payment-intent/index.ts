@@ -3,6 +3,7 @@ import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, va
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -414,7 +415,10 @@ export async function handleCreatePaymentIntent(
     const piCheckRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(targetPiId)}`, {
       headers: { Authorization: `Bearer ${stripeSecret}` }
     }).catch(() => null);
-    const piCheck = piCheckRes?.ok ? await piCheckRes.json().catch(() => null) : null;
+    if (!piCheckRes || isTemporaryProviderStatus(piCheckRes.status)) {
+      return { canceled: false, alreadySubmitted: false, status: 503 };
+    }
+    const piCheck = piCheckRes.ok ? await piCheckRes.json().catch(() => null) : null;
     const st = String(piCheck?.status || '');
     if (st === 'succeeded' || st === 'processing') {
       return { canceled: false, alreadySubmitted: true, status: 409 };
@@ -697,8 +701,8 @@ export async function handleCreatePaymentIntent(
     if (!updRes || !updRes.ok) {
       const statusCode = updRes?.status || 503;
       const errTxt = updRes ? await updRes.text().catch(() => '') : '';
-      // Item 9: if Stripe rejects changing setup_future_usage, cancel the old PI and require rebuild.
-      if (statusCode >= 400 && statusCode < 500 && errTxt.includes('setup_future_usage')) {
+      // Item 9: if Stripe rejects changing setup_future_usage (definite 4xx, never temp 401/408/409/429), cancel and rebuild.
+      if (!isTemporaryProviderStatus(statusCode) && statusCode >= 400 && statusCode < 500 && errTxt.includes('setup_future_usage')) {
         await cancelUnpaidIntentAndReleasePoints(targetPiId, prepOgUser, 'consent_changed_rebuild');
         safeLog('error', { op: 'prepare_confirm_consent_rebuild', status: 409, code: 'consent_rebuild_required', id: targetPiId });
         return jsonResponse(
@@ -708,7 +712,7 @@ export async function handleCreatePaymentIntent(
         );
       }
       safeLog('error', { op: 'prepare_confirm_stripe_update', status: statusCode, code: 'pi_update_failed', id: targetPiId });
-      return jsonResponse(safeErrorPayload('pi_update_failed', 'Unable to update your payment session. Please try again.'), 503, origin);
+      return jsonResponse({ ...safeErrorPayload('pi_update_failed', 'Unable to update your payment session. Please try again.'), retryable: true }, 503, origin);
     }
 
     const patchFields: Record<string, unknown> = {
@@ -1375,9 +1379,10 @@ export async function handleCreatePaymentIntent(
       });
     }
     safeLog('error', { op: 'stripe_pi_create', status: stripeRes.status, code: 'stripe_pi_create_failed' });
+    const temp = isTemporaryProviderStatus(stripeRes.status);
     return jsonResponse(
-      safeErrorPayload('stripe_pi_create_failed', 'Unable to initialize payment. Please try again.'),
-      stripeRes.status >= 400 ? stripeRes.status : 502,
+      { ...safeErrorPayload('stripe_pi_create_failed', 'Unable to initialize payment. Please try again.'), ...(temp ? { retryable: true } : {}) },
+      temp ? 503 : (stripeRes.status >= 400 ? stripeRes.status : 502),
       origin
     );
   }

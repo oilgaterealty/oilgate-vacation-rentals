@@ -13,6 +13,7 @@ import {
   mapPaypalRefundStatus,
   mapStripeRefundStatus,
   mergeDepositLedger,
+  pickBestPayPalCapture,
   readDepositAuxOps,
   readDepositLedger,
   reconcileDepositRefundOpsFromEntries,
@@ -29,6 +30,7 @@ import {
 } from '../_shared/deposit-refund.ts';
 import {
   isStaleOp,
+  listOpsByChargeId,
   listOpsByEventTypes,
   readOp,
   transitionOp,
@@ -36,7 +38,7 @@ import {
   type OpJournalRow,
   type SupabaseCtx
 } from '../_shared/op-journal.ts';
-import { syncPaidBookingToLodgify, type OvrBookingRow } from '../_shared/lodgify.ts';
+import { isValidGuestEmail, normalizeGuestEmail, normalizeGuestName, syncPaidBookingToLodgify, type OvrBookingRow } from '../_shared/lodgify.ts';
 import { finalizePointsRedemption, releasePointsReservation } from '../_shared/loyalty-redemption.ts';
 
 // Supabase Edge Function: auto-refund-deposits
@@ -500,7 +502,11 @@ async function runSafetySweep(opts: {
         const pus = Array.isArray(ordJson?.purchase_units) ? (ordJson!.purchase_units as Array<Record<string, unknown>>) : [];
         const payments = (pus[0]?.payments || {}) as Record<string, unknown>;
         const captures = Array.isArray(payments.captures) ? (payments.captures as Array<Record<string, unknown>>) : [];
-        const capObj = captures[0] || null;
+        const capObj = pickBestPayPalCapture(captures);
+        const hasOpenOrPaidCap = captures.some((c) => {
+          const st = String(c?.status || '').toUpperCase();
+          return st === 'COMPLETED' || st === 'PENDING';
+        });
         const capId = capObj?.id ? String(capObj.id).trim() : '';
         const capStatus = String(capObj?.status || '').toUpperCase();
         const capAmt = (capObj?.amount || {}) as Record<string, unknown>;
@@ -513,9 +519,7 @@ async function runSafetySweep(opts: {
           ordStatus === 'VOIDED' ||
           ordStatus === 'EXPIRED' ||
           ordStatus === 'CANCELLED' ||
-          capStatus === 'DECLINED' ||
-          capStatus === 'FAILED' ||
-          capStatus === 'VOIDED';
+          (!hasOpenOrPaidCap && (capStatus === 'DECLINED' || capStatus === 'FAILED' || capStatus === 'VOIDED'));
 
         if (isClosed) {
           if (bk?.id) {
@@ -578,6 +582,15 @@ async function runSafetySweep(opts: {
             Number(bk?.deposit_amount_cents ?? bk?.deposit_cents ?? opRow?.payload_summary?.deposit_amount_cents ?? 0) > 0 ||
             checkoutMode === 'security_deposit_only';
 
+          const payerObj = (ordJson?.payer || {}) as Record<string, unknown>;
+          const payerNameObj = (payerObj.name || {}) as Record<string, unknown>;
+          const ppEmail = normalizeGuestEmail(String(payerObj.email_address || ''));
+          const ppName = normalizeGuestName([payerNameObj.given_name, payerNameObj.surname].filter(Boolean).join(' '));
+          const hydrateEmail = !isValidGuestEmail(String(bk?.guest_email || '')) && isValidGuestEmail(ppEmail) ? ppEmail : '';
+          const rawBkName = String(bk?.guest_name || '').trim();
+          const isPlaceholderName = !rawBkName || /^(pending|guest checkout|paypal guest|pending guest)$/i.test(rawBkName);
+          const hydrateName = isPlaceholderName && ppName ? ppName : '';
+
           let finalizedBk = bk;
           if (checkoutMode !== 'security_deposit_only') {
             if (!bk?.id) {
@@ -592,6 +605,8 @@ async function runSafetySweep(opts: {
                 body: JSON.stringify({
                   payment_status: 'paid',
                   status: 'confirmed',
+                  ...(hydrateEmail ? { guest_email: hydrateEmail } : {}),
+                  ...(hydrateName ? { guest_name: hydrateName } : {}),
                   ...(depositExpected
                     ? { deposit_status: 'collected', deposit_charge_id: `paypal:${capId}` }
                     : {}),
@@ -637,6 +652,8 @@ async function runSafetySweep(opts: {
                 body: JSON.stringify({
                   deposit_status: 'collected',
                   deposit_charge_id: `paypal:${capId}`,
+                  ...(hydrateEmail ? { guest_email: hydrateEmail } : {}),
+                  ...(hydrateName ? { guest_name: hydrateName } : {}),
                   updated_at: nowIso
                 })
               }
@@ -753,6 +770,17 @@ async function runSafetySweep(opts: {
           if (Number(bk.points_redeemed ?? pts) <= 0) continue;
           const piId = String(bk.stripe_payment_intent_id || op.payment_intent_id || sum.payment_intent_id || '').trim();
           if (!piId || piId.startsWith('paypal-order:')) continue;
+
+          // If this points reservation belongs to a shared cart attempt, skip when a peer PayPal checkout is paid/processing.
+          const claimKey = String(sum.claim_key || '').trim();
+          if (claimKey) {
+            const peerOps = await listOpsByChargeId(sb, `att:${claimKey}`);
+            if (!peerOps.ok) continue;
+            const peerActive = peerOps.rows.some((r) =>
+              ['op_paypal:paid', 'op_paypal:processing'].includes(String(r.event_type || ''))
+            );
+            if (peerActive) continue;
+          }
 
           budget -= 1;
           sweep.abandonedPointsChecked += 1;

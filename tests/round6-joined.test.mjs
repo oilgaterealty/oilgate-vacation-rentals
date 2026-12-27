@@ -1,0 +1,923 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createStrictFakeSupabase } from './fixtures/strict-fake-db.mjs';
+
+const REPO = path.resolve(import.meta.dirname, '..');
+const SUPABASE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co';
+const SERVICE_KEY = 'fake-service-role-key';
+const STRIPE_SECRET = 'sk_test_fake_round6';
+const WEBHOOK_SECRET = 'whsec_fake_round6';
+const CRON_SECRET = 'cron_fake_round6';
+const LODGIFY_KEY = 'ldg_fake_round6';
+const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
+
+function makeEnv(overrides = {}) {
+  const vars = {
+    SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: SERVICE_KEY,
+    STRIPE_SECRET_KEY: STRIPE_SECRET,
+    STRIPE_MODE: 'test',
+    STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    PAYPAL_CLIENT_ID: 'pp_fake_id',
+    PAYPAL_CLIENT_SECRET: 'pp_fake_secret',
+    PAYPAL_API_BASE: 'https://api-m.sandbox.paypal.com',
+    OVR_ORDER_SIGNING_SECRET: 'sign_fake_r6',
+    LODGIFY_API_KEY: LODGIFY_KEY,
+    OVR_CRON_SECRET: CRON_SECRET,
+    ...overrides
+  };
+  return (k) => vars[k];
+}
+
+function makeQuoteResponse(propertyId, arrival, departure, guests, roomTypeId, roomRate, tax, fees = 0) {
+  const gross = Number((roomRate + tax + fees).toFixed(2));
+  const priceTypes = [{ type: 0, subtotal: roomRate, prices: [{ amount: roomRate }] }];
+  if (fees > 0) priceTypes.push({ type: 2, subtotal: fees, prices: [{ amount: fees }] });
+  priceTypes.push({ type: 4, subtotal: tax, prices: [{ amount: tax }] });
+  return new Response(JSON.stringify([{
+    property_id: Number(propertyId),
+    date_arrival: arrival,
+    date_departure: departure,
+    currency_code: 'USD',
+    amount_gross: gross,
+    room_types: [{ room_type_id: roomTypeId, people: guests, price_types: priceTypes }]
+  }]), { status: 200 });
+}
+
+function makeRoomQuote(url, roomRate, tax, fees = 0) {
+  const u = new URL(url);
+  const propId = u.pathname.split('/').pop();
+  const roomTypeId = propId === '603326' ? 670117 : propId === '603323' ? 670116 : 792779;
+  return makeQuoteResponse(propId, u.searchParams.get('arrival'), u.searchParams.get('departure'), Number(u.searchParams.get('guests') || 2), roomTypeId, roomRate, tax, fees);
+}
+
+function signStripeEvent(payload, secret = WEBHOOK_SECRET, ts = 1799582400) {
+  const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const sig = crypto.createHmac('sha256', secret).update(`${ts}.${raw}`).digest('hex');
+  return { raw, header: `t=${ts},v1=${sig}` };
+}
+
+function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
+  let currentMs = nowMsStart;
+  const now = () => new Date(currentMs);
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: loyaltyAccounts.map((a) => ({ ...a }))
+    }
+  });
+
+  const stripe = {
+    pis: new Map(),
+    refunds: new Map(),
+    piSeq: 1,
+    rfSeq: 1,
+    nextCreateStatus: null,
+    nextGetStatus: null,
+    nextCancelStatus: null,
+    nextUpdateStatus: null
+  };
+
+  const paypal = {
+    orders: new Map(),
+    ordSeq: 1,
+    capSeq: 1,
+    rfSeq: 1,
+    nextGetStatus: null,
+    nextCreateStatus: null,
+    nextCaptureStatus: null,
+    nextCaptureBody: null
+  };
+
+  const lodgify = {
+    roomRate: 300,
+    tax: 36.75,
+    fees: 0,
+    bookingsCreated: 0,
+    calls: []
+  };
+
+  const hooks = {
+    onDbFetch: null,
+    onStripeCancelAttempt: null,
+    onPaypalOrderGet: null
+  };
+
+  const fetchImpl = async (urlRaw, init = {}) => {
+    const url = String(urlRaw);
+    const method = String(init.method || 'GET').toUpperCase();
+
+    if (url.startsWith(`${OGID_SUPABASE_URL}/auth/v1/user`)) {
+      const auth = new Headers(init.headers).get('authorization') || '';
+      const token = auth.replace(/^Bearer\s+/i, '');
+      if (token.startsWith('user:')) {
+        const uid = token.slice(5);
+        return new Response(JSON.stringify({ id: uid, email: `${uid}@example.com` }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'invalid' }), { status: 401 });
+    }
+
+    if (url.startsWith(SUPABASE_URL)) {
+      if (hooks.onDbFetch) {
+        const override = await hooks.onDbFetch(url, init, db);
+        if (override) return override;
+      }
+      return db.handleRequest(url, init);
+    }
+
+    if (url.startsWith('https://api.lodgify.com/')) {
+      lodgify.calls.push({ method, url });
+      if (url.includes('/v2/quote/')) {
+        return makeRoomQuote(url, lodgify.roomRate, lodgify.tax, lodgify.fees);
+      }
+      if (url.includes('/v2/availability/')) {
+        const u = new URL(url);
+        const propId = u.pathname.split('/').pop();
+        return new Response(JSON.stringify([{
+          property_id: Number(propId),
+          periods: [{ start: u.searchParams.get('start'), end: u.searchParams.get('end'), available: 1 }]
+        }]), { status: 200 });
+      }
+      if (url.includes('/v1/reservation/booking') && method === 'POST') {
+        lodgify.bookingsCreated += 1;
+        return new Response(JSON.stringify(9000 + lodgify.bookingsCreated), { status: 201 });
+      }
+      if (url.includes('/v1/reservation/booking') && method === 'GET') {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    if (url.startsWith('https://api.stripe.com/v1/')) {
+      const form = typeof init.body === 'string' ? new URLSearchParams(init.body) : new URLSearchParams();
+      if (url.includes('/payment_intents') && !url.includes('/payment_intents/') && method === 'POST') {
+        if (stripe.nextCreateStatus) {
+          const st = stripe.nextCreateStatus;
+          stripe.nextCreateStatus = null;
+          return new Response(JSON.stringify({ error: { message: `fake stripe ${st}` } }), { status: st });
+        }
+        const id = `pi_r6_${stripe.piSeq++}`;
+        const metadata = {};
+        for (const [k, v] of form.entries()) {
+          const m = k.match(/^metadata\[(.+)\]$/);
+          if (m) metadata[m[1]] = v;
+        }
+        const pi = {
+          id,
+          object: 'payment_intent',
+          client_secret: `${id}_secret_fake`,
+          amount: Number(form.get('amount') || 0),
+          currency: 'usd',
+          status: 'requires_payment_method',
+          metadata,
+          latest_charge: null,
+          setup_future_usage: form.get('setup_future_usage') || null
+        };
+        stripe.pis.set(id, pi);
+        return new Response(JSON.stringify(pi), { status: 200 });
+      }
+
+      const cancelMatch = url.match(/\/payment_intents\/([^/?]+)\/cancel$/);
+      if (cancelMatch && method === 'POST') {
+        const id = decodeURIComponent(cancelMatch[1]);
+        if (hooks.onStripeCancelAttempt) await hooks.onStripeCancelAttempt(id, stripe);
+        if (stripe.nextCancelStatus) {
+          const st = stripe.nextCancelStatus;
+          stripe.nextCancelStatus = null;
+          return new Response(JSON.stringify({ error: { message: `fake cancel ${st}` } }), { status: st });
+        }
+        const pi = stripe.pis.get(id);
+        if (!pi) return new Response(JSON.stringify({ error: { code: 'resource_missing' } }), { status: 404 });
+        if (pi.status === 'succeeded' || pi.status === 'processing') {
+          return new Response(JSON.stringify({ error: { code: 'payment_intent_unexpected_state', message: 'cannot cancel paid PI' } }), { status: 400 });
+        }
+        pi.status = 'canceled';
+        return new Response(JSON.stringify(pi), { status: 200 });
+      }
+
+      const getPiMatch = url.match(/\/payment_intents\/([^/?]+)$/);
+      if (getPiMatch && method === 'GET') {
+        if (stripe.nextGetStatus) {
+          const st = stripe.nextGetStatus;
+          stripe.nextGetStatus = null;
+          return new Response(JSON.stringify({ error: { message: `fake get ${st}` } }), { status: st });
+        }
+        const pi = stripe.pis.get(decodeURIComponent(getPiMatch[1]));
+        if (!pi) return new Response(JSON.stringify({ error: { code: 'resource_missing' } }), { status: 404 });
+        return new Response(JSON.stringify(pi), { status: 200 });
+      }
+      if (getPiMatch && method === 'POST') {
+        if (stripe.nextUpdateStatus) {
+          const st = stripe.nextUpdateStatus;
+          stripe.nextUpdateStatus = null;
+          return new Response(JSON.stringify({ error: { message: `fake update ${st}` } }), { status: st });
+        }
+        const pi = stripe.pis.get(decodeURIComponent(getPiMatch[1]));
+        if (!pi) return new Response(JSON.stringify({ error: { code: 'resource_missing' } }), { status: 404 });
+        for (const [k, v] of form.entries()) {
+          const m = k.match(/^metadata\[(.+)\]$/);
+          if (m) pi.metadata[m[1]] = v;
+        }
+        if (form.has('setup_future_usage')) pi.setup_future_usage = form.get('setup_future_usage') || null;
+        return new Response(JSON.stringify(pi), { status: 200 });
+      }
+
+      if (url.includes('/refunds') && method === 'GET') {
+        const u = new URL(url);
+        const ch = u.searchParams.get('charge');
+        const list = [...stripe.refunds.values()].filter((r) => !ch || r.charge === ch);
+        return new Response(JSON.stringify({ data: list, has_more: false }), { status: 200 });
+      }
+      if (url.includes('/refunds') && method === 'POST') {
+        const id = `re_r6_${stripe.rfSeq++}`;
+        const rf = {
+          id,
+          object: 'refund',
+          charge: form.get('charge'),
+          payment_intent: form.get('payment_intent') || null,
+          amount: Number(form.get('amount') || 0),
+          currency: 'usd',
+          status: 'succeeded',
+          metadata: Object.fromEntries([...form.entries()].filter(([k]) => k.startsWith('metadata[')).map(([k, v]) => [k.slice(9, -1), v]))
+        };
+        stripe.refunds.set(id, rf);
+        return new Response(JSON.stringify(rf), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    if (url.includes('paypal.com/')) {
+      if (url.includes('/v1/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'pp_tok_r6', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/v2/checkout/orders') && method === 'POST' && !url.includes('/capture')) {
+        if (paypal.nextCreateStatus) {
+          const st = paypal.nextCreateStatus;
+          paypal.nextCreateStatus = null;
+          return new Response(JSON.stringify({ name: 'TEMP_ERR' }), { status: st });
+        }
+        const body = JSON.parse(init.body || '{}');
+        const id = `PPORD_R6_${paypal.ordSeq++}`;
+        const pu = body.purchase_units?.[0] || {};
+        const order = {
+          id,
+          status: 'CREATED',
+          purchase_units: [{
+            custom_id: pu.custom_id,
+            amount: pu.amount,
+            payments: { captures: [] }
+          }],
+          payer: { name: { given_name: 'Riley', surname: 'Guest' }, email_address: 'riley@example.com' }
+        };
+        paypal.orders.set(id, order);
+        return new Response(JSON.stringify(order), { status: 201 });
+      }
+      const capMatch = url.match(/\/v2\/checkout\/orders\/([^/?]+)\/capture$/);
+      if (capMatch && method === 'POST') {
+        const id = decodeURIComponent(capMatch[1]);
+        if (paypal.nextCaptureStatus) {
+          const st = paypal.nextCaptureStatus;
+          const b = paypal.nextCaptureBody || { name: 'CAPTURE_ERR' };
+          paypal.nextCaptureStatus = null;
+          paypal.nextCaptureBody = null;
+          return new Response(JSON.stringify(b), { status: st });
+        }
+        const order = paypal.orders.get(id);
+        if (!order) return new Response(JSON.stringify({ name: 'RESOURCE_NOT_FOUND' }), { status: 404 });
+        const capId = `PPCAP_R6_${paypal.capSeq++}`;
+        order.status = 'COMPLETED';
+        order.purchase_units[0].payments.captures.push({
+          id: capId,
+          status: 'COMPLETED',
+          amount: order.purchase_units[0].amount
+        });
+        return new Response(JSON.stringify(order), { status: 201 });
+      }
+      const ordMatch = url.match(/\/v2\/checkout\/orders\/([^/?]+)$/);
+      if (ordMatch && method === 'GET') {
+        const id = decodeURIComponent(ordMatch[1]);
+        if (hooks.onPaypalOrderGet) await hooks.onPaypalOrderGet(id, paypal);
+        if (paypal.nextGetStatus) {
+          const st = paypal.nextGetStatus;
+          paypal.nextGetStatus = null;
+          return new Response(JSON.stringify({ name: 'TEMP_ERR' }), { status: st });
+        }
+        const order = paypal.orders.get(id);
+        if (!order) return new Response(JSON.stringify({ name: 'RESOURCE_NOT_FOUND' }), { status: 404 });
+        return new Response(JSON.stringify(order), { status: 200 });
+      }
+      const getCapMatch = url.match(/\/v2\/payments\/captures\/([^/?]+)$/);
+      if (getCapMatch && method === 'GET') {
+        const capId = decodeURIComponent(getCapMatch[1]);
+        return new Response(JSON.stringify({ id: capId, status: 'COMPLETED', seller_receivable_breakdown: {} }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ error: `unexpected fetch ${url}` }), { status: 500 });
+  };
+
+  return {
+    db,
+    stripe,
+    paypal,
+    lodgify,
+    hooks,
+    fetchImpl,
+    env: makeEnv(),
+    now,
+    setNow: (isoOrMs) => { currentMs = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs); },
+    advanceMs: (ms) => { currentMs += ms; }
+  };
+}
+
+// ============================================================================
+// 1. Joined lifecycle: Card stay WITHOUT points (create -> prepare_confirm -> webhook processing -> succeeded -> sweep)
+// ============================================================================
+test('R6-1: Card stay without points runs create -> prepare_confirm -> processing -> succeeded -> sweep', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness();
+
+  const createRes = await handleCreatePaymentIntent(
+    new Request('https://example.test/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-02-10',
+        departure: '2027-02-13',
+        guests: 2,
+        expectedTotalCents: 43675,
+        attemptKey: 'r6-card-nopoints-1',
+        guestName: 'Pending Guest',
+        guestEmail: 'pending@example.invalid'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(createRes.status, 200);
+  const cData = await createRes.json();
+  const piId = cData.paymentIntentId;
+  assert.ok(piId);
+
+  const prepRes = await handleCreatePaymentIntent(
+    new Request('https://example.test/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'prepare_confirm',
+        paymentIntentId: piId,
+        attemptKey: 'r6-card-nopoints-1',
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-02-10',
+        departure: '2027-02-13',
+        guests: 2,
+        expectedTotalCents: 43675,
+        guestName: 'Jordan Taylor',
+        guestEmail: 'jordan@example.com',
+        guestPhone: '3305550101',
+        referralCode: 'FRIEND10'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(prepRes.status, 200);
+
+  const pi = h.stripe.pis.get(piId);
+  pi.status = 'processing';
+  const evProc = signStripeEvent({
+    id: 'evt_r6_proc_1',
+    type: 'payment_intent.processing',
+    data: { object: { id: piId, amount: 43675, currency: 'usd', metadata: pi.metadata } }
+  });
+  const whProc = await handleStripeWebhook(
+    new Request('https://example.test/stripe-webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': evProc.header },
+      body: evProc.raw
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(whProc.status, 200);
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'processing');
+  assert.equal(h.lodgify.bookingsCreated, 0);
+
+  pi.status = 'succeeded';
+  pi.latest_charge = 'ch_r6_1';
+  const evPaid = signStripeEvent({
+    id: 'evt_r6_paid_1',
+    type: 'payment_intent.succeeded',
+    data: { object: { id: piId, amount: 43675, amount_received: 43675, currency: 'usd', latest_charge: 'ch_r6_1', metadata: pi.metadata } }
+  });
+  const whPaid = await handleStripeWebhook(
+    new Request('https://example.test/stripe-webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': evPaid.header },
+      body: evPaid.raw
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(whPaid.status, 200);
+  const bk = h.db.tables.ovr_bookings[0];
+  assert.equal(bk.payment_status, 'paid');
+  assert.equal(bk.guest_name, 'Jordan Taylor');
+  assert.equal(bk.guest_email, 'jordan@example.com');
+  assert.equal(bk.referral_code, 'FRIEND10');
+  assert.equal(h.db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+  assert.equal(h.lodgify.bookingsCreated, 1);
+
+  h.setNow('2027-02-16T12:00:00.000Z');
+  const swRes = await handleAutoRefundDeposits(
+    new Request('https://example.test/auto-refund-deposits', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${CRON_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(swRes.status, 200);
+  assert.equal(h.db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+  assert.equal(h.stripe.refunds.size, 1);
+  assert.equal([...h.stripe.refunds.values()][0].amount, 10000);
+});
+
+// ============================================================================
+// 2. Card decline -> cancel releases points, retry re-reserves with fresh started_at & deducts once
+// ============================================================================
+test('R6-2: Card decline -> payment_intent.canceled transitions failed->canceled, releases points, retry refreshes started_at', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness({
+    loyaltyAccounts: [{ id: 'acc-1', oilgate_user_id: 'user-r6', guest_email: 'user-r6@example.com', referral_code: 'REFR6A', points_balance: 4000 }]
+  });
+
+  const c1 = await handleCreatePaymentIntent(
+    new Request('https://example.test/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-r6' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-02-20',
+        departure: '2027-02-23',
+        guests: 2,
+        redeemPoints: true,
+        pointsToRedeem: 4000,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-card-pts-retry'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(c1.status, 200);
+  const d1 = await c1.json();
+  assert.equal(h.db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // Decline keeps points reserved
+  const pi1 = h.stripe.pis.get(d1.paymentIntentId);
+  const evFail = signStripeEvent({
+    id: 'evt_r6_fail_1',
+    type: 'payment_intent.payment_failed',
+    data: { object: { id: pi1.id, metadata: pi1.metadata } }
+  });
+  await handleStripeWebhook(
+    new Request('https://example.test/stripe-webhook', { method: 'POST', headers: { 'stripe-signature': evFail.header }, body: evFail.raw }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'failed');
+  assert.equal(h.db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // Cancel after decline MUST transition failed -> canceled and release reserved points!
+  const evCancel = signStripeEvent({
+    id: 'evt_r6_cancel_1',
+    type: 'payment_intent.canceled',
+    data: { object: { id: pi1.id, metadata: pi1.metadata } }
+  });
+  await handleStripeWebhook(
+    new Request('https://example.test/stripe-webhook', { method: 'POST', headers: { 'stripe-signature': evCancel.header }, body: evCancel.raw }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'canceled', 'declined booking must transition failed -> canceled on payment_intent.canceled');
+  assert.equal(h.db.tables.ovr_loyalty_accounts[0].points_balance, 4000, 'points must be released when declined PI is canceled');
+
+  // Re-reserve >24h later with the SAME booking_ref via reservePoints directly should stamp fresh started_at
+  h.advanceMs(30 * 60 * 60 * 1000);
+  const { reservePoints } = await import('../supabase/functions/_shared/loyalty-redemption.ts');
+  const rsvAgain = await reservePoints(
+    { supabaseUrl: SUPABASE_URL, dbHeaders: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json' }, fetchImpl: h.fetchImpl },
+    { bookingRef: d1.bookingRef, oilgateUserId: 'user-r6', points: 4000, discountCents: 200, provider: 'stripe', attemptId: 'r6-card-pts-retry', nowIso: h.now().toISOString() }
+  );
+  assert.equal(rsvAgain.ok, true);
+  const ptsOp = h.db.tables.ovr_payment_events.find((r) => r.stripe_event_id === `op:points:${d1.bookingRef}`);
+  assert.equal(ptsOp.event_type, 'op_points:reserved');
+  assert.equal(ptsOp.payload_summary.started_at, h.now().toISOString(), 're-reserve from released must refresh started_at so sweep does not immediately expire it');
+
+  // Running sweep right now must NOT cancel it because started_at is fresh
+  h.db.tables.ovr_bookings[0].payment_status = 'pending_payment';
+  const sw = await handleAutoRefundDeposits(
+    new Request('https://example.test/auto-refund-deposits', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${CRON_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(sw.status, 200);
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'pending_payment');
+  assert.equal(h.db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+});
+
+// ============================================================================
+// 3. PayPal deposit write verification before op_paypal:paid (For 5A #1)
+// ============================================================================
+test('R6-3: paypal-capture-order keeps op:paypal out of op_paypal:paid if deposit write returns 0 rows or fails', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness();
+
+  const cr = await handlePaypalCreateOrder(
+    new Request('https://example.test/paypal-create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-03-05',
+        departure: '2027-03-08',
+        guests: 2,
+        expectedTotalCents: 43675,
+        attemptKey: 'r6-pp-dep-verify'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(cr.status, 200);
+  const { orderId } = await cr.json();
+  h.paypal.orders.get(orderId).status = 'APPROVED';
+
+  // Fail ONLY the deposit PATCH to collected (return 500) during capture
+  let failDepOnce = true;
+  h.hooks.onDbFetch = async (url, init) => {
+    if (failDepOnce && url.includes('/rest/v1/ovr_security_deposits') && (init.method === 'PATCH' || init.method === 'POST')) {
+      failDepOnce = false;
+      return new Response(JSON.stringify({ message: 'simulated deposit write error' }), { status: 500 });
+    }
+    return null;
+  };
+
+  const cap1 = await handlePaypalCaptureOrder(
+    new Request('https://example.test/paypal-capture-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderId,
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-03-05',
+        departure: '2027-03-08',
+        guests: 2,
+        expectedTotalCents: 43675,
+        attemptKey: 'r6-pp-dep-verify'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  const cap1Body = await cap1.json().catch(() => ({}));
+  assert.equal(cap1.status, 202, `deposit write failure post-capture must return 202 processing (got ${cap1.status}: ${JSON.stringify(cap1Body)})`);
+  const opAfterFail = h.db.tables.ovr_payment_events.find((r) => r.stripe_event_id === `op:paypal:${orderId}`);
+  assert.notEqual(opAfterFail?.event_type, 'op_paypal:paid', 'op:paypal must NOT become paid before deposit row is verified collected');
+
+  // Sweep recovers the deposit and transitions op:paypal -> op_paypal:paid cleanly
+  h.hooks.onDbFetch = null;
+  h.advanceMs(15 * 60 * 1000);
+  const sw = await handleAutoRefundDeposits(
+    new Request('https://example.test/auto-refund-deposits', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${CRON_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(sw.status, 200);
+  assert.equal(h.db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+  assert.equal(h.db.tables.ovr_payment_events.find((r) => r.stripe_event_id === `op:paypal:${orderId}`).event_type, 'op_paypal:paid');
+});
+
+// ============================================================================
+// 4. PayPal INSTRUMENT_DECLINED + restart retry (captures[0]=DECLINED, captures[1]=COMPLETED)
+// ============================================================================
+test('R6-4: PayPal retry with captures[0]=DECLINED and captures[1]=COMPLETED is treated as COMPLETED by both capture and sweep', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness({
+    loyaltyAccounts: [{ id: 'acc-pp', oilgate_user_id: 'user-pp', guest_email: 'user-pp@example.com', referral_code: 'REFR6B', points_balance: 4000 }]
+  });
+
+  const cr = await handlePaypalCreateOrder(
+    new Request('https://example.test/paypal-create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-pp' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-03-12',
+        departure: '2027-03-15',
+        guests: 2,
+        redeemPoints: true,
+        pointsToRedeem: 4000,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-pp-retry-cap'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(cr.status, 200);
+  const { orderId } = await cr.json();
+
+  // First capture fails INSTRUMENT_DECLINED, then second succeeds with captures[0]=DECLINED, captures[1]=COMPLETED
+  const ord = h.paypal.orders.get(orderId);
+  ord.status = 'COMPLETED';
+  ord.purchase_units[0].payments.captures = [
+    { id: 'CAP_DECL_1', status: 'DECLINED', amount: { currency_code: 'USD', value: '434.75' } },
+    { id: 'CAP_OK_2', status: 'COMPLETED', amount: { currency_code: 'USD', value: '434.75' } }
+  ];
+
+  const cap = await handlePaypalCaptureOrder(
+    new Request('https://example.test/paypal-capture-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-pp' },
+      body: JSON.stringify({
+        orderId,
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-03-12',
+        departure: '2027-03-15',
+        guests: 2,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-pp-retry-cap'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(cap.status, 200, 'captures[1]=COMPLETED must succeed even when captures[0]=DECLINED');
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'paid');
+  assert.equal(h.db.tables.ovr_security_deposits[0].deposit_charge_id, 'paypal:CAP_OK_2');
+  assert.equal(h.db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // Also test sweep on another order with captures[0]=DECLINED, captures[1]=COMPLETED
+  const cr2 = await handlePaypalCreateOrder(
+    new Request('https://example.test/paypal-create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-03-18',
+        departure: '2027-03-21',
+        guests: 2,
+        expectedTotalCents: 43675,
+        attemptKey: 'r6-pp-retry-sweep'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  const { orderId: ordId2 } = await cr2.json();
+  const ord2 = h.paypal.orders.get(ordId2);
+  ord2.status = 'COMPLETED';
+  ord2.purchase_units[0].payments.captures = [
+    { id: 'CAP2_DECL_1', status: 'DECLINED', amount: { currency_code: 'USD', value: '436.75' } },
+    { id: 'CAP2_OK_2', status: 'COMPLETED', amount: { currency_code: 'USD', value: '436.75' } }
+  ];
+  h.advanceMs(20 * 60 * 1000);
+  const sw = await handleAutoRefundDeposits(
+    new Request('https://example.test/auto-refund-deposits', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${CRON_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(sw.status, 200, `sweep returned ${sw.status}: ${await sw.clone().text()}`);
+  const op2 = h.db.tables.ovr_payment_events.find((r) => r.stripe_event_id === `op:paypal:${ordId2}`);
+  assert.equal(op2.event_type, 'op_paypal:paid', 'sweep must pick COMPLETED capture over earlier DECLINED capture');
+});
+
+// ============================================================================
+// 5. Temporary provider 4xx (401/408/409/429) fail closed (For 5A #2)
+// ============================================================================
+test('R6-5: Temporary 4xx (401/408/409/429) fail closed with 503 instead of creating duplicate PayPal order or wrong 4xx', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const h = createJoinedHarness();
+
+  // First create a valid PayPal order for attemptKey
+  const cr1 = await handlePaypalCreateOrder(
+    new Request('https://example.test/paypal-create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-04-01',
+        departure: '2027-04-04',
+        guests: 2,
+        expectedTotalCents: 43675,
+        attemptKey: 'r6-pp-temp-4xx'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(cr1.status, 200);
+  const { orderId } = await cr1.json();
+
+  // Now GET /v2/checkout/orders/{orderId} returns 401/408/409/429 -> MUST return 503 retryable, NEVER create a second order!
+  for (const st of [401, 408, 409, 429]) {
+    h.paypal.nextGetStatus = st;
+    const retry = await handlePaypalCreateOrder(
+      new Request('https://example.test/paypal-create-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          checkoutMode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2027-04-01',
+          departure: '2027-04-04',
+          guests: 2,
+          expectedTotalCents: 43675,
+          attemptKey: 'r6-pp-temp-4xx'
+        })
+      }),
+      { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+    );
+    assert.equal(retry.status, 503, `GET order ${st} must fail closed with 503 instead of creating duplicate order`);
+    assert.equal(h.paypal.orders.size, 1, `must still have only 1 PayPal order after GET ${st} (had ${orderId})`);
+  }
+
+  // Stripe POST returning 401/408/409/429 in create-payment-intent MUST return 503 retryable
+  for (const st of [401, 408, 409, 429]) {
+    h.stripe.nextCreateStatus = st;
+    const sr = await handleCreatePaymentIntent(
+      new Request('https://example.test/create-payment-intent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          checkoutMode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2027-04-10',
+          departure: '2027-04-13',
+          guests: 2,
+          expectedTotalCents: 43675,
+          attemptKey: `r6-st-temp-${st}`
+        })
+      }),
+      { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+    );
+    assert.equal(sr.status, 503, `Stripe POST ${st} must map to 503 temporary/retryable`);
+  }
+});
+
+// ============================================================================
+// 6. Card -> PayPal switch on shared attemptKey & cart paid while sweep runs
+// ============================================================================
+test('R6-6: Card->PayPal switch cancels open card PI & deducts points once; cart paid while sweep runs stays paid', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const h = createJoinedHarness({
+    loyaltyAccounts: [{ id: 'acc-sw', oilgate_user_id: 'user-sw', guest_email: 'user-sw@example.com', referral_code: 'REFR6C', points_balance: 4000 }]
+  });
+
+  // Card create reserves points
+  const cCard = await handleCreatePaymentIntent(
+    new Request('https://example.test/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-sw' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-05-01',
+        departure: '2027-05-04',
+        guests: 2,
+        redeemPoints: true,
+        pointsToRedeem: 4000,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-switch-attempt'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  const { paymentIntentId: cardPi } = await cCard.json();
+
+  // Switch to PayPal on same attemptKey
+  const cPp = await handlePaypalCreateOrder(
+    new Request('https://example.test/paypal-create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-sw' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-05-01',
+        departure: '2027-05-04',
+        guests: 2,
+        redeemPoints: true,
+        pointsToRedeem: 4000,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-switch-attempt'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(cPp.status, 200);
+  const { orderId } = await cPp.json();
+  h.paypal.orders.get(orderId).status = 'APPROVED';
+
+  const capPp = await handlePaypalCaptureOrder(
+    new Request('https://example.test/paypal-capture-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-sw' },
+      body: JSON.stringify({
+        orderId,
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-05-01',
+        departure: '2027-05-04',
+        guests: 2,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-switch-attempt'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(capPp.status, 200);
+  assert.equal(h.stripe.pis.get(cardPi).status, 'canceled');
+  assert.equal(h.db.tables.ovr_loyalty_accounts[0].points_balance, 0, 'points deducted once after card->PayPal switch');
+
+  // Cart paid while sweep runs: create another >24h card cart whose PI succeeds right as sweep tries to cancel
+  h.db.tables.ovr_loyalty_accounts.push({ id: 'acc-race', oilgate_user_id: 'user-race', guest_email: 'user-race@example.com', referral_code: 'REFR6D', points_balance: 4000 });
+  const cRace = await handleCreatePaymentIntent(
+    new Request('https://example.test/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user:user-race' },
+      body: JSON.stringify({
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-05-10',
+        departure: '2027-05-13',
+        guests: 2,
+        redeemPoints: true,
+        pointsToRedeem: 4000,
+        expectedTotalCents: 43475,
+        attemptKey: 'r6-race-card'
+      })
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  const { paymentIntentId: racePi, bookingRef: raceRef } = await cRace.json();
+
+  // Advance >24h; simulate guest paying PI right as sweep calls /cancel
+  h.advanceMs(25 * 60 * 60 * 1000);
+  h.hooks.onStripeCancelAttempt = async (id, stripe) => {
+    if (id === racePi) {
+      stripe.pis.get(id).status = 'succeeded';
+      stripe.pis.get(id).latest_charge = 'ch_race_paid';
+    }
+  };
+  const swRace = await handleAutoRefundDeposits(
+    new Request('https://example.test/auto-refund-deposits', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${CRON_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    }),
+    { fetchImpl: h.fetchImpl, env: h.env, now: h.now }
+  );
+  assert.equal(swRace.status, 200);
+  const raceBk = h.db.tables.ovr_bookings.find((b) => b.booking_ref === raceRef);
+  assert.notEqual(raceBk.payment_status, 'canceled', 'cart paid while sweep ran must NEVER be marked canceled');
+  assert.equal(h.db.tables.ovr_loyalty_accounts.find((a) => a.id === 'acc-race').points_balance, 0, 'points must NOT be released when PI paid during sweep');
+});
+
+// ============================================================================
+// 7. Inline confirmPayment processing UI check (For 5A #4)
+// ============================================================================
+test('R6-7: universal-payments.js handles inline paymentIntent.status === processing cleanly', () => {
+  const src = fs.readFileSync(path.join(REPO, 'payments/universal-payments.js'), 'utf8');
+  const expressIdx = src.indexOf('const { error, paymentIntent } = await stripe.confirmPayment(');
+  assert.ok(expressIdx > -1);
+  const expressSlice = src.slice(expressIdx, expressIdx + 1400);
+  assert.match(expressSlice, /paymentIntent\?\.status === 'processing'/, 'Express checkout confirm must handle inline processing status');
+
+  const submitIdx = src.indexOf('const { error, paymentIntent } = await state.stripeInstance.confirmPayment(');
+  assert.ok(submitIdx > -1);
+  const submitSlice = src.slice(submitIdx, submitIdx + 1400);
+  assert.match(submitSlice, /paymentIntent\?\.status === 'processing'/, 'Form submit confirm must handle inline processing status');
+});

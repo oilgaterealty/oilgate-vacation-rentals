@@ -413,12 +413,15 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
         const currentDepStatus = String(booking.deposit_status || 'pending');
         const shouldSetDepCollected = hasDeposit && !TERMINAL_OR_COLLECTED_DEP.has(currentDepStatus);
 
+        const metaRef = String(meta.referral_code || '').trim().toUpperCase();
+        const existingRef = String(booking.referral_code || '').trim().toUpperCase();
         const bookingPatch: Record<string, unknown> = {
           payment_status: 'paid',
           status: 'confirmed',
           guest_name: hydratedName,
           guest_email: hydratedEmail,
           guest_phone: hydratedPhone,
+          ...(!existingRef && metaRef ? { referral_code: metaRef } : {}),
           ...(shouldSetDepCollected ? { deposit_status: 'collected' } : {}),
           ...(hasDeposit && chargeId && !booking.deposit_charge_id ? { deposit_charge_id: chargeId } : {}),
           updated_at: nowIso,
@@ -589,8 +592,12 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
       eventPiId = cleanStr(piId, 120);
       if (piId) {
         // Monotonic guard (Finding 9): late failure/cancel NEVER overwrites paid or refunded bookings/deposits.
+        // payment_intent.canceled also transitions previously declined (failed) bookings so reserved points are released.
+        const statusFilter = eventType === 'payment_intent.canceled'
+          ? 'in.(pending_payment,processing,failed)'
+          : 'in.(pending_payment,processing)';
         const failRes = await fetchImpl(
-          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}&payment_status=in.(pending_payment,processing)`,
+          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}&payment_status=${statusFilter}`,
           {
             method: 'PATCH',
             headers: { ...dbHeaders, 'Prefer': 'return=representation' },
