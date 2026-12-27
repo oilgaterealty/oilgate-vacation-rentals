@@ -634,3 +634,78 @@ test('29. Real-guest Apple Pay billing hydration & backend confirmation dates hy
   assert.ok(upSrc.includes("const b = data.booking && typeof data.booking === 'object' ? data.booking : null;"), 'pollDiditStatus must hydrate from data.booking');
   assert.ok(upSrc.includes('Loading confirmed dates'), 'confirmation screen must show loading state instead of defaultDates');
 });
+
+test('30. No public file lists a hot tub as an amenity (Pepper denial and intent regex only)', async () => {
+  const { isAllowListedPublicFile } = await import('../release-notes/stage-site.mjs');
+  const TEXT_EXT = new Set(['.html', '.json', '.js', '.mjs', '.css', '.txt', '.xml', '.svg']);
+  const HOT_TUB_RE = /hot[\s_-]*tub/i;
+
+  const files = [];
+  const walkAll = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === '.git' || ent.name === 'node_modules') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkAll(full);
+      else files.push(path.relative(ROOT, full).replace(/\\/g, '/'));
+    }
+  };
+  walkAll(ROOT);
+
+  const publicTextFiles = files.filter(
+    (rel) => isAllowListedPublicFile(rel) && TEXT_EXT.has(path.extname(rel).toLowerCase())
+  );
+  assert.ok(publicTextFiles.length >= 10, `Expected public text files to scan, got ${publicTextFiles.length}`);
+
+  const offenders = [];
+  for (const rel of publicTextFiles) {
+    const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    if (rel === 'v5-preview/assets/pepper-knowledge.json') {
+      const kb = JSON.parse(content);
+      assert.match(kb?.common?.bath || '', /hot tub isn't|no hot tub/i, 'Pepper bath answer must explicitly deny having a hot tub');
+      const walkKb = (val, keyPath) => {
+        if (typeof val === 'string') {
+          if (keyPath !== 'common.bath' && HOT_TUB_RE.test(val)) {
+            offenders.push(`${rel}:${keyPath}`);
+          }
+        } else if (Array.isArray(val)) {
+          val.forEach((v, i) => walkKb(v, `${keyPath}[${i}]`));
+        } else if (val && typeof val === 'object') {
+          for (const [k, v] of Object.entries(val)) {
+            walkKb(v, keyPath ? `${keyPath}.${k}` : k);
+          }
+        }
+      };
+      walkKb(kb, '');
+      continue;
+    }
+    if (rel === 'v5-preview/assets/pepper-core.js') {
+      content.split(/\r?\n/).forEach((line, i) => {
+        if (HOT_TUB_RE.test(line)) {
+          // Must only appear inside a regex literal for intent routing, never as listed copy
+          if (!/\/[^/]*hot[\s\\_*+-]*tub[^/]*\//i.test(line) && !/\(?!\\s\*tub\)/.test(line) && !/\\s\*tub/.test(line)) {
+            offenders.push(`${rel}:${i + 1}: ${line.trim()}`);
+          }
+        }
+      });
+      continue;
+    }
+    if (HOT_TUB_RE.test(content)) {
+      offenders.push(rel);
+    }
+  }
+  assert.deepEqual(offenders, [], `Found public files listing a hot tub: ${offenders.join(', ')}`);
+
+  // Explicit check on data/properties.json amenities
+  const propsData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/properties.json'), 'utf8'));
+  const propList = Array.isArray(propsData) ? propsData : Object.values(propsData.properties || propsData);
+  const badAmenities = [];
+  const checkAmenities = (val, loc) => {
+    if (typeof val === 'string' && HOT_TUB_RE.test(val)) badAmenities.push(`${loc}=${val}`);
+    else if (Array.isArray(val)) val.forEach((v, i) => checkAmenities(v, `${loc}[${i}]`));
+    else if (val && typeof val === 'object') {
+      for (const [k, v] of Object.entries(val)) checkAmenities(v, `${loc}.${k}`);
+    }
+  };
+  checkAmenities(propList, 'properties');
+  assert.deepEqual(badAmenities, [], `data/properties.json still lists hot tub: ${badAmenities.join(', ')}`);
+});
