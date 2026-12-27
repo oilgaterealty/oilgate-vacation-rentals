@@ -2070,6 +2070,21 @@ export async function mountUniversalCheckout({
               });
               captureData = await captureRes.json().catch(() => null);
               if (
+                captureRes.status === 422 &&
+                (captureData?.code === 'instrument_declined' || captureData?.restart === true)
+              ) {
+                const declinedMsg = captureData?.error || 'Your payment method was declined. Nothing was charged. Please choose another funding source.';
+                returnStatusEl.hidden = false;
+                returnStatusEl.className = 'up-status-banner is-error';
+                returnStatusEl.textContent = declinedMsg;
+                msgEl.className = 'up-form-msg is-error';
+                msgEl.textContent = declinedMsg;
+                if (typeof actions?.restart === 'function') {
+                  return actions.restart();
+                }
+                return;
+              }
+              if (
                 captureRes.status === 202 ||
                 captureData?.pending ||
                 captureData?.status === 'processing' ||

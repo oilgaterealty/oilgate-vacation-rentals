@@ -1043,3 +1043,208 @@ test('Item 1: PayPal onApprove hides all pay methods on 5xx/network error and re
     envStuck.restore();
   }
 });
+
+// ============================================================================
+// Item 8: PayPal GET before reuse + INSTRUMENT_DECLINED / DECLINED / FAILED -> 422 restart
+// ============================================================================
+
+test('Item 8a: paypal-create-order GETs existing order before reuse (CREATED/APPROVED reused, VOIDED/mismatch creates new, COMPLETED refuses 409)', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+
+  for (const scenario of ['reuse_approved', 'voided_new', 'mismatch_new', 'completed_409']) {
+    const db = createStrictFakeSupabase();
+    let getCount = 0;
+    let postCount = 0;
+    const reqIds = [];
+    const existingStatus = scenario === 'reuse_approved' ? 'APPROVED'
+      : scenario === 'voided_new' ? 'VOIDED'
+      : scenario === 'mismatch_new' ? 'CREATED'
+      : 'COMPLETED';
+    const existingAmt = scenario === 'mismatch_new' ? '500.00' : '520.94';
+
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+      if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+        postCount += 1;
+        reqIds.push(new Headers(init?.headers).get('PayPal-Request-Id'));
+        const id = postCount === 1 ? `PP-I8-${scenario}-1` : `PP-I8-${scenario}-2`;
+        return new Response(JSON.stringify({ id, status: 'CREATED' }), { status: 201 });
+      }
+      if (u.endsWith(`/v2/checkout/orders/PP-I8-${scenario}-1`) && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        return new Response(JSON.stringify({
+          id: `PP-I8-${scenario}-1`,
+          status: existingStatus,
+          purchase_units: [{ amount: { currency_code: 'USD', value: existingAmt } }]
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected: ${u}`);
+    };
+
+    const mkReq = () => new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        guests: 2, expectedTotalCents: 52094, attemptKey: `att-item8-${scenario}`
+      })
+    });
+
+    const r1 = await handlePaypalCreateOrder(mkReq(), { env: makeEnv(), now, fetchImpl });
+    assert.equal(r1.status, 200);
+    const r2 = await handlePaypalCreateOrder(mkReq(), { env: makeEnv(), now, fetchImpl });
+    assert.equal(getCount, 1, `${scenario}: MUST GET existing order before reuse`);
+    if (scenario === 'reuse_approved') {
+      assert.equal(r2.status, 200);
+      const j2 = await r2.json();
+      assert.equal(j2.orderId, `PP-I8-${scenario}-1`);
+      assert.equal(j2.replayed, true);
+      assert.equal(postCount, 1);
+    } else if (scenario === 'completed_409') {
+      assert.equal(r2.status, 409);
+      assert.equal((await r2.json()).code, 'payment_already_submitted');
+      assert.equal(postCount, 1);
+    } else {
+      assert.equal(r2.status, 200);
+      const j2 = await r2.json();
+      assert.equal(j2.orderId, `PP-I8-${scenario}-2`, `${scenario}: MUST create a new order`);
+      assert.equal(postCount, 2);
+      assert.notEqual(reqIds[0], reqIds[1], `${scenario}: new PayPal-Request-Id required`);
+      assert.match(String(reqIds[1]), /-r2$/);
+    }
+  }
+});
+
+test('Item 8b: paypal-capture-order returns 422 instrument_declined with restart+points release on DECLINED/FAILED/INSTRUMENT_DECLINED while PENDING stays 202', async () => {
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { signOrderBinding, derivePaypalRefs } = await import('../supabase/functions/_shared/paypal-binding.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const userId = 'og-user-item8';
+  const customId = await signOrderBinding({
+    mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    guests: 2, totalCents: 51094, depositAmountCents: 10000, pointsDiscountCents: 1000,
+    lodgifyReservationId: null, oilgateUserId: userId, currency: 'USD'
+  }, 'sign_fake_r5a');
+
+  for (const scenario of ['http_422', 'cap_declined', 'cap_failed', 'cap_pending']) {
+    const orderId = `PP-I8CAP-${scenario}`;
+    const refs = await derivePaypalRefs(orderId);
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_loyalty_accounts: [{ oilgate_user_id: userId, guest_email: 'u8@example.com', referral_code: `REF8${scenario.slice(0, 4).toUpperCase()}`, points_balance: 20000 }]
+      }
+    });
+    db.tables.ovr_payment_events.push({
+      stripe_event_id: `op:paypal:${orderId}`,
+      event_type: 'op_paypal:pending',
+      payment_intent_id: `paypal-order:${orderId}`,
+      charge_id: `ogid:${userId}`,
+      payload_summary: { order_id: orderId, booking_ref: refs.bookingRef, oilgate_user_id: userId, nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, deposit_amount_cents: 10000, total_cents: 51094, points_redeemed: 20000, points_discount_cents: 1000 }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u === `${OGID_SUPABASE_URL}/auth/v1/user`) return new Response(JSON.stringify({ id: userId, email: 'u8@example.com' }), { status: 200 });
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+      if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith(`/v2/checkout/orders/${orderId}`) && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          id: orderId, status: 'APPROVED',
+          purchase_units: [{ amount: { currency_code: 'USD', value: '510.94' }, custom_id: customId }]
+        }), { status: 200 });
+      }
+      if (u.endsWith(`/v2/checkout/orders/${orderId}/capture`) && init?.method === 'POST') {
+        if (scenario === 'http_422') {
+          return new Response(JSON.stringify({ details: [{ issue: 'INSTRUMENT_DECLINED' }] }), { status: 422 });
+        }
+        const st = scenario === 'cap_declined' ? 'DECLINED' : scenario === 'cap_failed' ? 'FAILED' : 'PENDING';
+        return new Response(JSON.stringify({
+          id: orderId, status: 'COMPLETED',
+          purchase_units: [{
+            amount: { currency_code: 'USD', value: '510.94' }, custom_id: customId,
+            payments: { captures: [{ id: `CAP-8-${scenario}`, status: st, amount: { currency_code: 'USD', value: '510.94' } }] }
+          }]
+        }), { status: 201 });
+      }
+      throw new Error(`Unexpected: ${u}`);
+    };
+    const res = await handlePaypalCaptureOrder(
+      new Request('https://fake.local/pp-cap', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-8' },
+        body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    const j = await res.json();
+    if (scenario === 'cap_pending') {
+      assert.equal(res.status, 202);
+      assert.equal(j.pending, true);
+      assert.match(String(j.message || ''), /do not pay again/i);
+      assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0, 'PENDING must keep points reserved');
+    } else {
+      assert.equal(res.status, 422, `${scenario} must return 422`);
+      assert.equal(j.code, 'instrument_declined');
+      assert.equal(j.restart, true);
+      assert.match(String(j.error || ''), /declined.*nothing was charged/i);
+      assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 20000, `${scenario} must release reserved points`);
+    }
+  }
+});
+
+test('Item 8c: PayPal onApprove calls actions.restart() and shows declined message without hiding pay methods', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  let cb = null;
+  let restartCalls = 0;
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: '', paymentIntentEndpoint: '',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    paypalCreateOrderEndpoint: 'https://fake.local/paypal-create-order',
+    paypalCaptureEndpoint: 'https://fake.local/paypal-capture-order',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: true, venmo: false },
+    paypalVenmo: { enabled: true, clientId: 'pp_client_fake' }
+  };
+  const env = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    paypal: {
+      FUNDING: { PAYPAL: 'paypal' },
+      Buttons: (opts) => { cb = opts; return { isEligible: () => true, render: async () => {} }; }
+    },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+      if (u.includes('paypal-capture-order')) {
+        return new Response(JSON.stringify({
+          ok: false, code: 'instrument_declined', restart: true,
+          error: 'Your payment method was declined. Nothing was charged. Please choose another funding source.'
+        }), { status: 422 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    env.bySelector.get('#up-guest-name').value = 'Pat Guest';
+    env.bySelector.get('#up-guest-email').value = 'pat8@example.com';
+    env.bySelector.get('#up-guest-phone').value = '3305550188';
+    env.bySelector.get('#up-terms').checked = true;
+    await cb.onApprove({ orderID: 'PP-DEC-1', paymentSource: 'paypal' }, { restart: () => { restartCalls += 1; } });
+    assert.equal(restartCalls, 1);
+    assert.equal(env.bySelector.get('[data-up-method-grid]').hidden, false, 'declined must not hide payment methods');
+    assert.equal(env.bySelector.get('[data-up-return-status]').className.includes('is-error'), true);
+    assert.match(env.bySelector.get('[data-up-return-status]').textContent, /declined.*nothing was charged/i);
+  } finally {
+    env.restore();
+  }
+});

@@ -429,22 +429,85 @@ export async function handlePaypalCreateOrder(
     if (!attClaim.claimed && attClaim.row) {
       if (attClaim.row.event_type === 'op_checkout:ready' && attClaim.row.payload_summary?.order_id) {
         const sum = attClaim.row.payload_summary;
-        return jsonResponse(
-          {
-            ok: true,
-            orderId: String(sum.order_id),
-            bookingRef: (sum.booking_ref as string | null) ?? null,
-            depositRef: (sum.deposit_ref as string | null) ?? null,
-            status: 'CREATED',
-            mode: paypalMode,
-            quote: authoritativeQuote,
-            replayed: true
+        const savedOrderId = String(sum.order_id);
+        const reuseToken = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
+        if (!reuseToken) {
+          return jsonResponse(safeErrorPayload('paypal_auth_failed', 'Failed to verify PayPal order state. Please try again.'), 502, origin);
+        }
+        let getRes: Response | null = null;
+        try {
+          getRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(savedOrderId)}`, {
+            headers: { Authorization: `Bearer ${reuseToken}`, Accept: 'application/json' }
+          });
+        } catch {
+          getRes = null;
+        }
+        if (getRes?.ok) {
+          const existingOrder = await getRes.json().catch(() => null);
+          const existingStatus = String(existingOrder?.status || '').toUpperCase();
+          const exPu = existingOrder?.purchase_units?.[0];
+          const exCurr = String(exPu?.amount?.currency_code || '').toUpperCase();
+          const exVal = Number(exPu?.amount?.value);
+          const exAmtCents = Number.isFinite(exVal) ? Math.round(exVal * 100) : NaN;
+          const exCaps = Array.isArray(exPu?.payments?.captures) ? exPu.payments.captures : [];
+          const hasSubmittedCap = exCaps.some((c: Record<string, unknown>) =>
+            ['COMPLETED', 'PENDING'].includes(String(c?.status || '').toUpperCase())
+          );
+          if (existingStatus === 'COMPLETED' || hasSubmittedCap) {
+            return jsonResponse(
+              safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'),
+              409,
+              origin
+            );
+          }
+          if (
+            (existingStatus === 'CREATED' || existingStatus === 'APPROVED') &&
+            exCurr === 'USD' &&
+            Number.isInteger(exAmtCents) &&
+            exAmtCents === totalCents
+          ) {
+            return jsonResponse(
+              {
+                ok: true,
+                orderId: savedOrderId,
+                bookingRef: (sum.booking_ref as string | null) ?? null,
+                depositRef: (sum.deposit_ref as string | null) ?? null,
+                status: existingStatus,
+                mode: paypalMode,
+                quote: authoritativeQuote,
+                replayed: true
+              },
+              200,
+              origin
+            );
+          }
+        }
+        // Existing order is voided, expired, mismatched, or missing -> take over with incremented seq (Item 8).
+        const prevSeq = Number(sum.seq ?? 1);
+        attemptRetrySeq = Number.isInteger(prevSeq) && prevSeq >= 1 ? prevSeq + 1 : 2;
+        const takeReady = await transitionOp(sbCtxPre, {
+          key: attemptOpKey,
+          fromStates: ['op_checkout:ready'],
+          toState: 'op_checkout:creating',
+          receivedAt: now.toISOString(),
+          ...(attClaim.row.received_at ? { extraFilters: { received_at: `eq.${encodeURIComponent(String(attClaim.row.received_at))}` } } : {}),
+          summary: {
+            provider: 'paypal',
+            attempt_hash: attemptHash,
+            seq: attemptRetrySeq,
+            checkout_mode: checkoutMode,
+            property_id: propertyId,
+            total_cents: totalCents,
+            deposit_amount_cents: depositAmountCents,
+            points_redeemed: pointsRedeemed,
+            oilgate_user_id: verifiedOgUserId
           },
-          200,
-          origin
-        );
-      }
-      if (attClaim.row.event_type === 'op_checkout:failed' || (attClaim.row.event_type === 'op_checkout:creating' && isStaleOp(attClaim.row, now.getTime(), 120_000))) {
+          nowIso: now.toISOString()
+        });
+        if (!takeReady.ok) {
+          return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
+        }
+      } else if (attClaim.row.event_type === 'op_checkout:failed' || (attClaim.row.event_type === 'op_checkout:creating' && isStaleOp(attClaim.row, now.getTime(), 120_000))) {
         const prevSeq = Number(attClaim.row.payload_summary?.seq ?? 1);
         attemptRetrySeq = Number.isInteger(prevSeq) && prevSeq >= 1 ? prevSeq + 1 : 2;
         const take = await transitionOp(sbCtxPre, {

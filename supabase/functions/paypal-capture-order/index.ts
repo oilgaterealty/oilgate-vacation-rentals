@@ -855,6 +855,25 @@ export async function handlePaypalCaptureOrder(
       }
       if (!capRes.ok) {
         const capErrText = await capRes.text().catch(() => '');
+        if (capRes.status === 422 && capErrText.includes('INSTRUMENT_DECLINED')) {
+          if (reservedPaypalPoints && boundOwnerId) {
+            await releasePointsReservation(
+              { supabaseUrl, dbHeaders, fetchImpl },
+              { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: 'instrument_declined', nowIso }
+            );
+          }
+          safeLog('error', { op: 'paypal_capture', status: 422, code: 'instrument_declined', id: orderId });
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'instrument_declined',
+              restart: true,
+              error: 'Your payment method was declined. Nothing was charged. Please choose another funding source.'
+            },
+            422,
+            origin
+          );
+        }
         if (capErrText.includes('ORDER_ALREADY_CAPTURED')) {
           try {
             const refetch = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
@@ -895,7 +914,31 @@ export async function handlePaypalCaptureOrder(
   const capturedVal = rawCapturedVal !== undefined && rawCapturedVal !== null && rawCapturedVal !== '' ? Number(rawCapturedVal) : NaN;
   const capturedCents = Number.isFinite(capturedVal) ? Math.round(capturedVal * 100) : NaN;
 
-  // Strict capture check (Finding 8): paid ONLY with COMPLETED capture, non-empty ID, USD, and exact cents.
+  // Strict capture check (Finding 8 & Item 8b):
+  //   - DECLINED / FAILED -> 422 instrument_declined with restart:true and release points (nothing charged).
+  //   - Paid ONLY with COMPLETED capture, non-empty ID, USD, and exact cents.
+  //   - PENDING or contradictory -> 202 processing ("do not pay again").
+  if (captureStatus === 'DECLINED' || captureStatus === 'FAILED') {
+    const declPts = Math.round((pointsDiscountCents / 100) * POINTS_PER_DOLLAR_REDEEM);
+    if (declPts > 0 && boundOwnerId) {
+      await releasePointsReservation(
+        { supabaseUrl, dbHeaders, fetchImpl },
+        { bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef), oilgateUserId: boundOwnerId, reason: 'capture_declined', nowIso }
+      );
+    }
+    safeLog('error', { op: 'paypal_capture', status: 422, code: 'instrument_declined', id: orderId });
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'instrument_declined',
+        restart: true,
+        error: 'Your payment method was declined. Nothing was charged. Please choose another funding source.'
+      },
+      422,
+      origin
+    );
+  }
+
   const isCaptureVerifiedCompleted =
     Boolean(captureObj) &&
     Boolean(captureId) &&
