@@ -810,6 +810,7 @@ function buildFakePaymentsConfig(origin) {
     currency: 'usd',
     stripePublishableKey: '',
     paymentIntentEndpoint: '',
+    stayQuoteEndpoint: `${origin}/fake-stay-quote`,
     returnUrl: `${origin}/direct/checkout.html`,
     applePayDomainVerified: false,
     securityDeposit: {
@@ -960,6 +961,42 @@ function isAllowedRequestUrl(url, localOrigin) {
   );
 }
 
+function buildFakeServerQuote({ propertyId, arrival, departure, guests = 2, mode = 'stay_with_deposit' }) {
+  const nights = Math.max(
+    1,
+    Math.round((Date.parse(`${departure}T00:00:00Z`) - Date.parse(`${arrival}T00:00:00Z`)) / 86400000)
+  );
+  const prop = FAKE_PRICES_DATA.properties[String(propertyId)] || FAKE_PRICES_DATA.properties['603326'];
+  const nightlyCents = Math.round((prop?.channels?.direct?.averageNightly || 115) * 100);
+  const roomRateCents = nightlyCents * nights;
+  const taxCents = Math.round(roomRateCents * 0.1225);
+  const feesCents = 0;
+  const stayTotalCents = roomRateCents + taxCents + feesCents;
+  const depositAmountCents = mode === 'stay_only'
+    ? 0
+    : nights >= 28 ? 100000 : nights >= 7 ? 50000 : 10000;
+  return {
+    ok: true,
+    available: true,
+    source: 'lodgify_live_quote',
+    propertyId: String(propertyId),
+    arrival,
+    departure,
+    guests: Number(guests || 2),
+    nights,
+    nightlyRateCents: nightlyCents,
+    lodgingSubtotalCents: roomRateCents,
+    roomRateCents,
+    estimatedTaxCents: taxCents,
+    taxCents,
+    feesCents,
+    stayTotalCents,
+    depositAmountCents,
+    totalCents: mode === 'security_deposit_only' ? depositAmountCents : stayTotalCents + depositAmountCents,
+    currency: 'usd',
+  };
+}
+
 function startLocalServer() {
   return new Promise((resolve, reject) => {
     let origin = '';
@@ -975,6 +1012,21 @@ function startLocalServer() {
             'Cache-Control': 'no-store',
           });
           res.end(body);
+          return;
+        }
+
+        if (pathname === '/fake-stay-quote') {
+          const propertyId = reqUrl.searchParams.get('propertyId') || '603326';
+          const arrival = reqUrl.searchParams.get('arrival') || isoDateDaysFromToday(14);
+          const departure = reqUrl.searchParams.get('departure') || isoDateDaysFromToday(17);
+          const guests = Number(reqUrl.searchParams.get('guests') || 2);
+          const mode = reqUrl.searchParams.get('mode') || 'stay_with_deposit';
+          const q = buildFakeServerQuote({ propertyId, arrival, departure, guests, mode });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify(q));
           return;
         }
 
@@ -1746,8 +1798,14 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
             arrival: arrivalFuture,
             departure: departureValid,
             guests: Number(property.guests),
-            pricesData: FAKE_PRICES_DATA,
             includeDeposit: true,
+            serverQuote: buildFakeServerQuote({
+              propertyId: property.stayId,
+              arrival: arrivalFuture,
+              departure: departureValid,
+              guests: Number(property.guests),
+              mode: 'stay_with_deposit',
+            }),
           });
           assert.equal(expectedQuote.ok, true, 'expected quote calculation should succeed');
 
@@ -1913,8 +1971,14 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
         arrival: arrivalFuture,
         departure: departureFuture,
         guests: 4,
-        pricesData: FAKE_PRICES_DATA,
         includeDeposit: true,
+        serverQuote: buildFakeServerQuote({
+          propertyId: '728474',
+          arrival: arrivalFuture,
+          departure: departureFuture,
+          guests: 4,
+          mode: 'stay_with_deposit',
+        }),
       });
       assert.equal(expectedQuote.ok, true);
       assert.equal(checkoutState.pathname, '/direct/checkout.html');
@@ -1983,23 +2047,33 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
           { departure: depMonthly, expectedDeposit: '$1,000.00' },
         ];
         for (const tier of tiers) {
-          const tierState = await page.evaluate(`(() => {
-            const dep = document.querySelector('#up-departure');
-            dep.value = ${JSON.stringify(tier.departure)};
-            dep.dispatchEvent(new Event('change', { bubbles: true }));
-            return {
-              deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
-              total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
-            };
-          })()`);
           const expected = calculateStayQuote({
             propertyId: '603326',
             arrival,
             departure: tier.departure,
             guests: 3,
-            pricesData: FAKE_PRICES_DATA,
             includeDeposit: true,
+            serverQuote: buildFakeServerQuote({
+              propertyId: '603326',
+              arrival,
+              departure: tier.departure,
+              guests: 3,
+              mode: 'stay_with_deposit',
+            }),
           });
+          await page.evaluate(`(() => {
+            const dep = document.querySelector('#up-departure');
+            dep.value = ${JSON.stringify(tier.departure)};
+            dep.dispatchEvent(new Event('change', { bubbles: true }));
+          })()`);
+          await page.waitForCondition(
+            `((document.querySelector('[data-up-total]')?.textContent || '').trim() === ${JSON.stringify(expected.formatted.total)})`,
+            { description: `deposit tier total ${expected.formatted.total} for ${tier.departure}` }
+          );
+          const tierState = await page.evaluate(`(() => ({
+            deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
+            total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
+          }))()`);
           assert.equal(expected.ok, true);
           assert.equal(tierState.deposit, tier.expectedDeposit, `departure ${tier.departure} should select ${tier.expectedDeposit} deposit tier`);
           assert.equal(tierState.total, expected.formatted.total, `departure ${tier.departure} total should match quote`);
@@ -3254,8 +3328,9 @@ describe('Offline checkout fix verification contract (formerly defect diagnostic
     );
 
     const diditStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderDiditCard(');
-    const diditEnd = UNIVERSAL_PAYMENTS_SRC.indexOf('async function applyDiditReturnState(');
-    const diditSrc = UNIVERSAL_PAYMENTS_SRC.slice(diditStart, diditEnd > diditStart ? diditEnd : diditStart + 3500);
+    const diditEnd = UNIVERSAL_PAYMENTS_SRC.indexOf('\n  }', diditStart);
+    assert.ok(diditStart >= 0 && diditEnd > diditStart);
+    const diditSrc = UNIVERSAL_PAYMENTS_SRC.slice(diditStart, diditEnd);
     const callMatches = diditSrc.match(/renderStaySummaryBlock\(stay,/g) || [];
     assert.ok(callMatches.length >= 3, 'renderDiditCard must call renderStaySummaryBlock(stay, ...) across verified, in_review, and pending states');
 
@@ -3333,6 +3408,11 @@ describe('Offline checkout fix verification contract (formerly defect diagnostic
       includeDeposit: true,
       serverQuote: {
         source: 'lodgify_live_quote',
+        propertyId: '603326',
+        arrival: '2027-02-01',
+        departure: '2027-02-08',
+        guests: 2,
+        currency: 'USD',
         nights: 7,
         roomRateCents: 70319,
         taxCents: 8615,

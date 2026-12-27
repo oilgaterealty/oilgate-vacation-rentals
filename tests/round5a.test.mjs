@@ -997,7 +997,8 @@ test('Item 1: PayPal onApprove hides all pay methods on 5xx/network error and re
   });
   try {
     await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
-    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-arrival').value = '2027-02-01';
+  env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pat Guest';
     env.bySelector.get('#up-guest-email').value = 'pat1@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550111';
@@ -1236,7 +1237,8 @@ test('Item 8c: PayPal onApprove calls actions.restart() and shows declined messa
   });
   try {
     await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
-    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-arrival').value = '2027-02-01';
+  env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pat Guest';
     env.bySelector.get('#up-guest-email').value = 'pat8@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550188';
@@ -1403,7 +1405,8 @@ test('Item 7b: client retries 409 checkout_in_progress on both create-payment-in
     const inst = await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
     assert.equal(cpiCalls, 3, 'Stripe init must retry checkout_in_progress');
     assert.equal(inst.state.stripeReady, true);
-    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-arrival').value = '2027-02-01';
+  env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pat Guest';
     env.bySelector.get('#up-guest-email').value = 'pat7@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550177';
@@ -1595,7 +1598,8 @@ test('Item 5b: client shares attemptKey between card & PayPal, keeps reserved po
   try {
     await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
     await new Promise((r) => setTimeout(r, 30));
-    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-arrival').value = '2027-02-01';
+  env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pts Guest';
     env.bySelector.get('#up-guest-email').value = 'u5@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550155';
@@ -2167,7 +2171,8 @@ test('Item 3c: prepare_confirm checks dates+total & saves guest details/referral
   });
   try {
     await mountUniversalCheckout({ root: envCli.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
-    envCli.bySelector.get('#up-departure').value = '2027-02-04';
+    envCli.bySelector.get('#up-arrival').value = '2027-02-01';
+  envCli.bySelector.get('#up-departure').value = '2027-02-04';
     envCli.bySelector.get('#up-guest-name').value = 'Pat Guest';
     envCli.bySelector.get('#up-guest-email').value = 'pat3c@example.com';
     envCli.bySelector.get('#up-guest-phone').value = '3305550133';
@@ -2438,7 +2443,8 @@ test('Item 10: Stripe confirmPayment canceled error hides raw message, clears at
   });
   try {
     await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
-    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-arrival').value = '2027-02-01';
+  env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pat Guest';
     env.bySelector.get('#up-guest-email').value = 'pat10@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550110';

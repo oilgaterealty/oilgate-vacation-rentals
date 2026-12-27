@@ -1047,10 +1047,11 @@ export async function handlePaypalCaptureOrder(
     ? orderData.purchase_units[0].payments.captures
     : [];
   const captureObj = pickBestPayPalCapture(captures);
+  const captureAmtObj = (captureObj?.amount || {}) as Record<string, unknown>;
   const captureId = captureObj?.id ? String(captureObj.id).trim() : null;
   const captureStatus = String(captureObj?.status || '').toUpperCase();
-  const capturedCurrency = String(captureObj?.amount?.currency_code || '').toUpperCase();
-  const rawCapturedVal = captureObj?.amount?.value;
+  const capturedCurrency = String(captureAmtObj.currency_code || '').toUpperCase();
+  const rawCapturedVal = captureAmtObj.value;
   const capturedVal = rawCapturedVal !== undefined && rawCapturedVal !== null && rawCapturedVal !== '' ? Number(rawCapturedVal) : NaN;
   const capturedCents = Number.isFinite(capturedVal) ? Math.round(capturedVal * 100) : NaN;
 
