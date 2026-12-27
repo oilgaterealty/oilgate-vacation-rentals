@@ -2571,6 +2571,9 @@ function createModalRuntime() {
     if (sel === '[data-close-modal]') return closeAllBtn;
     return null;
   };
+  const allPhotosControls = [closeAllBtn, tileBtn1, tileBtn2];
+  allPhotosModal.querySelectorAll = () => allPhotosControls;
+  allPhotosModal.contains = (el) => el === allPhotosModal || allPhotosControls.includes(el) || el === modalGrid;
 
   const lbImg = makeEl({ id: 'lb-img' });
   const lbCap = makeEl({ id: 'lb-cap' });
@@ -2589,6 +2592,9 @@ function createModalRuntime() {
     if (sel === '[data-lb-close]') return lbClose;
     return null;
   };
+  const lightboxControls = [lbClose, lbPrev, lbNext];
+  lightboxModal.querySelectorAll = () => lightboxControls;
+  lightboxModal.contains = (el) => el === lightboxModal || lightboxControls.includes(el) || [lbImg, lbCap, lbCount].includes(el);
 
   const docListeners = new Map();
   const document = {
@@ -2660,9 +2666,21 @@ function createModalRuntime() {
     modalGrid,
     tileBtn1,
     tileBtn2,
+    lbPrev,
+    lbNext,
     lbClose,
     lbCount,
-    pressKey: (key) => document.dispatchEvent({ type: 'keydown', key, preventDefault() {} }),
+    pressKey: (key, { shiftKey = false } = {}) => {
+      const event = {
+        type: 'keydown',
+        key,
+        shiftKey,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      document.dispatchEvent(event);
+      return event;
+    },
     clickTile: (tile) => document.dispatchEvent({ type: 'click', target: tile, preventDefault() {} }),
   };
 }
@@ -2756,6 +2774,87 @@ test('10. #all-photos-modal and #lightbox-modal manage focus, backdrop close, Es
   assert.equal(rt.lightboxModal.hidden, true);
   assert.doesNotThrow(() => rt.pressKey('Escape'), 'Closing #all-photos-modal with detached trigger must not throw');
   assert.equal(rt.allPhotosModal.hidden, true);
+});
+test('10b. #all-photos-modal and #lightbox-modal trap Tab/Shift+Tab focus, recover outside focus, and respect stacked precedence', () => {
+  const rt = createModalRuntime();
+
+  // Open #all-photos-modal -> focus starts on [data-close-modal] (first focusable)
+  rt.openBtn.click();
+  assert.equal(rt.document.activeElement, rt.closeAllBtn);
+
+  // Shift+Tab from first control wraps to last control
+  let ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab on first #all-photos-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.tileBtn2, 'Shift+Tab on first control must wrap to last tile button');
+
+  // Tab from last control wraps to first control
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab on last #all-photos-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Tab on last control must wrap to close button');
+
+  // Interior Tab / Shift+Tab leaves browser focus movement untouched
+  rt.tileBtn1.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, false, 'Tab on interior #all-photos-modal control must not preventDefault');
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, false, 'Shift+Tab on interior #all-photos-modal control must not preventDefault');
+
+  // Out-of-modal focus recovery pulls focus back inside #all-photos-modal
+  rt.openBtn.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab with focus outside #all-photos-modal must preventDefault');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Tab from outside modal must move focus to first control');
+
+  rt.openBtn.focus();
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab with focus outside #all-photos-modal must preventDefault');
+  assert.equal(rt.document.activeElement, rt.tileBtn2, 'Shift+Tab from outside modal must move focus to last control');
+
+  // Stacked #lightbox-modal over #all-photos-modal: lightbox takes precedence
+  rt.clickTile(rt.tileBtn1);
+  assert.equal(rt.lightboxModal.hidden, false);
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.activeElement, rt.lbClose);
+
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab on first #lightbox-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.lbNext, 'Shift+Tab on lbClose must wrap to lbNext');
+
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab on last #lightbox-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Tab on lbNext must wrap to lbClose');
+
+  rt.lbPrev.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, false, 'Tab on interior #lightbox-modal control must not preventDefault');
+
+  // Focus stranded in underlying gallery modal is pulled back into #lightbox-modal
+  rt.tileBtn2.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab from underlying gallery must be pulled into #lightbox-modal');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Tab from outside lightbox must focus lbClose');
+
+  // Closing #lightbox-modal restores trapping to #all-photos-modal
+  rt.pressKey('Escape');
+  assert.equal(rt.lightboxModal.hidden, true);
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.activeElement, rt.tileBtn1);
+
+  rt.tileBtn2.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'After closing lightbox, Tab on last gallery control must wrap');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'After closing lightbox, Tab must wrap to gallery close button');
+
+  // Zero visible focusable controls must not throw or call preventDefault
+  rt.closeAllBtn.hidden = true;
+  rt.tileBtn1.hidden = true;
+  rt.tileBtn2.hidden = true;
+  assert.doesNotThrow(() => {
+    ev = rt.pressKey('Tab');
+    assert.equal(ev.defaultPrevented, false, 'Tab with zero visible focusables must not preventDefault');
+    ev = rt.pressKey('Tab', { shiftKey: true });
+    assert.equal(ev.defaultPrevented, false, 'Shift+Tab with zero visible focusables must not preventDefault');
+  });
 });
 test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and mobile contrast scrims inside @media (max-width: 768px)', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');

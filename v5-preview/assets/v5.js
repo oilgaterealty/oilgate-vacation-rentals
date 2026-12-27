@@ -374,6 +374,41 @@
   const lightboxModal = document.getElementById('lightbox-modal');
   const allTriggers = [...document.querySelectorAll('[data-lightbox-src]')];
 
+  const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])';
+  const getFocusableElements = (container) => {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((el) => {
+      if (el.hidden) return false;
+      let node = el;
+      while (node && node !== container) {
+        if (node.hidden) return false;
+        node = node.parentElement;
+      }
+      if (typeof window.getComputedStyle === 'function') {
+        const style = window.getComputedStyle(el);
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+      }
+      return true;
+    });
+  };
+  const trapModalFocus = (e, container) => {
+    const focusables = getFocusableElements(container);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    const inside = typeof container.contains === 'function' ? container.contains(active) : focusables.includes(active);
+    if (e.shiftKey) {
+      if (active === first || !inside) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !inside) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
   let lastAllPhotosTrigger = null;
   const closeAllPhotos = () => {
     if (!allPhotosModal || allPhotosModal.hidden) return;
@@ -464,17 +499,20 @@
     });
     document.addEventListener('keydown', (e) => {
       if (!lightboxModal.hidden) {
-        if (e.key === 'Escape') closeLb();
+        if (e.key === 'Tab') trapModalFocus(e, lightboxModal);
+        else if (e.key === 'Escape') closeLb();
         else if (e.key === 'ArrowLeft') { currentIdx = (currentIdx - 1 + uniquePhotos.length) % uniquePhotos.length; renderLb(); }
         else if (e.key === 'ArrowRight') { currentIdx = (currentIdx + 1) % uniquePhotos.length; renderLb(); }
-      } else if (allPhotosModal && !allPhotosModal.hidden && e.key === 'Escape') {
-        closeAllPhotos();
+      } else if (allPhotosModal && !allPhotosModal.hidden) {
+        if (e.key === 'Tab') trapModalFocus(e, allPhotosModal);
+        else if (e.key === 'Escape') closeAllPhotos();
       }
     });
   } else if (allPhotosModal) {
     document.addEventListener('keydown', (e) => {
-      if (!allPhotosModal.hidden && e.key === 'Escape') {
-        closeAllPhotos();
+      if (!allPhotosModal.hidden) {
+        if (e.key === 'Tab') trapModalFocus(e, allPhotosModal);
+        else if (e.key === 'Escape') closeAllPhotos();
       }
     });
   }
