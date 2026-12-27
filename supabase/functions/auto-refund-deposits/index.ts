@@ -140,6 +140,7 @@ async function getPayPalAccessToken(
 
 const SWEEP_LOCK_KEY = 'op:sweep-lock:auto-refund';
 const TEN_MINUTES_MS = 10 * 60 * 1000;
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 export interface NeedsPersonItem {
   code: string;
@@ -151,8 +152,11 @@ export interface SafetySweepSummary {
   unsyncedChecked: number;
   unsyncedSynced: number;
   paypalProcessingChecked: number;
+  paypalPendingChecked: number;
   paypalCompleted: number;
   paypalClosed: number;
+  abandonedPointsChecked: number;
+  abandonedPointsReleased: number;
   needsPersonFound: number;
   alertsNew: number;
 }
@@ -263,9 +267,11 @@ async function releaseSweepLock(sb: SupabaseCtx, leaseToken: string | undefined,
 async function runSafetySweep(opts: {
   sb: SupabaseCtx;
   dryRun: boolean;
+  includeAllOpen?: boolean;
   sweepLimit: number;
   nowMs: number;
   nowIso: string;
+  stripeSecret: string;
   lodgifyApiKey: string;
   paypalClientId: string;
   paypalClientSecret: string;
@@ -273,14 +279,21 @@ async function runSafetySweep(opts: {
   getPaypalToken: () => Promise<string | null>;
   extraCandidates?: NeedsPersonItem[];
 }): Promise<{ sweep: SafetySweepSummary; needsPerson: NeedsPersonItem[] }> {
-  const { sb, dryRun, sweepLimit, nowMs, nowIso, lodgifyApiKey, paypalClientId, paypalClientSecret, paypalApiBase, getPaypalToken, extraCandidates = [] } = opts;
+  const {
+    sb, dryRun, includeAllOpen = false, sweepLimit, nowMs, nowIso,
+    stripeSecret, lodgifyApiKey, paypalClientId, paypalClientSecret, paypalApiBase, getPaypalToken,
+    extraCandidates = []
+  } = opts;
   const sweep: SafetySweepSummary = {
     skippedLocked: false,
     unsyncedChecked: 0,
     unsyncedSynced: 0,
     paypalProcessingChecked: 0,
+    paypalPendingChecked: 0,
     paypalCompleted: 0,
     paypalClosed: 0,
+    abandonedPointsChecked: 0,
+    abandonedPointsReleased: 0,
     needsPersonFound: 0,
     alertsNew: 0
   };
@@ -301,6 +314,10 @@ async function runSafetySweep(opts: {
     for (const [ref, code] of candidateMap.entries()) {
       const alertKey = `op:alert:${ref}:${todayUtc}`;
       if (dryRun) {
+        if (includeAllOpen) {
+          out.push({ code, ref });
+          continue;
+        }
         const existingAlert = await readOp(sb, alertKey);
         if (!existingAlert.row) {
           out.push({ code, ref });
@@ -313,7 +330,7 @@ async function runSafetySweep(opts: {
         summary: { reason_code: code, booking_ref: ref, alert_date: todayUtc },
         nowIso
       });
-      if (alertClaim.claimed || alertClaim.error) {
+      if (includeAllOpen || alertClaim.claimed || alertClaim.error) {
         out.push({ code, ref });
       }
     }
@@ -385,9 +402,10 @@ async function runSafetySweep(opts: {
       }
     }
 
-    // (b) PayPal orders stuck in "processing"
+    // (b) PayPal orders stuck in "processing" AND "pending" (10m..7d). Never capture an order here.
     if (budget > 0) {
       const seenOrders = new Set<string>();
+      const pendingOnlyOrders = new Set<string>();
       const procBookingsByOrder = new Map<string, OvrBookingRow & Record<string, unknown>>();
       const bkRes = await sb.fetchImpl(
         `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.processing&paypal_order_id=not.is.null&order=updated_at.asc&limit=${budget}`,
@@ -416,31 +434,65 @@ async function runSafetySweep(opts: {
           opByOrder.set(ord, op);
         }
       }
+      const opPendRes = await listOpsByEventTypes(sb, ['op_paypal:pending'], budget);
+      if (opPendRes.ok) {
+        for (const op of opPendRes.rows) {
+          const ord = op.stripe_event_id.startsWith('op:paypal:')
+            ? op.stripe_event_id.slice('op:paypal:'.length).trim()
+            : String(op.payload_summary?.order_id || '').trim();
+          if (!ord || seenOrders.has(ord)) continue;
+          const startedRaw = String(op.payload_summary?.started_at || op.received_at || '');
+          const startedMs = Date.parse(startedRaw);
+          if (!Number.isFinite(startedMs)) continue;
+          const ageMs = nowMs - startedMs;
+          if (ageMs <= TEN_MINUTES_MS || ageMs >= SEVEN_DAYS_MS) continue;
+          seenOrders.add(ord);
+          pendingOnlyOrders.add(ord);
+          opByOrder.set(ord, op);
+        }
+      }
 
       for (const orderId of Array.from(seenOrders).slice(0, budget)) {
-        budget -= 1;
-        sweep.paypalProcessingChecked += 1;
-        const bk = procBookingsByOrder.get(orderId) || null;
+        const isPendingOnly = pendingOnlyOrders.has(orderId);
+        let bk = procBookingsByOrder.get(orderId) || null;
         const opRow = opByOrder.get(orderId) || null;
+        if (!bk && isPendingOnly) {
+          const pbkRes = await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&limit=1`,
+            { headers: sb.dbHeaders }
+          ).catch(() => null);
+          if (pbkRes?.ok) {
+            const pbkRows = (await pbkRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+            if (pbkRows[0]) bk = pbkRows[0];
+          }
+        }
         const ref = safeRef(bk?.booking_ref || opRow?.payload_summary?.booking_ref || opRow?.payload_summary?.deposit_ref || orderId);
         if (dryRun) {
-          addCandidate('paypal_payment_processing', ref);
+          if (!isPendingOnly) {
+            budget -= 1;
+            sweep.paypalProcessingChecked += 1;
+            addCandidate('paypal_payment_processing', ref);
+          }
           continue;
         }
+        budget -= 1;
+        if (isPendingOnly) sweep.paypalPendingChecked += 1;
+        else sweep.paypalProcessingChecked += 1;
+
         if (!paypalClientId || !paypalClientSecret) {
-          addCandidate('paypal_not_configured', ref);
+          if (!isPendingOnly) addCandidate('paypal_not_configured', ref);
           continue;
         }
         const token = await getPaypalToken();
         if (!token) {
-          addCandidate('paypal_auth_failed', ref);
+          if (!isPendingOnly) addCandidate('paypal_auth_failed', ref);
           continue;
         }
         const ordRes = await sb.fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
         }).catch(() => null);
         if (!ordRes?.ok) {
-          addCandidate('paypal_lookup_unavailable', ref);
+          if (!isPendingOnly) addCandidate('paypal_lookup_unavailable', ref);
           continue;
         }
         const ordJson = (await ordRes.json().catch(() => null)) as Record<string, unknown> | null;
@@ -459,6 +511,8 @@ async function runSafetySweep(opts: {
 
         const isClosed =
           ordStatus === 'VOIDED' ||
+          ordStatus === 'EXPIRED' ||
+          ordStatus === 'CANCELLED' ||
           capStatus === 'DECLINED' ||
           capStatus === 'FAILED' ||
           capStatus === 'VOIDED';
@@ -466,7 +520,7 @@ async function runSafetySweep(opts: {
         if (isClosed) {
           if (bk?.id) {
             await sb.fetchImpl(
-              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=eq.processing`,
+              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=in.(pending_payment,processing)`,
               {
                 method: 'PATCH',
                 headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
@@ -488,7 +542,7 @@ async function runSafetySweep(opts: {
             await releasePointsReservation(sb, {
               bookingRef: relRef,
               oilgateUserId: relOwner || null,
-              reason: 'paypal_order_voided_or_declined',
+              reason: ordStatus === 'EXPIRED' ? 'paypal_order_expired' : 'paypal_order_voided_or_declined',
               nowIso
             });
           }
@@ -497,7 +551,10 @@ async function runSafetySweep(opts: {
               key: opRow.stripe_event_id,
               fromStates: ['op_paypal:processing', 'op_paypal:pending'],
               toState: 'op_paypal:closed',
-              summary: { ...(opRow.payload_summary || {}), reason_code: ordStatus === 'VOIDED' ? 'paypal_voided' : 'paypal_declined' },
+              summary: {
+                ...(opRow.payload_summary || {}),
+                reason_code: ordStatus === 'EXPIRED' ? 'paypal_expired' : (ordStatus === 'VOIDED' ? 'paypal_voided' : 'paypal_declined')
+              },
               nowIso
             });
           }
@@ -516,46 +573,106 @@ async function runSafetySweep(opts: {
           capCents === expectedCents;
 
         if (isVerifiedCompleted) {
+          const checkoutMode = String(bk?.checkout_mode || opRow?.payload_summary?.checkout_mode || '');
+          const depositExpected =
+            Number(bk?.deposit_amount_cents ?? bk?.deposit_cents ?? opRow?.payload_summary?.deposit_amount_cents ?? 0) > 0 ||
+            checkoutMode === 'security_deposit_only';
+
           let finalizedBk = bk;
-          if (bk?.id) {
+          if (checkoutMode !== 'security_deposit_only') {
+            if (!bk?.id) {
+              addCandidate('paypal_booking_missing', ref);
+              continue;
+            }
             const pBk = await sb.fetchImpl(
-              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=eq.processing`,
+              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=in.(pending_payment,processing,failed)`,
               {
                 method: 'PATCH',
                 headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
                 body: JSON.stringify({
                   payment_status: 'paid',
                   status: 'confirmed',
-                  ...(Number(bk.deposit_amount_cents ?? bk.deposit_cents ?? 0) > 0
+                  ...(depositExpected
                     ? { deposit_status: 'collected', deposit_charge_id: `paypal:${capId}` }
                     : {}),
                   updated_at: nowIso
                 })
               }
             ).catch(() => null);
-            if (pBk?.ok) {
-              const pRows = (await pBk.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
-              if (pRows[0]) finalizedBk = pRows[0];
+            if (!pBk?.ok) {
+              addCandidate('paypal_booking_update_failed', ref);
+              continue;
+            }
+            const pRows = (await pBk.json().catch(() => null)) as Array<OvrBookingRow & Record<string, unknown>> | null;
+            if (!Array.isArray(pRows)) {
+              addCandidate('paypal_booking_update_failed', ref);
+              continue;
+            }
+            if (pRows[0]) {
+              finalizedBk = pRows[0];
+            } else {
+              const bkCheck = await sb.fetchImpl(
+                `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&limit=1`,
+                { headers: sb.dbHeaders }
+              ).catch(() => null);
+              if (!bkCheck?.ok) {
+                addCandidate('paypal_booking_update_failed', ref);
+                continue;
+              }
+              const chkRows = (await bkCheck.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+              if (!chkRows[0] || !['paid', 'refunded'].includes(String(chkRows[0].payment_status || ''))) {
+                addCandidate('paypal_booking_update_failed', ref);
+                continue;
+              }
+              finalizedBk = chkRows[0];
             }
           }
-          await sb.fetchImpl(
-            `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&deposit_status=in.(pending,failed)`,
-            {
-              method: 'PATCH',
-              headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
-              body: JSON.stringify({
-                deposit_status: 'collected',
-                deposit_charge_id: `paypal:${capId}`,
-                updated_at: nowIso
-              })
+
+          if (depositExpected) {
+            const pDep = await sb.fetchImpl(
+              `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&deposit_status=in.(pending,failed)`,
+              {
+                method: 'PATCH',
+                headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
+                body: JSON.stringify({
+                  deposit_status: 'collected',
+                  deposit_charge_id: `paypal:${capId}`,
+                  updated_at: nowIso
+                })
+              }
+            ).catch(() => null);
+            if (!pDep?.ok) {
+              addCandidate('paypal_deposit_update_failed', ref);
+              continue;
             }
-          ).catch(() => null);
+            const depRows = (await pDep.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+            if (!Array.isArray(depRows)) {
+              addCandidate('paypal_deposit_update_failed', ref);
+              continue;
+            }
+            if (depRows.length === 0) {
+              const dCheck = await sb.fetchImpl(
+                `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&select=id,deposit_status&limit=1`,
+                { headers: sb.dbHeaders }
+              ).catch(() => null);
+              if (!dCheck?.ok) {
+                addCandidate('paypal_deposit_update_failed', ref);
+                continue;
+              }
+              const dRows = (await dCheck.json().catch(() => [])) as Array<Record<string, unknown>>;
+              const dSt = String(dRows[0]?.deposit_status || '');
+              if (!dRows[0] || dSt === 'pending' || dSt === 'failed') {
+                addCandidate('paypal_deposit_update_failed', ref);
+                continue;
+              }
+            }
+          }
 
           const pts = Math.max(0, Math.floor(Number(bk?.points_redeemed ?? opRow?.payload_summary?.points_redeemed ?? 0)));
           const ptsOwner = String(bk?.oilgate_user_id || opRow?.payload_summary?.oilgate_user_id || '').trim();
           const ptsRef = String(bk?.booking_ref || opRow?.payload_summary?.booking_ref || '').trim();
           if (pts > 0 && ptsOwner && ptsRef) {
-            await finalizePointsRedemption(sb, {
+            const ptsRes = await finalizePointsRedemption(sb, {
               bookingRef: ptsRef,
               oilgateUserId: ptsOwner,
               points: pts,
@@ -564,6 +681,10 @@ async function runSafetySweep(opts: {
               provider: 'paypal',
               nowIso
             });
+            if (!ptsRes.ok && ptsRes.retryable) {
+              addCandidate('paypal_points_finalize_failed', ref);
+              continue;
+            }
           }
 
           if (opRow) {
@@ -577,7 +698,7 @@ async function runSafetySweep(opts: {
             });
           }
 
-          if (finalizedBk) {
+          if (finalizedBk && checkoutMode !== 'security_deposit_only') {
             const syncRes = await syncPaidBookingToLodgify(
               sb.supabaseUrl,
               sb.dbHeaders,
@@ -597,8 +718,99 @@ async function runSafetySweep(opts: {
 
         if (ordStatus === 'COMPLETED' && capStatus === 'COMPLETED' && capId && (capCurrency !== 'USD' || capCents !== expectedCents)) {
           addCandidate('paypal_capture_mismatch', ref);
-        } else {
+        } else if (!isPendingOnly) {
           addCandidate('paypal_payment_processing', ref);
+        }
+      }
+    }
+
+    // (b2) Abandoned card checkouts with reserved points older than 24 hours
+    if (budget > 0) {
+      const ptsOpsRes = await listOpsByEventTypes(sb, ['op_points:reserved'], budget);
+      if (ptsOpsRes.ok) {
+        for (const op of ptsOpsRes.rows) {
+          if (budget <= 0) break;
+          const sum = op.payload_summary || {};
+          if (String(sum.provider || 'stripe') === 'paypal') continue;
+          const pts = Math.max(0, Math.floor(Number(sum.points_redeemed ?? 0)));
+          if (pts <= 0) continue;
+          const startedRaw = String(sum.started_at || op.received_at || '');
+          const startedMs = Date.parse(startedRaw);
+          if (!Number.isFinite(startedMs) || nowMs - startedMs <= TWENTY_FOUR_HOURS_MS) continue;
+
+          const bRef = String(sum.booking_ref || (op.stripe_event_id.startsWith('op:points:') ? op.stripe_event_id.slice('op:points:'.length) : '')).trim();
+          if (!bRef) continue;
+          const bkRes = await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bRef)}&limit=1`,
+            { headers: sb.dbHeaders }
+          ).catch(() => null);
+          if (!bkRes?.ok) continue;
+          const bkRows = (await bkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          const bk = bkRows[0];
+          if (!bk) continue;
+          const bkPayStatus = String(bk.payment_status || '');
+          if (bkPayStatus === 'paid' || bkPayStatus === 'processing' || bkPayStatus === 'refunded') continue;
+          if (Number(bk.points_redeemed ?? pts) <= 0) continue;
+          const piId = String(bk.stripe_payment_intent_id || op.payment_intent_id || sum.payment_intent_id || '').trim();
+          if (!piId || piId.startsWith('paypal-order:')) continue;
+
+          budget -= 1;
+          sweep.abandonedPointsChecked += 1;
+          if (dryRun || !stripeSecret) continue;
+
+          const piRes = await sb.fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}`, {
+            headers: { Authorization: `Bearer ${stripeSecret}` }
+          }).catch(() => null);
+          if (!piRes?.ok) continue;
+          const piJson = (await piRes.json().catch(() => null)) as Record<string, unknown> | null;
+          const piStatus = String(piJson?.status || '').toLowerCase();
+          if (piStatus === 'succeeded' || piStatus === 'processing') continue;
+
+          if (piStatus !== 'canceled') {
+            if (!['requires_payment_method', 'requires_confirmation', 'requires_action', 'requires_capture'].includes(piStatus)) {
+              continue;
+            }
+            const cancelRes = await sb.fetchImpl(
+              `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}/cancel`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${stripeSecret}`,
+                  'Content-Type': 'application/x-www-form-urlencoded'
+                },
+                body: 'cancellation_reason=abandoned'
+              }
+            ).catch(() => null);
+            if (!cancelRes?.ok) continue;
+            const cancelJson = (await cancelRes.json().catch(() => null)) as Record<string, unknown> | null;
+            if (String(cancelJson?.status || '').toLowerCase() !== 'canceled') continue;
+          }
+
+          await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bRef)}&payment_status=in.(pending_payment,failed)`,
+            {
+              method: 'PATCH',
+              headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ payment_status: 'canceled', updated_at: nowIso })
+            }
+          ).catch(() => null);
+          await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(piId)}&deposit_status=eq.pending`,
+            {
+              method: 'PATCH',
+              headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ deposit_status: 'failed', updated_at: nowIso })
+            }
+          ).catch(() => null);
+
+          const ownerId = String(sum.oilgate_user_id || bk.oilgate_user_id || '').trim();
+          const relRes = await releasePointsReservation(sb, {
+            bookingRef: bRef,
+            oilgateUserId: ownerId || null,
+            reason: 'abandoned_checkout_24h',
+            nowIso
+          });
+          if (relRes.ok) sweep.abandonedPointsReleased += 1;
         }
       }
     }
@@ -618,9 +830,50 @@ async function runSafetySweep(opts: {
       }
     }
 
+    // Item 6: Paid bookings whose deposit row is still pending
+    const paidBkRes = await sb.fetchImpl(
+      `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.paid&order=updated_at.desc&limit=100`,
+      { headers: sb.dbHeaders }
+    ).catch(() => null);
+    if (paidBkRes?.ok) {
+      const paidRows = (await paidBkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      const paidWithDep = (Array.isArray(paidRows) ? paidRows : []).filter(
+        (b) => hasRealProofOfPayment(b) && Number(b.deposit_amount_cents ?? b.deposit_cents ?? 0) > 0
+      );
+      if (paidWithDep.length > 0) {
+        const refs = paidWithDep.map((b) => String(b.booking_ref || '').trim()).filter(Boolean);
+        const piKeys = paidWithDep
+          .map((b) => (b.paypal_order_id ? `paypal-order:${String(b.paypal_order_id).trim()}` : String(b.stripe_payment_intent_id || '').trim()))
+          .filter(Boolean);
+        const depUrls: string[] = [];
+        if (refs.length > 0) {
+          depUrls.push(`${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_status=eq.pending&booking_ref=in.(${refs.map(encodeURIComponent).join(',')})&limit=${sweepLimit}`);
+        }
+        if (piKeys.length > 0) {
+          depUrls.push(`${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_status=eq.pending&deposit_payment_intent_id=in.(${piKeys.map(encodeURIComponent).join(',')})&limit=${sweepLimit}`);
+        }
+        for (const u of depUrls) {
+          const dRes = await sb.fetchImpl(u, { headers: sb.dbHeaders }).catch(() => null);
+          if (!dRes?.ok) continue;
+          const dRows = (await dRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (!Array.isArray(dRows)) continue;
+          for (const d of dRows) {
+            addCandidate('paid_booking_deposit_pending', d.deposit_ref || d.booking_ref || d.id);
+          }
+        }
+      }
+    }
+
     const opReviewRes = await listOpsByEventTypes(
       sb,
-      ['op_deposit_refund:needs_review', 'op_deposit_refund:creating', 'op_deposit_review:needs_review', 'op_points:needs_review'],
+      [
+        'op_deposit_refund:needs_review',
+        'op_deposit_refund:creating',
+        'op_deposit_refund:pending',
+        'op_deposit_pending:active',
+        'op_deposit_review:needs_review',
+        'op_points:needs_review'
+      ],
       sweepLimit
     );
     if (opReviewRes.ok) {
@@ -629,6 +882,10 @@ async function runSafetySweep(opts: {
         if (ev.event_type === 'op_deposit_refund:creating') {
           if (!isStaleOp(ev, nowMs, STUCK_REFUND_OP_AGE_MS)) continue;
           addCandidate('refund_creating_stuck', sum.deposit_ref || sum.deposit_id || ev.stripe_event_id);
+        } else if (ev.event_type === 'op_deposit_refund:pending' || ev.event_type === 'op_deposit_pending:active') {
+          const startedMs = Date.parse(String(sum.started_at || ev.received_at || ''));
+          if (!Number.isFinite(startedMs) || nowMs - startedMs <= SEVEN_DAYS_MS) continue;
+          addCandidate('refund_pending_over_7d', sum.deposit_ref || sum.deposit_id || ev.stripe_event_id);
         } else if (ev.event_type === 'op_deposit_refund:needs_review') {
           addCandidate(String(sum.reason_code || 'refund_needs_review'), sum.deposit_ref || sum.deposit_id || ev.stripe_event_id);
         } else if (ev.event_type === 'op_deposit_review:needs_review') {
@@ -731,6 +988,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   }
 
   const dryRun = body.dryRun === true || body.dryRun === 'true';
+  const includeAllOpen =
+    body.includeAllOpen === true ||
+    body.includeAllOpen === 'true' ||
+    body.allOpen === true ||
+    body.allOpen === 'true';
   const requestedLimit = Number(body.limit ?? 50);
   const limit = Number.isInteger(requestedLimit)
     ? Math.min(100, Math.max(1, requestedLimit))
@@ -1511,9 +1773,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   const { sweep, needsPerson } = await runSafetySweep({
     sb,
     dryRun,
+    includeAllOpen,
     sweepLimit,
     nowMs,
     nowIso,
+    stripeSecret,
     lodgifyApiKey,
     paypalClientId,
     paypalClientSecret,

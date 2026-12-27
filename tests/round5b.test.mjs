@@ -1537,3 +1537,327 @@ test('5B Items 10, 11, 12, 13 (auto-refund): partial stuck recovery writes refun
     assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-d1-12')?.event_type, 'op_deposit_review:resolved');
   }
 });
+
+// ============================================================================
+// GROUP D2: auto-refund-deposits Safety Sweep (#1 [7d pending], #2, #6, #7, #8)
+// ============================================================================
+
+test('5B Item 1 (sweep 7d pending): refund pending >7 days alerts 409; refund pending 3 days stays green', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const eightDaysAgo = new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000).toISOString();
+  const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString();
+
+  // 8 days pending -> 409 needsPerson refund_pending_over_7d
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-refund:dep-7d-old:1',
+          event_type: 'op_deposit_refund:pending',
+          charge_id: 'dep:dep-7d-old',
+          refund_id: 're_7d_old',
+          received_at: eightDaysAgo,
+          payload_summary: { deposit_id: 'dep-7d-old', deposit_ref: 'OVR-DEP-7D-OLD', refund_id: 're_7d_old', started_at: eightDaysAgo }
+        }, {
+          stripe_event_id: 'op:deposit-pending:dep-7d-track:re_7d_trk',
+          event_type: 'op_deposit_pending:active',
+          charge_id: 'dep:dep-7d-track',
+          refund_id: 're_7d_trk',
+          received_at: eightDaysAgo,
+          payload_summary: { deposit_id: 'dep-7d-track', deposit_ref: 'OVR-DEP-7D-TRK', refund_id: 're_7d_trk', started_at: eightDaysAgo }
+        }]
+      }
+    });
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl: async (u, i) => db.handleRequest(u, i) });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-7D-OLD' && x.code === 'refund_pending_over_7d'), true);
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-7D-TRK' && x.code === 'refund_pending_over_7d'), true);
+  }
+
+  // 3 days pending -> 200 no alert
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-refund:dep-3d:1',
+          event_type: 'op_deposit_refund:pending',
+          charge_id: 'dep:dep-3d',
+          refund_id: 're_3d',
+          received_at: threeDaysAgo,
+          payload_summary: { deposit_id: 'dep-3d', deposit_ref: 'OVR-DEP-3D', refund_id: 're_3d', started_at: threeDaysAgo }
+        }]
+      }
+    });
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl: async (u, i) => db.handleRequest(u, i) });
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.needsPerson.length, 0);
+  }
+});
+
+test('5B Item 2 (sweep includeAllOpen): hourly run dedupes same day; manual includeAllOpen returns full open list', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_payment_events: [{
+        stripe_event_id: 'op:deposit-review:dep-5b-2o',
+        event_type: 'op_deposit_review:needs_review',
+        charge_id: 'dep:dep-5b-2o',
+        payload_summary: { deposit_id: 'dep-5b-2o', deposit_ref: 'OVR-DEP-5B-2O', reason_code: 'refund_failed_after_settled' }
+      }]
+    }
+  });
+  const fetchImpl = async (u, i) => db.handleRequest(u, i);
+
+  const r1 = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r1.status, 409);
+  const j1 = await r1.json();
+  assert.equal(j1.needsPerson.length, 1);
+
+  const r2 = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r2.status, 200);
+  const j2 = await r2.json();
+  assert.equal(j2.needsPerson.length, 0);
+
+  const r3 = await handleAutoRefundDeposits(makeAutoReq({ includeAllOpen: true }), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r3.status, 409);
+  const j3 = await r3.json();
+  assert.equal(j3.needsPerson.length, 1);
+  assert.equal(j3.needsPerson[0].ref, 'OVR-DEP-5B-2O');
+});
+
+test('5B Item 6 (sweep): PayPal deposit PATCH failure prevents op_paypal:paid; paid booking with pending deposit alerts needsPerson', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const oldAt = '2027-03-10T11:00:00.000Z';
+
+  // Case A: deposit PATCH returns 500 -> op:paypal MUST stay op_paypal:processing and alert
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          booking_ref: 'OVR-BK-5B-6A', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-13',
+          nights: 3, guests: 2, guest_name: 'Fake', guest_email: 'pp6a@example.invalid',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'ORD_5B_6A',
+          payment_status: 'processing', checkout_mode: 'stay_with_deposit', updated_at: oldAt
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-5b-6a', deposit_ref: 'OVR-DEP-5B-6A', booking_ref: 'OVR-BK-5B-6A', property_id: '603326',
+          guest_name: 'Fake', guest_email: 'pp6a@example.invalid',
+          deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'paypal-order:ORD_5B_6A'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:paypal:ORD_5B_6A', event_type: 'op_paypal:processing',
+          payment_intent_id: 'paypal-order:ORD_5B_6A',
+          payload_summary: { order_id: 'ORD_5B_6A', booking_ref: 'OVR-BK-5B-6A', total_cents: 52094, deposit_amount_cents: 10000, checkout_mode: 'stay_with_deposit' }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/ovr_security_deposits') && init?.method === 'PATCH') {
+        return new Response('db err', { status: 500 });
+      }
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith('/v2/checkout/orders/ORD_5B_6A')) {
+        return new Response(JSON.stringify({
+          id: 'ORD_5B_6A', status: 'COMPLETED',
+          purchase_units: [{ payments: { captures: [{ id: 'CAP_5B_6A', status: 'COMPLETED', amount: { value: '520.94', currency_code: 'USD' } }] } }]
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:paypal:ORD_5B_6A')?.event_type, 'op_paypal:processing');
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-BK-5B-6A' && x.code === 'paypal_deposit_update_failed'), true);
+  }
+
+  // Case B: paid booking while deposit row is still pending -> needsPerson paid_booking_deposit_pending
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          booking_ref: 'OVR-BK-5B-6B', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-13',
+          nights: 3, guests: 2, guest_name: 'Fake', guest_email: 'pp6b@example.invalid',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'pending', stripe_payment_intent_id: 'pi_5b_6b',
+          payment_status: 'paid', lodgify_sync_status: 'synced', lodgify_booking_id: '9001', updated_at: oldAt
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-5b-6b', deposit_ref: 'OVR-DEP-5B-6B', booking_ref: 'OVR-BK-5B-6B', property_id: '603326',
+          guest_name: 'Fake', guest_email: 'pp6b@example.invalid',
+          deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_5b_6b'
+        }]
+      }
+    });
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl: async (u, i) => db.handleRequest(u, i) });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.needsPerson.some((x) => x.code === 'paid_booking_deposit_pending'), true);
+  }
+});
+
+test('5B Item 7 (sweep): op_paypal:pending 10m..7d finishes COMPLETED, ignores uncaptured, closes VOIDED/EXPIRED, skips <10m and >7d, never captures', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const thirtyMinAgo = new Date(now.getTime() - 30 * 60 * 1000).toISOString();
+  const fiveMinAgo = new Date(now.getTime() - 5 * 60 * 1000).toISOString();
+  const eightDaysAgo = new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000).toISOString();
+
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: 'og-5b-7', guest_email: 'pp7@example.invalid', points_balance: 8000, referral_code: 'REF5B7' }],
+      ovr_bookings: [
+        {
+          booking_ref: 'OVR-BK-7-DONE', oilgate_user_id: 'og-5b-7', property_id: '603326',
+          checkout_mode: 'stay_with_deposit', arrival: '2027-04-10', departure: '2027-04-13',
+          nights: 3, guests: 2, guest_name: 'Done', guest_email: 'd7@example.com',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 51994,
+          points_redeemed: 2000, points_discount_cents: 100,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'ORD_7_DONE',
+          payment_status: 'pending_payment', updated_at: thirtyMinAgo
+        },
+        {
+          booking_ref: 'OVR-BK-7-OPEN', property_id: '603326',
+          checkout_mode: 'stay_with_deposit', arrival: '2027-04-10', departure: '2027-04-13',
+          nights: 3, guests: 2, guest_name: 'Open', guest_email: 'o7@example.invalid',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'ORD_7_OPEN',
+          payment_status: 'pending_payment', updated_at: thirtyMinAgo
+        },
+        {
+          booking_ref: 'OVR-BK-7-EXP', oilgate_user_id: 'og-5b-7', property_id: '603326',
+          checkout_mode: 'stay_with_deposit', arrival: '2027-04-10', departure: '2027-04-13',
+          nights: 3, guests: 2, guest_name: 'Exp', guest_email: 'e7@example.invalid',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 51994,
+          points_redeemed: 2000, points_discount_cents: 100,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'ORD_7_EXP',
+          payment_status: 'pending_payment', updated_at: thirtyMinAgo
+        }
+      ],
+      ovr_security_deposits: [
+        { id: 'dep-7-done', deposit_ref: 'OVR-DEP-7-DONE', booking_ref: 'OVR-BK-7-DONE', property_id: '603326', guest_name: 'Done', guest_email: 'd7@example.invalid', deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'paypal-order:ORD_7_DONE' },
+        { id: 'dep-7-exp', deposit_ref: 'OVR-DEP-7-EXP', booking_ref: 'OVR-BK-7-EXP', property_id: '603326', guest_name: 'Exp', guest_email: 'e7@example.invalid', deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'paypal-order:ORD_7_EXP' }
+      ],
+      ovr_payment_events: [
+        { stripe_event_id: 'op:paypal:ORD_7_DONE', event_type: 'op_paypal:pending', payment_intent_id: 'paypal-order:ORD_7_DONE', received_at: thirtyMinAgo, payload_summary: { order_id: 'ORD_7_DONE', booking_ref: 'OVR-BK-7-DONE', total_cents: 51994, deposit_amount_cents: 10000, points_redeemed: 2000, oilgate_user_id: 'og-5b-7', started_at: thirtyMinAgo } },
+        { stripe_event_id: 'op:paypal:ORD_7_OPEN', event_type: 'op_paypal:pending', payment_intent_id: 'paypal-order:ORD_7_OPEN', received_at: thirtyMinAgo, payload_summary: { order_id: 'ORD_7_OPEN', booking_ref: 'OVR-BK-7-OPEN', total_cents: 52094, deposit_amount_cents: 10000, started_at: thirtyMinAgo } },
+        { stripe_event_id: 'op:paypal:ORD_7_EXP', event_type: 'op_paypal:pending', payment_intent_id: 'paypal-order:ORD_7_EXP', received_at: thirtyMinAgo, payload_summary: { order_id: 'ORD_7_EXP', booking_ref: 'OVR-BK-7-EXP', total_cents: 51994, deposit_amount_cents: 10000, points_redeemed: 2000, oilgate_user_id: 'og-5b-7', started_at: thirtyMinAgo } },
+        { stripe_event_id: 'op:paypal:ORD_7_NEW', event_type: 'op_paypal:pending', payment_intent_id: 'paypal-order:ORD_7_NEW', received_at: fiveMinAgo, payload_summary: { order_id: 'ORD_7_NEW', booking_ref: 'OVR-BK-7-NEW', started_at: fiveMinAgo } },
+        { stripe_event_id: 'op:paypal:ORD_7_OLD', event_type: 'op_paypal:pending', payment_intent_id: 'paypal-order:ORD_7_OLD', received_at: eightDaysAgo, payload_summary: { order_id: 'ORD_7_OLD', booking_ref: 'OVR-BK-7-OLD', started_at: eightDaysAgo } },
+        { stripe_event_id: 'op:points:OVR-BK-7-DONE', event_type: 'op_points:reserved', charge_id: 'ogid:og-5b-7', payload_summary: { booking_ref: 'OVR-BK-7-DONE', oilgate_user_id: 'og-5b-7', points_redeemed: 2000, balance_done: true } },
+        { stripe_event_id: 'op:points:OVR-BK-7-EXP', event_type: 'op_points:reserved', charge_id: 'ogid:og-5b-7', payload_summary: { booking_ref: 'OVR-BK-7-EXP', oilgate_user_id: 'og-5b-7', points_redeemed: 2000, balance_done: true } }
+      ]
+    }
+  });
+  let captureCalls = 0;
+  let newOrOldCalls = 0;
+  let lodgifyPosts = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.includes('/capture')) { captureCalls += 1; throw new Error('sweep must NEVER capture'); }
+    if (u.includes('ORD_7_NEW') || u.includes('ORD_7_OLD')) { newOrOldCalls += 1; return new Response('{}', { status: 200 }); }
+    if (u.endsWith('/v2/checkout/orders/ORD_7_DONE')) {
+      return new Response(JSON.stringify({
+        id: 'ORD_7_DONE', status: 'COMPLETED',
+        purchase_units: [{ payments: { captures: [{ id: 'CAP_7_DONE', status: 'COMPLETED', amount: { value: '519.94', currency_code: 'USD' } }] } }]
+      }), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/ORD_7_OPEN')) {
+      return new Response(JSON.stringify({ id: 'ORD_7_OPEN', status: 'APPROVED', purchase_units: [] }), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/ORD_7_EXP')) {
+      return new Response(JSON.stringify({ id: 'ORD_7_EXP', status: 'EXPIRED', purchase_units: [] }), { status: 200 });
+    }
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-04-10', end: '2027-04-12', available: 1 }] }]), { status: 200 });
+    if (u.endsWith('/v1/reservation/booking') && init?.method === 'POST') { lodgifyPosts += 1; return new Response('7701', { status: 200 }); }
+    if (u.endsWith('/book') && init?.method === 'PUT') return new Response(null, { status: 204 });
+    return new Response('{}', { status: 200 });
+  };
+
+  const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(captureCalls, 0);
+  assert.equal(newOrOldCalls, 0);
+  assert.equal(lodgifyPosts, 1);
+  assert.equal(j.needsPerson.length, 0);
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-7-DONE').payment_status, 'paid');
+  assert.equal(db.tables.ovr_security_deposits.find((d) => d.id === 'dep-7-done').deposit_status, 'collected');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:paypal:ORD_7_DONE')?.event_type, 'op_paypal:paid');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-7-DONE')?.event_type, 'op_points:deducted');
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-7-OPEN').payment_status, 'pending_payment');
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-7-EXP').payment_status, 'failed');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:paypal:ORD_7_EXP')?.event_type, 'op_paypal:closed');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-7-EXP')?.event_type, 'op_points:released');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000);
+});
+
+test('5B Item 8 (sweep): abandoned card op_points:reserved >24h cancels Stripe PI and releases points; paid/processing/recent/cancel-fail left untouched', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const twentyFiveHoursAgo = new Date(now.getTime() - 25 * 60 * 60 * 1000).toISOString();
+  const twelveHoursAgo = new Date(now.getTime() - 12 * 60 * 60 * 1000).toISOString();
+
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: 'og-5b-8', guest_email: 'u8@example.invalid', points_balance: 5000, referral_code: 'REF5B8' }],
+      ovr_bookings: [
+        { booking_ref: 'OVR-BK-8-ABAND', oilgate_user_id: 'og-5b-8', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-12', nights: 2, guests: 2, guest_name: 'A', guest_email: 'a8@example.invalid', nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, total_cents: 39000, points_redeemed: 2000, payment_status: 'pending_payment', stripe_payment_intent_id: 'pi_8_aband' },
+        { booking_ref: 'OVR-BK-8-PAID', oilgate_user_id: 'og-5b-8', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-12', nights: 2, guests: 2, guest_name: 'P', guest_email: 'p8@example.invalid', nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, total_cents: 39000, points_redeemed: 2000, payment_status: 'pending_payment', stripe_payment_intent_id: 'pi_8_paid' },
+        { booking_ref: 'OVR-BK-8-PROC', oilgate_user_id: 'og-5b-8', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-12', nights: 2, guests: 2, guest_name: 'Pr', guest_email: 'pr8@example.invalid', nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, total_cents: 39000, points_redeemed: 2000, payment_status: 'pending_payment', stripe_payment_intent_id: 'pi_8_proc' },
+        { booking_ref: 'OVR-BK-8-CFAIL', oilgate_user_id: 'og-5b-8', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-12', nights: 2, guests: 2, guest_name: 'Cf', guest_email: 'cf8@example.invalid', nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, total_cents: 39000, points_redeemed: 2000, payment_status: 'pending_payment', stripe_payment_intent_id: 'pi_8_cfail' },
+        { booking_ref: 'OVR-BK-8-FRESH', oilgate_user_id: 'og-5b-8', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-12', nights: 2, guests: 2, guest_name: 'Fr', guest_email: 'fr8@example.invalid', nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, total_cents: 39000, points_redeemed: 2000, payment_status: 'pending_payment', stripe_payment_intent_id: 'pi_8_fresh' }
+      ],
+      ovr_security_deposits: [
+        { id: 'dep-8-aband', deposit_ref: 'OVR-DEP-8-ABAND', booking_ref: 'OVR-BK-8-ABAND', property_id: '603326', guest_name: 'A', guest_email: 'a8@example.invalid', deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_8_aband' }
+      ],
+      ovr_payment_events: [
+        { stripe_event_id: 'op:points:OVR-BK-8-ABAND', event_type: 'op_points:reserved', payment_intent_id: 'pi_8_aband', charge_id: 'ogid:og-5b-8', received_at: twentyFiveHoursAgo, payload_summary: { provider: 'stripe', booking_ref: 'OVR-BK-8-ABAND', oilgate_user_id: 'og-5b-8', points_redeemed: 2000, balance_done: true, started_at: twentyFiveHoursAgo } },
+        { stripe_event_id: 'op:points:OVR-BK-8-PAID', event_type: 'op_points:reserved', payment_intent_id: 'pi_8_paid', charge_id: 'ogid:og-5b-8', received_at: twentyFiveHoursAgo, payload_summary: { provider: 'stripe', booking_ref: 'OVR-BK-8-PAID', oilgate_user_id: 'og-5b-8', points_redeemed: 2000, balance_done: true, started_at: twentyFiveHoursAgo } },
+        { stripe_event_id: 'op:points:OVR-BK-8-PROC', event_type: 'op_points:reserved', payment_intent_id: 'pi_8_proc', charge_id: 'ogid:og-5b-8', received_at: twentyFiveHoursAgo, payload_summary: { provider: 'stripe', booking_ref: 'OVR-BK-8-PROC', oilgate_user_id: 'og-5b-8', points_redeemed: 2000, balance_done: true, started_at: twentyFiveHoursAgo } },
+        { stripe_event_id: 'op:points:OVR-BK-8-CFAIL', event_type: 'op_points:reserved', payment_intent_id: 'pi_8_cfail', charge_id: 'ogid:og-5b-8', received_at: twentyFiveHoursAgo, payload_summary: { provider: 'stripe', booking_ref: 'OVR-BK-8-CFAIL', oilgate_user_id: 'og-5b-8', points_redeemed: 2000, balance_done: true, started_at: twentyFiveHoursAgo } },
+        { stripe_event_id: 'op:points:OVR-BK-8-FRESH', event_type: 'op_points:reserved', payment_intent_id: 'pi_8_fresh', charge_id: 'ogid:og-5b-8', received_at: twelveHoursAgo, payload_summary: { provider: 'stripe', booking_ref: 'OVR-BK-8-FRESH', oilgate_user_id: 'og-5b-8', points_redeemed: 2000, balance_done: true, started_at: twelveHoursAgo } }
+      ]
+    }
+  });
+  const canceledPis = [];
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.endsWith('/v1/payment_intents/pi_8_aband/cancel') && init?.method === 'POST') {
+      canceledPis.push('pi_8_aband');
+      return new Response(JSON.stringify({ id: 'pi_8_aband', status: 'canceled' }), { status: 200 });
+    }
+    if (u.endsWith('/v1/payment_intents/pi_8_cfail/cancel') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ error: { code: 'payment_intent_unexpected_state' } }), { status: 409 });
+    }
+    if (u.endsWith('/v1/payment_intents/pi_8_aband')) return new Response(JSON.stringify({ id: 'pi_8_aband', status: 'requires_payment_method' }), { status: 200 });
+    if (u.endsWith('/v1/payment_intents/pi_8_paid')) return new Response(JSON.stringify({ id: 'pi_8_paid', status: 'succeeded' }), { status: 200 });
+    if (u.endsWith('/v1/payment_intents/pi_8_proc')) return new Response(JSON.stringify({ id: 'pi_8_proc', status: 'processing' }), { status: 200 });
+    if (u.endsWith('/v1/payment_intents/pi_8_cfail')) return new Response(JSON.stringify({ id: 'pi_8_cfail', status: 'requires_payment_method' }), { status: 200 });
+    if (u.includes('pi_8_fresh')) throw new Error('fresh PI must not be checked');
+    return new Response('{}', { status: 200 });
+  };
+
+  const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r.status, 200);
+  assert.deepEqual(canceledPis, ['pi_8_aband']);
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-8-ABAND').payment_status, 'canceled');
+  assert.equal(db.tables.ovr_security_deposits.find((d) => d.id === 'dep-8-aband').deposit_status, 'failed');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-ABAND')?.event_type, 'op_points:released');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 7000);
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-PAID')?.event_type, 'op_points:reserved');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-PROC')?.event_type, 'op_points:reserved');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-CFAIL')?.event_type, 'op_points:reserved');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-8-FRESH')?.event_type, 'op_points:reserved');
+});
