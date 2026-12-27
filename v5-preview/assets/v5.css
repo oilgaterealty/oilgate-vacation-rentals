@@ -77,6 +77,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   display: inline-flex;
   align-items: center;
   justify-self: start;
+  min-height: 44px;
   background: rgba(255, 255, 255, 0.96);
   border-radius: 10px;
   padding: 8px 14px;
@@ -132,6 +133,10 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   flex: 0 0 auto;
 }
 .top ul a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
   color: #ffffff;
   text-decoration: none;
   font-size: 14px;
@@ -1048,7 +1053,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .faq { margin-top: 14px; }
 .faq details {
   border-bottom: 1px solid var(--line);
-  padding: 14px 2px;
+  padding: 0 2px;
 }
 .faq details:last-child { border-bottom: 0; }
 .faq summary {
@@ -1056,8 +1061,11 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   color: var(--navy);
   list-style: none;
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-height: 44px;
+  padding: 14px 0;
   cursor: pointer;
 }
 .faq summary::-webkit-details-marker { display: none; }
@@ -1070,7 +1078,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 }
 .faq details[open] summary::after { content: "–"; }
 .faq p {
-  margin: 8px 0 0;
+  margin: 0 0 14px;
   color: #2c3540;
   font-size: 15px;
 }
@@ -1499,14 +1507,23 @@ footer.site-footer p {
   font-size: 14.5px;
   color: rgba(255, 255, 255, 0.92);
 }
+footer.site-footer .wrap p:has(> a) {
+  margin-bottom: 0;
+}
+footer.site-footer .wrap p > a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 0;
+}
 .social {
   display: flex;
   gap: 10px;
   margin-top: 12px;
 }
 .social a {
-  width: 34px;
-  height: 34px;
+  width: 44px;
+  height: 44px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.14);
   border: 1px solid rgba(255, 255, 255, 0.28);
@@ -1592,7 +1609,7 @@ footer.site-footer p {
     gap: 8px 10px;
     padding: 10px 14px;
   }
-  .plate { padding: 5px 8px; }
+  .plate { padding: 5px 8px; min-height: 44px; }
   .plate img { height: clamp(26px, 7.5vw, 34px); }
   .top-location {
     justify-self: end;
@@ -1623,7 +1640,7 @@ footer.site-footer p {
   .top ul::-webkit-scrollbar { display: none; }
   .top li { gap: 6px; flex: 0 0 auto; }
   .top li + li::before { width: 4px; height: 4px; }
-  .top ul a { font-size: 12.5px; letter-spacing: 0.02em; }
+  .top ul a { font-size: 12.5px; letter-spacing: 0.02em; min-height: 44px; padding: 0 3px; }
 
   /* MOBILE HERO FIX FROM V4 — ensures Akron building & flowers clearly show */
   .hero {
@@ -1719,11 +1736,36 @@ footer.site-footer p {
 
 @media (max-width: 480px) {
   .top-inner { gap: 6px 8px; }
-  .plate { padding: 4px 7px; }
+  .plate { padding: 4px 7px; min-height: 44px; }
   .plate img { height: clamp(24px, 7vw, 30px); }
   .top-location {
     font-size: clamp(15px, 4.2vw, 18px);
     letter-spacing: 0.08em;
+  }
+}
+
+@media (min-width: 769px) {
+  :root {
+    --glass-light-bg: rgba(252, 250, 246, 0.88);
+  }
+  .glass-book {
+    background: rgba(1, 28, 54, 0.84);
+  }
+  .slogan-chip {
+    background: rgba(1, 29, 58, 0.84);
+  }
+  .promise-square {
+    background: rgba(1, 35, 66, 0.88);
+  }
+  .squared-frame {
+    background: rgba(252, 250, 246, 0.88);
+  }
+  .compare-panel {
+    background: rgba(252, 250, 246, 0.88);
+  }
+  .promise-exception {
+    font-size: 12px;
+    color: #ffffff;
   }
 }
 

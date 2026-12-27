@@ -7,7 +7,13 @@ import os from 'node:os';
 import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { calculateStayQuote } from '../payments/payments-core.js';
+import {
+  calculateStayQuote,
+  PROPERTIES as CORE_PROPERTIES,
+  DEFAULT_TAX_RATE,
+  resolveNightlyRateCents,
+  parseCheckoutUrlMode,
+} from '../payments/payments-core.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2143,6 +2149,201 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     }
   });
 
+  test('Pepper on oilgate-at-parkgate.html: property routing, 6-guest cap, tiered deposit, focus trap/restore, 720px resize clamp & 44px touch targets', async () => {
+    const page = await openIsolatedPage(cdp, localOrigin, VIEWPORTS[1], networkAudit);
+    const parkgateUrl = `${localOrigin}/oilgate-at-parkgate.html`;
+
+    try {
+      // Seed stale Oakdale Unit 1 stay in sessionStorage on same origin before loading Parkgate
+      await page.navigate(`${localOrigin}/unit-1-at-oilgate-at-oakdale.html`);
+      await page.evaluate(`(() => {
+        sessionStorage.setItem('ovr-pepper-stay-v5', JSON.stringify({
+          checkin: '2026-12-25',
+          checkout: '2026-12-27',
+          nights: 2,
+          guests: 2,
+          unitId: '603326',
+          unitSlug: 'unit-1-at-oilgate-at-oakdale',
+        }));
+      })()`);
+
+      await page.navigate(parkgateUrl);
+      await page.waitForCondition(`Boolean(document.querySelector('.pepper-fab'))`, {
+        description: 'Pepper launcher initialization on oilgate-at-parkgate.html',
+      });
+
+      // 1. Stale unitId from Unit 1 must be cleared on Parkgate load
+      const clearedStay = await page.evaluate(`JSON.parse(sessionStorage.getItem('ovr-pepper-stay-v5') || 'null')`);
+      assert.equal(clearedStay?.unitId ?? null, null, 'Stale unitId from another property page must be cleared');
+
+      // 2. Open Pepper drawer and verify 44px touch targets (including safety popover close button)
+      await page.evaluate(`document.querySelector('.pepper-fab').click()`);
+      await page.waitForCondition(`!document.querySelector('#pepper-drawer').hidden`, {
+        description: 'Pepper drawer open',
+      });
+
+      const touchTargets = await page.evaluate(`(() => {
+        const measure = (sel) => {
+          const r = document.querySelector(sel).getBoundingClientRect();
+          return { width: Math.round(r.width), height: Math.round(r.height) };
+        };
+        const closeRect = measure('.pepper-close');
+        const bookRect = measure('.pepper-book');
+        const safetyBtnRect = measure('.pepper-safety-btn');
+        document.querySelector('.pepper-safety-btn').click();
+        const safetyCloseRect = measure('.pepper-safety-close');
+        return { closeRect, bookRect, safetyBtnRect, safetyCloseRect };
+      })()`);
+
+      for (const [name, rect] of Object.entries(touchTargets)) {
+        assert.ok(rect.width >= 44, `${name} width (${rect.width}px) must be >= 44px`);
+        assert.ok(rect.height >= 44, `${name} height (${rect.height}px) must be >= 44px`);
+      }
+
+      // 3. Safety popover focus move, Tab containment, and Escape focus restoration to .pepper-safety-btn
+      const safetyFocus = await page.evaluate(`(() => {
+        const pop = document.querySelector('#pepper-safety-popover');
+        const closeEl = document.querySelector('.pepper-safety-close');
+        const btnEl = document.querySelector('.pepper-safety-btn');
+        const focusedCloseOnOpen = document.activeElement === closeEl;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        const stayedInsideOnTab = pop.contains(document.activeElement);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        const closedOnEscape = pop.hidden;
+        const restoredToBtn = document.activeElement === btnEl;
+        return { focusedCloseOnOpen, stayedInsideOnTab, closedOnEscape, restoredToBtn };
+      })()`);
+
+      assert.equal(safetyFocus.focusedCloseOnOpen, true, 'Opening safety popover must focus .pepper-safety-close');
+      assert.equal(safetyFocus.stayedInsideOnTab, true, 'Tab must stay trapped inside #pepper-safety-popover');
+      assert.equal(safetyFocus.closedOnEscape, true, 'Escape must close #pepper-safety-popover');
+      assert.equal(safetyFocus.restoredToBtn, true, 'Closing safety popover must restore focus to .pepper-safety-btn');
+
+      // 4. Drawer Tab containment (wrap last -> first and first -> last)
+      const drawerTabTrap = await page.evaluate(`(() => {
+        const clearBtn = document.querySelector('.pepper-clear');
+        const safetyBtn = document.querySelector('.pepper-safety-btn');
+        safetyBtn.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        const wrappedForward = document.activeElement === clearBtn;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+        const wrappedBackward = document.activeElement === safetyBtn;
+        return { wrappedForward, wrappedBackward };
+      })()`);
+      assert.equal(drawerTabTrap.wrappedForward, true, 'Tab on last drawer control must wrap to first control');
+      assert.equal(drawerTabTrap.wrappedBackward, true, 'Shift+Tab on first drawer control must wrap to last control');
+
+      // 5. Ask Pepper to book next weekend for 2 nights -> preserves Parkgate and states 6-guest max
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'Book next weekend for 2 nights';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-reserve-cta').length >= 1`, {
+        description: 'Pepper stay reply CTA for Parkgate',
+      });
+      const parkgateReply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        const last = msgs[msgs.length - 1];
+        const cta = last?.querySelector('.pepper-reserve-cta');
+        return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
+      })()`);
+      assert.ok(parkgateReply.href.includes('unit=oilgate-at-parkgate'), `Parkgate CTA must include unit=oilgate-at-parkgate, got: ${parkgateReply.href}`);
+      assert.ok(parkgateReply.text.includes('Parkgate (up to 6 guests)'), `Parkgate reply must state 6-guest max, got: ${parkgateReply.text}`);
+      assert.equal(/\(up to [57] guests\)/i.test(parkgateReply.text), false, 'Reply must not contain 5-guest or 7-guest limits');
+
+      // 6. Ask Pepper for 7 guests at Oakdale Unit 2 -> caps guests at 6 and normalizes copy
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'Book next weekend for 7 guests at Oakdale Unit 2';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-reserve-cta').length >= 2`, {
+        description: 'Pepper stay reply CTA for Unit 2 guest cap',
+      });
+      const u2Reply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        const last = msgs[msgs.length - 1];
+        const cta = last?.querySelector('.pepper-reserve-cta');
+        return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
+      })()`);
+      assert.ok(u2Reply.href.includes('unit=unit-2-at-oilgate-at-oakdale'), `Unit 2 CTA must target unit-2, got: ${u2Reply.href}`);
+      assert.ok(u2Reply.href.includes('guests=6'), `Unit 2 CTA must cap guests at 6, got: ${u2Reply.href}`);
+      assert.ok(u2Reply.text.includes('Oakdale Unit 2 (up to 6 guests)'), `Unit 2 reply must normalize to 6 guests, got: ${u2Reply.text}`);
+
+      // 7. Ask Pepper about security deposits -> returns tiered refundable schedule without SAFE fallback
+      const countBeforeDeposit = await page.evaluate(`document.querySelectorAll('.pepper-msg--assistant').length`);
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'How does the security deposit work?';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-msg--assistant').length > ${countBeforeDeposit}`, {
+        description: 'Pepper deposit policy reply',
+      });
+      const depositReply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        return msgs[msgs.length - 1]?.querySelector('.pepper-msg-text')?.textContent || '';
+      })()`);
+      assert.ok(depositReply.includes('$100') && depositReply.includes('$500') && depositReply.includes('$1,000'), `Deposit reply must include all 3 tiers, got: ${depositReply}`);
+      assert.equal(depositReply.includes('We never share personal phone numbers'), false, 'Deposit reply must not trigger SAFE fallback');
+
+      // 8. Resize to 720px clears inline drawer dimensions
+      await page.evaluate(`(() => {
+        const d = document.querySelector('#pepper-drawer');
+        d.style.width = '500px';
+        d.style.height = '500px';
+      })()`);
+      await page.send('Emulation.setDeviceMetricsOverride', {
+        width: 720,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await page.waitForCondition(`(() => {
+        const d = document.querySelector('#pepper-drawer');
+        return d.style.width === '' && d.style.height === '';
+      })()`, {
+        description: 'clampDrawerOnResize clearing inline dimensions at 720px',
+      });
+      await page.send('Emulation.setDeviceMetricsOverride', {
+        width: VIEWPORTS[1].width,
+        height: VIEWPORTS[1].height,
+        deviceScaleFactor: VIEWPORTS[1].deviceScaleFactor,
+        mobile: VIEWPORTS[1].mobile,
+      });
+
+      // 9. Escape closes drawer and restores focus to .pepper-fab
+      const drawerEscape = await page.evaluate(`(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        return {
+          hidden: document.querySelector('#pepper-drawer').hidden,
+          focusedFab: document.activeElement === document.querySelector('.pepper-fab'),
+        };
+      })()`);
+      assert.equal(drawerEscape.hidden, true, 'Escape must close #pepper-drawer');
+      assert.equal(drawerEscape.focusedFab, true, 'Closing #pepper-drawer via Escape must restore focus to .pepper-fab');
+
+      // 10. Clicking .pepper-book closes drawer, stays on Parkgate, and focuses on-page #availability check-in
+      await page.evaluate(`document.querySelector('.pepper-fab').click()`);
+      await page.waitForCondition(`!document.querySelector('#pepper-drawer').hidden`, {
+        description: 'Pepper drawer re-opened',
+      });
+      await page.evaluate(`document.querySelector('.pepper-book').click()`);
+      await page.waitForCondition(`document.activeElement === document.querySelector('#availability input[name="arrival"]')`, {
+        description: '.pepper-book focuses on-page #availability arrival input',
+      });
+      const afterBookClick = await page.evaluate(`({
+        pathname: location.pathname,
+        drawerHidden: document.querySelector('#pepper-drawer').hidden,
+      })`);
+      assert.equal(afterBookClick.pathname, '/oilgate-at-parkgate.html', 'Clicking .pepper-book on a property page must not navigate away to /');
+      assert.equal(afterBookClick.drawerHidden, true, 'Clicking .pepper-book must close #pepper-drawer');
+    } finally {
+      await page.close();
+    }
+  });
+
   test('CDP Fetch blocker prevented all external network requests and zero local 404 responses occurred', () => {
     assert.deepEqual(
       networkAudit.externalResponsesBypassed,
@@ -2598,4 +2799,777 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
     'Mobile media query must set .promise-exception to 12px solid #ffffff'
   );
 
+});
+
+test('10. Editable HTML pages use production og:image, canonical/noindex metadata, and valid VacationRental JSON-LD', () => {
+  const PRODUCTION_ORIGIN = 'https://vacationrentals.oilgaterealty.com';
+  const editablePages = [
+    {
+      file: 'unit-1-at-oilgate-at-oakdale.html',
+      name: 'Oakdale / Unit 1',
+      imagePath: 'v4-preview/photos/u1/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: 'unit-2-at-oilgate-at-oakdale.html',
+      name: 'Oakdale / Unit 2',
+      imagePath: 'v4-preview/photos/u2/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: 'oilgate-at-parkgate.html',
+      name: 'Oilgate at Parkgate',
+      imagePath: 'v4-preview/photos/pg/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: '404.html',
+      name: null,
+      imagePath: 'v5-preview/img/experience-oakdale-exterior.webp',
+      isProperty: false,
+    },
+  ];
+
+  for (const page of editablePages) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+    assert.ok(headMatch, `${page.file} must have a <head> block`);
+    const head = headMatch[1];
+
+    // Reject legacy GitHub Pages domain anywhere in the editable page
+    assert.equal(
+      html.includes('oilgaterealty.github.io'),
+      false,
+      `${page.file} must not reference oilgaterealty.github.io`
+    );
+
+    // Verify og:image uses custom production domain and points to an existing local asset
+    const ogImageMatch = head.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+    assert.ok(ogImageMatch, `${page.file} must declare og:image`);
+    const expectedImageUrl = `${PRODUCTION_ORIGIN}/${page.imagePath}`;
+    assert.equal(
+      ogImageMatch[1],
+      expectedImageUrl,
+      `${page.file} og:image must point to ${expectedImageUrl}`
+    );
+    assert.equal(
+      fs.existsSync(path.join(ROOT, page.imagePath)),
+      true,
+      `${page.file} og:image asset ${page.imagePath} must exist in repository`
+    );
+
+    if (page.isProperty) {
+      const expectedCanonical = `${PRODUCTION_ORIGIN}/${page.file}`;
+      const canonicalMatch = head.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i);
+      assert.ok(canonicalMatch, `${page.file} must declare a canonical link`);
+      assert.equal(
+        canonicalMatch[1],
+        expectedCanonical,
+        `${page.file} canonical link must self-reference ${expectedCanonical}`
+      );
+
+      // Parse and validate VacationRental JSON-LD structured data
+      const ldMatches = [...head.matchAll(/<script\s+type="application\/ld\+json">([\s\S]*?)<\/script>/gi)];
+      assert.equal(ldMatches.length, 1, `${page.file} must contain exactly one JSON-LD script block`);
+      const ld = JSON.parse(ldMatches[0][1]);
+      assert.equal(ld['@context'], 'https://schema.org');
+      assert.equal(ld['@type'], 'VacationRental');
+      assert.equal(ld.name, page.name);
+      assert.ok(typeof ld.description === 'string' && ld.description.includes(page.name));
+      assert.equal(ld.url, expectedCanonical);
+      assert.equal(ld.image, expectedImageUrl);
+      assert.deepEqual(ld.address, {
+        '@type': 'PostalAddress',
+        addressLocality: 'Akron',
+        addressRegion: 'OH',
+        addressCountry: 'US',
+      });
+      assert.equal(ld.email, 'oilgaterealty@gmail.com');
+      assert.equal(ld.checkinTime, '15:00');
+      assert.equal(ld.checkoutTime, '11:00');
+      assert.equal(ld.petsAllowed, false);
+      assert.equal(ld.numberOfRooms, 3);
+      assert.equal(ld.numberOfBathroomsTotal, 1);
+      assert.deepEqual(ld.occupancy, {
+        '@type': 'QuantitativeValue',
+        maxValue: 6,
+      });
+    } else {
+      assert.match(
+        head,
+        /<meta\s+name="robots"\s+content="noindex"\s*\/?>/i,
+        '404.html must declare <meta name="robots" content="noindex">'
+      );
+      assert.equal(
+        /<link\s+rel="canonical"/i.test(head),
+        false,
+        '404.html must not declare a canonical link'
+      );
+    }
+  }
+});
+
+test('10. Shared mobile tap targets in v5.css meet 44px touch height and 404.html loads Oilgate ID assets', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+  const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
+
+  // .plate keeps at least 44px height in base, <=768px, and <=480px rules
+  assert.match(
+    v5css,
+    /\.plate\s*\{[^}]*min-height:\s*44px/,
+    'Base .plate rule must declare min-height: 44px'
+  );
+
+  // .top ul a meets 44px touch height in base rule
+  assert.match(
+    v5css,
+    /\.top\s+ul\s+a\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*min-height:\s*44px/s,
+    'Base .top ul a rule must use inline-flex with min-height: 44px'
+  );
+
+  // Mobile media queries preserve 44px tap height for .plate and .top ul a
+  const mobile768Start = v5css.indexOf('@media (max-width: 768px)');
+  const mobile480Start = v5css.indexOf('@media (max-width: 480px)', mobile768Start);
+  const reducedMotionStart = v5css.indexOf('@media (prefers-reduced-motion: reduce)', mobile480Start);
+  assert.ok(mobile768Start !== -1 && mobile480Start !== -1 && reducedMotionStart !== -1);
+
+  const mobile768Block = v5css.slice(mobile768Start, mobile480Start);
+  const mobile480Block = v5css.slice(mobile480Start, reducedMotionStart);
+
+  assert.match(
+    mobile768Block,
+    /\.plate\s*\{[^}]*min-height:\s*44px/,
+    '@media (max-width: 768px) .plate must keep min-height: 44px'
+  );
+  assert.match(
+    mobile768Block,
+    /\.top\s+ul\s+a\s*\{[^}]*min-height:\s*44px/,
+    '@media (max-width: 768px) .top ul a must keep min-height: 44px'
+  );
+  assert.match(
+    mobile480Block,
+    /\.plate\s*\{[^}]*min-height:\s*44px/,
+    '@media (max-width: 480px) .plate must keep min-height: 44px'
+  );
+
+  // .faq moves vertical row padding from .faq details onto .faq summary
+  assert.match(
+    v5css,
+    /\.faq\s+details\s*\{[^}]*padding:\s*0\s+2px/,
+    '.faq details must remove vertical padding so .faq summary owns the tap area'
+  );
+  assert.match(
+    v5css,
+    /\.faq\s+summary\s*\{[^}]*min-height:\s*44px[^}]*padding:\s*14px\s+0/s,
+    '.faq summary must own the 14px vertical padding and min-height: 44px'
+  );
+
+  // .social a is enlarged to 44x44px while keeping 16x16px SVG icon centered
+  assert.match(
+    v5css,
+    /\.social\s+a\s*\{[^}]*width:\s*44px[^}]*height:\s*44px[^}]*display:\s*grid[^}]*place-items:\s*center/s,
+    '.social a must be 44x44px with grid centering'
+  );
+  assert.match(
+    v5css,
+    /\.social\s+svg\s*\{[^}]*width:\s*16px[^}]*height:\s*16px/,
+    '.social svg must remain 16x16px'
+  );
+
+  // Stacked footer links reach 44px height while .footer-credits a remains readable inline
+  assert.match(
+    v5css,
+    /footer\.site-footer\s+\.wrap\s+p\s*>\s*a\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*min-height:\s*44px/s,
+    'Stacked footer links (footer.site-footer .wrap p > a) must enforce min-height: 44px'
+  );
+  const creditsLinkRule = v5css.match(/\.footer-credits\s+a\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(creditsLinkRule.length > 0, '.footer-credits a rule must remain defined');
+  assert.equal(creditsLinkRule.includes('display: block'), false, '.footer-credits a must remain inline and readable');
+
+  // 404.html loads root-relative Oilgate ID CSS and JS assets matching index.html version
+  assert.ok(
+    html404.includes('<link rel="stylesheet" href="/v5-preview/assets/og-account.css?v=20261218acct1">'),
+    '404.html must load root-relative /v5-preview/assets/og-account.css?v=20261218acct1'
+  );
+  assert.ok(
+    html404.includes('<script type="module" src="/v5-preview/assets/og-account.js?v=20261218acct1"></script>'),
+    '404.html must load root-relative /v5-preview/assets/og-account.js?v=20261218acct1'
+  );
+});
+
+test('10. v5.css defines desktop contrast scrims and accessible .promise-exception inside @media (min-width: 769px)', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const desktopStart = v5css.indexOf('@media (min-width: 769px)');
+  assert.ok(desktopStart !== -1, 'v5.css must define @media (min-width: 769px)');
+  const reducedMotionStart = v5css.indexOf('@media (prefers-reduced-motion: reduce)', desktopStart);
+  const desktopBlock = reducedMotionStart !== -1 ? v5css.slice(desktopStart, reducedMotionStart) : v5css.slice(desktopStart);
+
+  assert.match(
+    desktopBlock,
+    /:root\s*\{[^}]*--glass-light-bg:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Desktop media query must raise --glass-light-bg to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.glass-book\s*\{[^}]*background:\s*rgba\(1,\s*28,\s*54,\s*0\.84\)/,
+    'Desktop media query must raise .glass-book background to rgba(1, 28, 54, 0.84)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.slogan-chip\s*\{[^}]*background:\s*rgba\(1,\s*29,\s*58,\s*0\.84\)/,
+    'Desktop media query must raise .slogan-chip background to rgba(1, 29, 58, 0.84)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.promise-square\s*\{[^}]*background:\s*rgba\(1,\s*35,\s*66,\s*0\.88\)/,
+    'Desktop media query must raise .promise-square background to rgba(1, 35, 66, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.squared-frame\s*\{[^}]*background:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Desktop media query must raise .squared-frame background to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.compare-panel\s*\{[^}]*background:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Desktop media query must raise .compare-panel background to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.promise-exception\s*\{[^}]*font-size:\s*12px[^}]*color:\s*#ffffff/,
+    'Desktop media query must set .promise-exception to 12px solid #ffffff'
+  );
+});
+
+test('11. Pepper policies, 6-guest availability fallback, 720px resize clamp, and 44px touch targets hold in unit checks', async () => {
+  const core = await import('../v5-preview/assets/pepper-core.js');
+  const knowledge = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-knowledge.json'), 'utf8')
+  );
+  const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pcss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+
+  // Deposit policy: tiered refundable schedule, no bare "refund", no "48 hours", passes safeReply & answer()
+  const depositCopy = knowledge.common.deposit;
+  assert.ok(depositCopy.includes('$100') && depositCopy.includes('$500') && depositCopy.includes('$1,000'), 'pepper-knowledge.json deposit must include $100, $500, and $1,000 tiers');
+  assert.equal(/\brefund\b/i.test(depositCopy), false, 'deposit copy must avoid bare word "refund"');
+  assert.equal(/48\s*hours/i.test(depositCopy), false, 'deposit copy must avoid "48 hours"');
+  assert.equal(core.safeReply(depositCopy), depositCopy, 'safeReply must allow verified deposit tier schedule');
+
+  for (const propId of ['603326', '603323', '728474', 'all']) {
+    const depReply = core.answer(knowledge, propId, 'deposit', null, 'How does the security deposit work?');
+    assert.notEqual(depReply, core.SAFE, `deposit answer for ${propId} must not fall back to SAFE`);
+    assert.ok(depReply.includes('$100') && depReply.includes('$500') && depReply.includes('$1,000'));
+  }
+  // safeReply still blocks unverified dollar amounts in non-deposit messages
+  assert.equal(core.safeReply('Special rate $100 tonight', []), core.SAFE);
+
+  // Availability fallback states 6-guest maximum for all three homes
+  const availReply = core.answer(knowledge, '728474', 'availability', null, 'Are you open next weekend?');
+  assert.ok(availReply.includes('Oakdale Unit 1 (up to 6 guests)'), 'availability fallback must state 6 guests for Oakdale Unit 1');
+  assert.ok(availReply.includes('Oakdale Unit 2 (up to 6 guests)'), 'availability fallback must state 6 guests for Oakdale Unit 2');
+  assert.ok(availReply.includes('Parkgate (up to 6 guests)'), 'availability fallback must state 6 guests for Parkgate');
+  assert.equal(/\(up to [57] guests\)/i.test(availReply), false, 'availability fallback must not state 5 or 7 guests');
+
+  // pepper.js resize clamp aligns to 720px and preserves guarded strings
+  assert.ok(pjs.includes('window.innerWidth <= 720'), 'clampDrawerOnResize must align to <= 720px');
+  assert.ok(pjs.includes("getBookingBasePath = () => '/'"), 'pepper.js must preserve getBookingBasePath = () => "/"');
+  assert.ok(pjs.includes('class="pepper-book" href="/#availability"'), 'pepper.js must preserve .pepper-book href="/#availability"');
+
+  // pepper.css enforces >= 44px touch targets
+  for (const sel of ['.pepper-close', '.pepper-book', '.pepper-safety-btn', '.pepper-safety-close']) {
+    const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-width:\\s*44px[^}]*min-height:\\s*44px`, 's');
+    assert.match(pcss, re, `${sel} must declare min-width: 44px and min-height: 44px in pepper.css`);
+  }
+});
+
+test('10. v5.js preserves baked placeholders when a property OTA quote is null/invalid and hydrates data-prop="all" from data.averages', async () => {
+  const mockedPricesPayload = {
+    averages: {
+      direct: { averageNightly: 115.41 },
+      airbnb: { averageNightly: 120.85 },
+      vrbo: { averageNightly: 125.29 },
+      booking: { averageNightly: 130.66 },
+    },
+    properties: {
+      '603326': {
+        channels: {
+          direct: { averageNightly: 112.76 },
+          airbnb: { averageNightly: 118.71 },
+          vrbo: { averageNightly: 125.29 },
+          booking: { averageNightly: 123.71 },
+        },
+      },
+      '603323': {
+        channels: {
+          direct: { averageNightly: 116.74 },
+          airbnb: { averageNightly: 122.99 },
+          vrbo: { averageNightly: null },
+          booking: { averageNightly: 128.4 },
+        },
+      },
+      '728474': {
+        channels: {
+          direct: { averageNightly: 116.74 },
+          airbnb: { averageNightly: null },
+          vrbo: { averageNightly: null },
+          booking: { averageNightly: 139.88 },
+        },
+      },
+      '999999': {
+        channels: {
+          direct: { averageNightly: 0 },
+          airbnb: { averageNightly: -42 },
+          vrbo: { averageNightly: Number.NaN },
+        },
+      },
+    },
+  };
+
+  const priceEls = [
+    // Oakdale Unit 2 (Vrbo is null -> must keep baked '—', not $125 average)
+    createElement({ attrs: { 'data-prop': '603323', 'data-channel': 'direct' }, textContent: '$100' }),
+    createElement({ attrs: { 'data-prop': '603323', 'data-channel': 'vrbo' }, textContent: '—' }),
+    // Parkgate (Airbnb and Vrbo are null -> must keep baked '—', not $121/$125 averages)
+    createElement({ attrs: { 'data-prop': '728474', 'data-channel': 'airbnb' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '728474', 'data-channel': 'vrbo' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '728474', 'data-channel': 'booking' }, textContent: '$100' }),
+    // Invalid / non-positive unit quotes must preserve baked placeholders
+    createElement({ attrs: { 'data-prop': '999999', 'data-channel': 'direct' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '999999', 'data-channel': 'airbnb' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': '999999', 'data-channel': 'vrbo' }, textContent: '—' }),
+    // Homepage aggregate (data-prop="all") must still hydrate from data.averages
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'direct' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'airbnb' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'vrbo' }, textContent: '—' }),
+    createElement({ attrs: { 'data-prop': 'all', 'data-channel': 'booking' }, textContent: '—' }),
+  ];
+
+  const priceRoot = createElement({ attrs: { 'data-prices-url': 'data/prices.json' } });
+  priceRoot.querySelectorAll = (sel) => (sel === '[data-price-val]' ? priceEls : []);
+
+  const fetchedUrls = [];
+  const location = {
+    origin: 'https://vacationrentals.oilgaterealty.com',
+    pathname: '/unit-2-at-oilgate-at-oakdale.html',
+    search: '',
+    assign: () => {},
+  };
+
+  const sandbox = {
+    window: {
+      matchMedia: () => ({ matches: true }),
+      location,
+      addEventListener: () => {},
+    },
+    document: {
+      getElementById: () => null,
+      querySelector: (sel) => (sel === '[data-prices-url]' ? priceRoot : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      body: { style: {} },
+    },
+    location,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    Promise,
+    encodeURIComponent,
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      return { ok: true, json: async () => mockedPricesPayload };
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+
+  vm.runInNewContext(V5_JS_SRC, sandbox, { filename: 'v5-preview/assets/v5.js' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.ok(fetchedUrls.includes('data/prices.json'), 'v5.js must fetch data/prices.json');
+
+  assert.equal(priceEls[0].textContent, '$117', 'Unit 2 direct should hydrate from property quote');
+  assert.equal(priceEls[1].textContent, '—', 'Unit 2 Vrbo null quote must preserve baked "—" placeholder');
+  assert.equal(priceEls[2].textContent, '—', 'Parkgate Airbnb null quote must preserve baked "—" placeholder');
+  assert.equal(priceEls[3].textContent, '—', 'Parkgate Vrbo null quote must preserve baked "—" placeholder');
+  assert.equal(priceEls[4].textContent, '$140', 'Parkgate Booking.com should hydrate from property quote');
+
+  assert.equal(priceEls[5].textContent, '—', 'Zero property quote must preserve baked placeholder');
+  assert.equal(priceEls[6].textContent, '—', 'Negative property quote must preserve baked placeholder');
+  assert.equal(priceEls[7].textContent, '—', 'NaN property quote must preserve baked placeholder');
+
+  assert.equal(priceEls[8].textContent, '$115', 'data-prop="all" direct must hydrate from data.averages');
+  assert.equal(priceEls[9].textContent, '$121', 'data-prop="all" airbnb must hydrate from data.averages');
+  assert.equal(priceEls[10].textContent, '$125', 'data-prop="all" vrbo must hydrate from data.averages');
+  assert.equal(priceEls[11].textContent, '$131', 'data-prop="all" booking must hydrate from data.averages');
+});
+
+describe('Offline checkout defect diagnostics & owner patch contract', () => {
+  const UNIVERSAL_PAYMENTS_SRC = fs.readFileSync(
+    path.join(ROOT, 'payments/universal-payments.js'),
+    'utf8'
+  );
+  const UNIVERSAL_PAYMENTS_LINES = UNIVERSAL_PAYMENTS_SRC.split(/\r?\n/);
+  const PRICES_JSON_RAW = fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8');
+  const PRICES_JSON = JSON.parse(PRICES_JSON_RAW);
+  const DIRECT_INDEX_HTML = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
+  const DIRECT_INDEX_LINES = DIRECT_INDEX_HTML.split(/\r?\n/);
+
+  test('1. renderStaySummaryBlock (L782-L801) throws ReferenceError on undefined model.guestName and crashes renderDiditCard (L838, L849, L862)', () => {
+    // Verify exact source defect locations in payments/universal-payments.js
+    const summaryStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderStaySummaryBlock(');
+    const checkinStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderCheckinGrid(');
+    assert.ok(summaryStart > -1 && checkinStart > summaryStart, 'renderStaySummaryBlock block must exist');
+    const renderStaySummaryBlockSrc = UNIVERSAL_PAYMENTS_SRC.slice(summaryStart, checkinStart).trim();
+
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[790], // 1-indexed line 791
+      /\bmodel\.guestName\b/,
+      'payments/universal-payments.js:L791 currently reads undeclared model.guestName'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[837], // 1-indexed line 838 (verified branch)
+      /renderStaySummaryBlock\(stay,/,
+      'renderDiditCard verified branch at L838 calls renderStaySummaryBlock(stay, ...)'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[848], // 1-indexed line 849 (in_review branch)
+      /renderStaySummaryBlock\(stay,/,
+      'renderDiditCard in_review branch at L849 calls renderStaySummaryBlock(stay, ...)'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[861], // 1-indexed line 862 (pending branch)
+      /renderStaySummaryBlock\(stay,/,
+      'renderDiditCard pending branch at L862 calls renderStaySummaryBlock(stay, ...)'
+    );
+
+    // formatStaySummaryData (L728-L765) also omits guestName from its returned stay object
+    const formatStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function formatStaySummaryData(');
+    const enterStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function enterConfirmedView(');
+    const formatStaySummarySrc = UNIVERSAL_PAYMENTS_SRC.slice(formatStart, enterStart);
+    assert.equal(
+      /\bguestName\b/.test(formatStaySummarySrc),
+      false,
+      'formatStaySummaryData currently omits guestName from the stay summary object'
+    );
+
+    // Offline runtime reproduction of the exact ReferenceError thrown by renderStaySummaryBlock
+    const escapeHtml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const normalizeGuestName = (raw) =>
+      String(raw || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .split(' ')
+        .map((t) => (t ? t[0].toUpperCase() + t.slice(1).toLowerCase() : ''))
+        .join(' ');
+    const formatUsd = (cents) => `$${(Number(cents || 0) / 100).toFixed(2)}`;
+
+    const sampleStay = {
+      propertyName: 'Oakdale / Unit 1',
+      streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
+      arrival: '2027-02-01',
+      departure: '2027-02-04',
+      nights: 3,
+      guests: 2,
+      totalDisplay: '$479.72',
+      depositCents: 10000,
+      hasDates: true,
+      guestName: 'alex jordan',
+    };
+
+    const buggyFn = vm.runInNewContext(
+      `(${renderStaySummaryBlockSrc})`,
+      { escapeHtml, normalizeGuestName, formatUsd }
+    );
+    assert.throws(
+      () => buggyFn(sampleStay, { showTotal: true, showStreetAddress: false }),
+      { name: 'ReferenceError', message: /model is not defined/ },
+      'Current renderStaySummaryBlock crashes with ReferenceError: model is not defined'
+    );
+
+    // Expected post-fix contract: reading stay.guestName renders cleanly for both pending & verified states
+    const patchedSrc = renderStaySummaryBlockSrc.replaceAll('model.guestName', 'stay.guestName');
+    const patchedFn = vm.runInNewContext(
+      `(${patchedSrc})`,
+      { escapeHtml, normalizeGuestName, formatUsd }
+    );
+    const pendingHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: false });
+    assert.match(pendingHtml, /<dt>Guest<\/dt><dd>Alex Jordan<\/dd>/, 'Post-fix confirmation must render normalized guest name');
+    assert.match(pendingHtml, /Oakdale \/ Unit 1/, 'Post-fix confirmation must render property name');
+    assert.match(pendingHtml, /\$479\.72/, 'Post-fix confirmation must render total paid');
+    assert.equal(
+      pendingHtml.includes('data-up-verified-address'),
+      false,
+      'Pending confirmation must not reveal street address before ID verification'
+    );
+
+    const verifiedHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: true });
+    assert.match(
+      verifiedHtml,
+      /data-up-verified-address><strong>205 Oakdale Ave, Unit 1, Akron, OH 44302<\/strong>/,
+      'Verified confirmation must include property street address'
+    );
+  });
+
+  test('2. Pricing math double-taxes tax-inclusive averageNightly from data/prices.json and holds stale fallback/base rates', () => {
+    // Verify data/prices.json freshness metadata (L3, L12)
+    assert.equal(PRICES_JSON.checkedAt, '2026-12-12T15:57:20.910Z', 'data/prices.json:L3 checkedAt');
+    assert.equal(PRICES_JSON.freshnessHours, 48, 'data/prices.json:L12 freshnessHours');
+    const auditRefMs = Date.parse('2026-12-27T00:00:00Z');
+    const snapshotAgeHours = (auditRefMs - Date.parse(PRICES_JSON.checkedAt)) / 3600000;
+    assert.ok(
+      snapshotAgeHours > PRICES_JSON.freshnessHours,
+      `data/prices.json is ${Math.round(snapshotAgeHours)}h old, exceeding ${PRICES_JSON.freshnessHours}h freshnessHours`
+    );
+
+    // Verify all three properties explicitly mark averageNightly as tax- and weekly-discount-inclusive (L52, L194, L337)
+    for (const id of ['603323', '603326', '728474']) {
+      const direct = PRICES_JSON.properties[id].channels.direct;
+      assert.match(
+        direct.method,
+        /taxes and weekly discount included/i,
+        `data/prices.json property ${id} direct.method states taxes and weekly discount are already included`
+      );
+    }
+
+    // Current defect: resolveNightlyRateCents (L294-L303) reads tax-inclusive averageNightly,
+    // and calculateStayQuote (L348-L354) multiplies by DEFAULT_TAX_RATE (0.1225) a second time.
+    const u1NightlyCents = resolveNightlyRateCents('603326', PRICES_JSON);
+    assert.equal(u1NightlyCents, 11276, 'resolveNightlyRateCents uses Unit 1 averageNightly ($112.76)');
+    assert.equal(DEFAULT_TAX_RATE, 0.1225, 'DEFAULT_TAX_RATE is 12.25%');
+
+    const u1SevenNight = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2027-02-01',
+      departure: '2027-02-08',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: false,
+    });
+    assert.equal(u1SevenNight.ok, true);
+    assert.equal(u1SevenNight.lodgingSubtotalCents, 78932, '7 * $112.76 = $789.32 (already matches sevenNightTotal $789.34)');
+    assert.equal(u1SevenNight.estimatedTaxCents, 9669, 'Current code adds $96.69 (12.25%) tax a second time');
+    assert.equal(u1SevenNight.stayTotalCents, 88601, 'Double-taxed 7-night total is $886.01 vs $789.34 sevenNightTotal');
+
+    // Expected post-fix contract: pre-tax baseRate ($125) vs tax-inclusive averageNightly ($112.76) must not be double-taxed
+    const u1Direct = PRICES_JSON.properties['603326'].channels.direct;
+    const u1SevenNightTotalCents = Math.round(u1Direct.sevenNightTotal * 100);
+    assert.equal(u1SevenNightTotalCents, 78934, 'data/prices.json:L195 Unit 1 sevenNightTotal is $789.34');
+    assert.ok(
+      u1SevenNight.stayTotalCents - u1SevenNightTotalCents > 9000,
+      'Double taxation inflates Unit 1 7-night quote by over $90'
+    );
+
+    // Stale fallback/base rates in payments/payments-core.js PROPERTIES (L109-L110, L143-L144) vs data/prices.json (L196, L339, L343)
+    assert.equal(CORE_PROPERTIES['603326'].fallbackNightlyUsd, 113.02, 'Unit 1 fallbackNightlyUsd at L109 is stale (113.02)');
+    assert.equal(u1Direct.averageNightly, 112.76, 'data/prices.json:L196 Unit 1 averageNightly is 112.76');
+    assert.notEqual(
+      CORE_PROPERTIES['603326'].fallbackNightlyUsd,
+      u1Direct.averageNightly,
+      'Unit 1 fallbackNightlyUsd drifts from data/prices.json averageNightly'
+    );
+
+    const pgDirect = PRICES_JSON.properties['728474'].channels.direct;
+    assert.equal(CORE_PROPERTIES['728474'].fallbackNightlyUsd, 117.38, 'Parkgate fallbackNightlyUsd at L143 is stale (117.38)');
+    assert.equal(pgDirect.averageNightly, 116.74, 'data/prices.json:L339 Parkgate averageNightly is 116.74');
+    assert.equal(CORE_PROPERTIES['728474'].baseNightlyUsd, 133, 'Parkgate baseNightlyUsd at L144 is stale (133)');
+    assert.equal(pgDirect.nightlyPrices[0].baseRate, 130, 'data/prices.json:L343 Parkgate baseRate is 130');
+    assert.notEqual(
+      CORE_PROPERTIES['728474'].fallbackNightlyUsd,
+      pgDirect.averageNightly,
+      'Parkgate fallbackNightlyUsd drifts from data/prices.json averageNightly'
+    );
+    assert.notEqual(
+      CORE_PROPERTIES['728474'].baseNightlyUsd,
+      pgDirect.nightlyPrices[0].baseRate,
+      'Parkgate baseNightlyUsd drifts from data/prices.json nightlyPrices[0].baseRate'
+    );
+  });
+
+  test('3. Past check-in dates are accepted by calculateStayQuote/validateGuestInputs and todayIso uses UTC instead of local time', () => {
+    // Current defect: calculateStayQuote (payments-core.js:L326-L338) accepts historical check-in dates
+    const pastQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2020-01-01',
+      departure: '2020-01-03',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(pastQuote.ok, true, 'Current calculateStayQuote accepts past dates 2020-01-01 -> 2020-01-03');
+    assert.equal(pastQuote.nights, 2);
+    assert.equal(pastQuote.totalCents, 35315, 'Current calculateStayQuote quotes $353.15 for a 2020 stay');
+    assert.equal(pastQuote.formatted.total, '$353.15');
+
+    // Current defect: form has novalidate (L513) and validateGuestInputs (L1247-L1255) never checks arrivalInput or past dates
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[512], // 1-indexed line 513
+      /<form class="up-form" data-up-form novalidate>/,
+      'universal-payments.js:L513 disables native browser date min validation with novalidate'
+    );
+    const validateFnBlock = UNIVERSAL_PAYMENTS_LINES.slice(1232, 1300).join('\n');
+    assert.match(validateFnBlock, /if \(departureInput\)/, 'validateGuestInputs checks departureInput at L1247');
+    assert.equal(
+      /\barrivalInput\b/.test(validateFnBlock),
+      false,
+      'validateGuestInputs never validates arrivalInput or rejects past check-in dates'
+    );
+
+    // Current defect: defaultDates() (L127-L135) uses local calendar date while todayIso (L992-L994) uses UTC
+    const defaultDatesBlock = UNIVERSAL_PAYMENTS_LINES.slice(126, 135).join('\n');
+    assert.match(
+      defaultDatesBlock,
+      /now\.getFullYear\(\),\s*now\.getMonth\(\),\s*now\.getDate\(\)/,
+      'defaultDates() at L127-L135 uses local date components'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[991], // 1-indexed line 992
+      /const todayIso = new Date\(\)\.toISOString\(\)\.slice\(0, 10\);/,
+      'universal-payments.js:L992 computes todayIso in UTC via toISOString()'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[992], // 1-indexed line 993
+      /if \(arrivalInput\) arrivalInput\.min = todayIso;/,
+      'universal-payments.js:L993 assigns UTC todayIso to arrivalInput.min'
+    );
+
+    // Deterministic proof of the 7 PM EST / 8 PM EDT timezone rollover mismatch
+    // 8:30 PM EST on 2026-12-26 is 01:30 UTC on 2026-12-27
+    const akronEvening = new Date('2026-12-26T20:30:00-05:00');
+    const utcTodayIso = akronEvening.toISOString().slice(0, 10);
+    const akronLocalIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(akronEvening);
+    assert.equal(utcTodayIso, '2026-12-27', 'UTC ISO rolls over to next day after 7 PM EST');
+    assert.equal(akronLocalIso, '2026-12-26', 'Akron local date is still 2026-12-26');
+    assert.notEqual(utcTodayIso, akronLocalIso, 'UTC todayIso breaks same-day check-in after 7 PM EST / 8 PM EDT');
+  });
+
+  test('4. Invalid URL parameters are silently coerced and clearing #up-arrival retains stale total', () => {
+    // Current defect: parseCheckoutUrlMode (payments-core.js:L559-L566) silently drops impossible dates & invalid guests with no warning metadata
+    const impossibleDate = parseCheckoutUrlMode('?checkin=2026-02-31&checkout=2026-03-05&guests=0');
+    assert.equal(impossibleDate.arrival, '', 'Impossible date 2026-02-31 is silently dropped to empty string');
+    assert.equal(impossibleDate.departure, '2026-03-05');
+    assert.equal(impossibleDate.guests, null, 'guests=0 is silently coerced to null');
+    assert.equal('warnings' in impossibleDate, false, 'parseCheckoutUrlMode returns no warnings/errors metadata');
+
+    for (const badGuests of ['-1', '7', 'abc']) {
+      const parsed = parseCheckoutUrlMode(`?guests=${badGuests}`);
+      assert.equal(parsed.guests, null, `guests=${badGuests} is silently coerced to null`);
+    }
+
+    const reversedDates = parseCheckoutUrlMode('?checkin=2027-05-10&checkout=2027-05-05');
+    assert.equal(reversedDates.arrival, '2027-05-10');
+    assert.equal(reversedDates.departure, '2027-05-05', 'Reversed dates pass through parseCheckoutUrlMode without flagging an error');
+
+    // Verify silent fallback coercion in universal-payments.js (L310-L312, L354-L359)
+    const stateInitBlock = UNIVERSAL_PAYMENTS_LINES.slice(309, 313).join('\n');
+    assert.match(stateInitBlock, /arrival:\s*urlMode\.arrival \|\|.*fallbackDates\.arrival/);
+    assert.match(stateInitBlock, /guests:\s*Number\(urlMode\.guests \|\|.*\|\| 2\)/);
+    const coerceBlock = UNIVERSAL_PAYMENTS_LINES.slice(353, 359).join('\n');
+    assert.match(coerceBlock, /state\.guests = 2;/, 'L355 silently resets invalid guests to 2');
+    assert.match(
+      coerceBlock,
+      /if \(state\.departure <= state\.arrival\)[\s\S]*state\.departure = addDaysIso\(state\.arrival, 3\);/,
+      'L357-L359 silently overwrites reversed/same-day departure with arrival + 3 days'
+    );
+
+    // Current defect: #up-arrival (L465) is not marked required and its change handler (L1837-L1853) skips clearing state.arrival
+    assert.equal(
+      /\brequired\b/.test(UNIVERSAL_PAYMENTS_LINES[464]), // 1-indexed line 465
+      false,
+      'universal-payments.js:L465 #up-arrival input omits required attribute'
+    );
+    const arrivalChangeBlock = UNIVERSAL_PAYMENTS_LINES.slice(1836, 1853).join('\n');
+    assert.match(
+      arrivalChangeBlock,
+      /if \(arrivalInput\.value\)\s*\{\s*state\.arrival = arrivalInput\.value;/,
+      'L1839-L1840 only updates state.arrival when arrivalInput.value is truthy'
+    );
+
+    // Reproduce stale $479.72 total when #up-arrival is cleared on a 3-night Unit 1 stay
+    const initialQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2027-02-01',
+      departure: '2027-02-04',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(initialQuote.ok, true);
+    assert.equal(initialQuote.formatted.total, '$479.72', '3-night Unit 1 stay with deposit quotes $479.72');
+
+    // Simulating current change handler when user clears #up-arrival (value becomes '')
+    const buggyState = { arrival: '2027-02-01', departure: '2027-02-04' };
+    const clearedValue = '';
+    if (clearedValue) buggyState.arrival = clearedValue;
+    const staleQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: buggyState.arrival,
+      departure: buggyState.departure,
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(staleQuote.ok, true, 'Current handler keeps previous state.arrival and re-quotes stale total');
+    assert.equal(staleQuote.formatted.total, '$479.72', 'Stale total remains $479.72 after clearing #up-arrival');
+
+    // Expected post-fix contract: clearing #up-arrival sets state.arrival = '' and invalidates the quote
+    const postFixQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: clearedValue,
+      departure: '2027-02-04',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(postFixQuote.ok, false, 'Post-fix cleared #up-arrival must invalidate the stay quote');
+    assert.match(postFixQuote.error, /valid check-in and check-out dates/i);
+  });
+
+  test('5. direct/index.html renders mojibake question marks (L6, L22) instead of an ellipsis', () => {
+    const titleLine = DIRECT_INDEX_LINES[5]; // 1-indexed line 6
+    const bodyLine = DIRECT_INDEX_LINES[21]; // 1-indexed line 22
+
+    assert.equal(
+      titleLine,
+      '<title>Oilgate Vacation Rentals | Redirecting?</title>',
+      'direct/index.html:L6 currently renders literal "?" mojibake in <title>'
+    );
+    assert.equal(
+      bodyLine,
+      '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>?</p>',
+      'direct/index.html:L22 currently renders literal "?" mojibake in fallback <p>'
+    );
+
+    // Expected post-fix strings use Unicode ellipsis (\u2026) or &hellip;
+    assert.equal(titleLine.includes('\u2026') || titleLine.includes('&hellip;'), false);
+    assert.equal(bodyLine.includes('\u2026') || bodyLine.includes('&hellip;'), false);
+    assert.equal(
+      DIRECT_INDEX_HTML.includes('Redirecting?'),
+      true,
+      'Documents current mojibake defect pending owner-approved fix in protected direct/index.html'
+    );
+  });
 });
