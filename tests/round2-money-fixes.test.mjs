@@ -1028,7 +1028,8 @@ test('FIX 8: PayPal deposit-only links (airbnb, vrbo, booking_com, lodgify, miss
         channelSource: channel,
         lodgifyReservationId: `RES-${channel}`,
         arrival,
-        departure
+        departure,
+        expectedTotalCents: expectedDep
       })
     }), deps);
     assert.equal(createRes.status, 200);

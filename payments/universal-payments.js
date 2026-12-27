@@ -1393,7 +1393,7 @@ export async function mountUniversalCheckout({
   };
 
   const fetchStayQuote = async () => {
-    if (isDepositOnly || typeof quoteResolver === 'function') return renderQuote();
+    if (typeof quoteResolver === 'function') return renderQuote();
     const myGen = ++state.quoteRequestGen;
     state.priceChangeNotice = '';
 
@@ -1402,6 +1402,57 @@ export async function mountUniversalCheckout({
       state.quoteStatus = 'error';
       state.quoteError = state.urlParamError;
       return renderQuote();
+    }
+
+    if (isDepositOnly) {
+      if (!state.departure) {
+        state.serverQuote = null;
+        state.quoteStatus = 'error';
+        state.quoteError = 'A valid check-out date is required for security deposit links.';
+        return renderQuote();
+      }
+      if (state.arrival && state.departure <= state.arrival) {
+        state.serverQuote = null;
+        state.quoteStatus = 'error';
+        state.quoteError = 'Check-out date must be after check-in date.';
+        return renderQuote();
+      }
+      const quoteEndpoint = resolvedConfig.stayQuoteEndpoint || 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/stay-quote';
+      state.serverQuote = null;
+      state.quoteStatus = 'loading';
+      state.quoteError = '';
+      renderQuote();
+      const depQs = new URLSearchParams({
+        propertyId: String(state.propertyId),
+        departure: String(state.departure),
+        mode: 'security_deposit_only'
+      });
+      if (state.arrival) depQs.set('arrival', String(state.arrival));
+      try {
+        const doFetch = typeof quoteFetcher === 'function' ? quoteFetcher : fetch;
+        const res = await doFetch(`${quoteEndpoint}?${depQs.toString()}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' }
+        });
+        const data = await res.json().catch(() => null);
+        if (myGen !== state.quoteRequestGen) return renderQuote();
+        if (!res.ok || !data?.ok || !Number.isInteger(Number(data.depositAmountCents)) || Number(data.depositAmountCents) <= 0) {
+          state.serverQuote = null;
+          state.quoteStatus = 'error';
+          state.quoteError = data?.error || PRICE_UNAVAILABLE_MESSAGE;
+          return renderQuote();
+        }
+        state.serverQuote = data;
+        state.quoteStatus = 'ready';
+        state.quoteError = '';
+        return renderQuote();
+      } catch {
+        if (myGen !== state.quoteRequestGen) return renderQuote();
+        state.serverQuote = null;
+        state.quoteStatus = 'error';
+        state.quoteError = PRICE_UNAVAILABLE_MESSAGE;
+        return renderQuote();
+      }
     }
 
     const todayAkron = getAkronTodayIso();
@@ -1597,7 +1648,7 @@ export async function mountUniversalCheckout({
         depositAmountCents: quote.depositAmountCents,
         lodgifyReservationId: state.lodgifyReservationId,
         channelSource: state.channelSource,
-        expectedTotalCents: isDepositOnly ? null : quote.totalCents,
+        expectedTotalCents: isDepositOnly ? quote.depositAmountCents : quote.totalCents,
         expectedStayTotalCents: isDepositOnly ? null : quote.stayTotalCents
       });
 
@@ -1824,7 +1875,7 @@ export async function mountUniversalCheckout({
               channelSource: state.channelSource || 'direct',
               lodgifyReservationId: state.lodgifyReservationId || null,
               redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
-              expectedTotalCents: Number(latestQuote.totalCents || 0)
+              expectedTotalCents: isDepositOnly ? Number(latestQuote.depositAmountCents || 0) : Number(latestQuote.totalCents || 0)
             })
           });
           const orderData = await orderRes.json().catch(() => null);

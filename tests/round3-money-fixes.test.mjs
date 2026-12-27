@@ -692,3 +692,117 @@ test('Finding 16: stay-quote never serves cached 200 during Lodgify outage and s
   assert.equal(r2.status, 503, 'must NOT serve cached 200 when Lodgify is down');
   assert.equal(r2.headers.get('Cache-Control'), 'no-store');
 });
+
+// ============================================================
+// Finding 7: Deposit-only server quote, exact cents match, missing arrival, >90 nights
+// ============================================================
+
+test('Finding 7a: stay-quote serves security_deposit_only with missing arrival, 7-27 nights, and >90 nights (monthly_stay $1,000)', async () => {
+  const { handleStayQuote } = await import('../supabase/functions/stay-quote/index.ts');
+  const env = makeMarkerEnv();
+  const db = createStrictFakeSupabase();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const fetchImpl = async (url, init) => db.handleRequest(url, init);
+
+  // Missing arrival -> tier 1 ($100)
+  const rNoArr = await handleStayQuote(
+    new Request('https://fake.local/stay-quote?mode=security_deposit_only&propertyId=603326&departure=2027-02-10'),
+    { env, now, fetchImpl, bypassRateLimit: true }
+  );
+  assert.equal(rNoArr.status, 200);
+  assert.equal(rNoArr.headers.get('Cache-Control'), 'no-store');
+  const jNoArr = await rNoArr.json();
+  assert.equal(jNoArr.depositAmountCents, 10000);
+  assert.equal(jNoArr.totalCents, 10000);
+
+  // 10 nights -> weekly_stay ($500)
+  const r10 = await handleStayQuote(
+    new Request('https://fake.local/stay-quote?checkoutMode=security_deposit_only&propertyId=603326&arrival=2027-02-01&departure=2027-02-11'),
+    { env, now, fetchImpl, bypassRateLimit: true }
+  );
+  assert.equal(r10.status, 200);
+  assert.equal((await r10.json()).depositAmountCents, 50000);
+
+  // 95 nights (>90) -> monthly_stay ($1,000), NOT collapsed to 1 night ($100)
+  const r95 = await handleStayQuote(
+    new Request('https://fake.local/stay-quote?mode=security_deposit_only&propertyId=603326&arrival=2027-02-01&departure=2027-05-07'),
+    { env, now, fetchImpl, bypassRateLimit: true }
+  );
+  assert.equal(r95.status, 200);
+  const j95 = await r95.json();
+  assert.equal(j95.nights, 95);
+  assert.equal(j95.depositAmountCents, 100000);
+});
+
+test('Finding 7b: deposit-only refuses missing or 1-cent-off expectedTotalCents on card and PayPal, and handles >90 nights explicitly', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const env = makeMarkerEnv();
+  const db = createStrictFakeSupabase();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  let stripeCreates = 0;
+  let paypalCreates = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('api.stripe.com/v1/payment_intents')) {
+      stripeCreates += 1;
+      return new Response(JSON.stringify({ id: 'pi_d7', client_secret: 'pi_d7_secret' }), { status: 200 });
+    }
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.includes('/v2/checkout/orders')) {
+      paypalCreates += 1;
+      return new Response(JSON.stringify({ id: 'PP-D7', status: 'CREATED' }), { status: 200 });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  for (const channelSource of ['airbnb', 'vrbo', 'booking_com', 'lodgify']) {
+    for (const badExpected of [undefined, 9000, 9999, 10001]) {
+      const cpiBody = {
+        mode: 'security_deposit_only',
+        propertyId: '603326',
+        channelSource,
+        lodgifyReservationId: 'RES-777',
+        departure: '2027-02-10',
+        guestName: 'Pat Guest',
+        guestEmail: 'pat@example.invalid',
+        ...(badExpected !== undefined ? { expectedTotalCents: badExpected } : {})
+      };
+      const rCard = await handleCreatePaymentIntent(
+        new Request('https://fake.local/cpi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cpiBody) }),
+        { env, now, fetchImpl }
+      );
+      assert.equal(rCard.status, 409, `card deposit-only ${channelSource} expected=${badExpected} must return 409`);
+
+      const rPp = await handlePaypalCreateOrder(
+        new Request('https://fake.local/pp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cpiBody) }),
+        { env, now, fetchImpl }
+      );
+      assert.equal(rPp.status, 409, `paypal deposit-only ${channelSource} expected=${badExpected} must return 409`);
+    }
+  }
+  assert.equal(stripeCreates, 0);
+  assert.equal(paypalCreates, 0);
+
+  // >90 nights deposit-only (95 nights) charges $1,000, NOT $100
+  const rCard95 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'security_deposit_only',
+        propertyId: '603326',
+        channelSource: 'airbnb',
+        lodgifyReservationId: 'RES-95',
+        arrival: '2027-02-01',
+        departure: '2027-05-07',
+        expectedTotalCents: 10000,
+        guestName: 'Pat Guest',
+        guestEmail: 'pat@example.invalid'
+      })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rCard95.status, 409, '95-night deposit-only must reject $100 (real tier is $1,000)');
+});

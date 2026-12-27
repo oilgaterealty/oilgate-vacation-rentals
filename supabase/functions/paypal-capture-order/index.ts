@@ -636,7 +636,10 @@ export async function handlePaypalCaptureOrder(
 
     const tiers = await loadActiveDepositTiers(supabaseUrl, serviceRoleKey, fetchImpl);
     if (checkoutMode === 'security_deposit_only' || checkoutMode === 'stay_with_deposit') {
-      expectedDepositCents = getTierDepositCents(nights >= 1 && nights <= 90 ? nights : 1, tiers);
+      const tierNights = checkoutMode === 'security_deposit_only'
+        ? (arrival ? nights : 1)
+        : (nights >= 1 && nights <= 90 ? nights : 1);
+      expectedDepositCents = getTierDepositCents(tierNights, tiers);
     }
 
     const bindingCheck = await verifyBindingWith(expectedDepositCents);

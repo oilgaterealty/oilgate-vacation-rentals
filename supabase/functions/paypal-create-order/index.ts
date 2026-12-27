@@ -230,8 +230,11 @@ export async function handlePaypalCreateOrder(
         return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
       }
       nights = Math.round((endMs - startMs) / 86400000);
+      if (nights > 3650) {
+        return jsonResponse({ error: 'Stay length is out of supported range.' }, 400, origin);
+      }
     }
-    const tierNights = nights >= 1 && nights <= 90 ? nights : 1;
+    const tierNights = arrival ? nights : 1;
     const dep = calcDeposit(tierNights, loadedTiers.tiers, loadedTiers.source);
     depositAmountCents = dep.depositAmountCents;
     depositRule = dep.depositRule;
@@ -340,7 +343,7 @@ export async function handlePaypalCreateOrder(
     totalCents
   };
 
-  if (checkoutMode !== 'security_deposit_only') {
+  {
     const rawExpectedTotal = body.expectedTotalCents ?? body.clientTotalCents;
     if (rawExpectedTotal === undefined || rawExpectedTotal === null || rawExpectedTotal === '') {
       return jsonResponse(
@@ -356,7 +359,9 @@ export async function handlePaypalCreateOrder(
     if (!Number.isInteger(expectedNum) || expectedNum !== totalCents) {
       return jsonResponse(
         {
-          error: 'Your stay price just updated. Please review the new total and confirm again.',
+          error: checkoutMode === 'security_deposit_only'
+            ? 'Your deposit amount just updated. Please refresh this page and confirm again.'
+            : 'Your stay price just updated. Please review the new total and confirm again.',
           code: 'price_changed',
           quote: authoritativeQuote
         },

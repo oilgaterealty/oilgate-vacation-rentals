@@ -460,10 +460,14 @@ export async function handleCreatePaymentIntent(
         return jsonResponse({ error: 'If provided, check-out date must be after check-in date.' }, 400, origin);
       }
       nights = Math.round((endMs - startMs) / 86400000);
+      if (nights > 3650) {
+        return jsonResponse({ error: 'Stay length is out of supported range.' }, 400, origin);
+      }
     }
     // SECURITY: Never accept arbitrary client depositAmountCents override;
     // always derive refundable security deposit strictly from server DB tiers.
-    const tierNights = nights >= 1 && nights <= 90 ? nights : 1;
+    // Missing arrival maps to the first tier; supplied >90 nights maps to the real 28+ monthly tier.
+    const tierNights = arrival ? nights : 1;
     const calc = calculateSecurityDepositCents(tierNights, loadedTiers.tiers, loadedTiers.source);
     depositAmountCents = calc.depositAmountCents;
     depositRule = calc.depositRule;
@@ -597,7 +601,8 @@ export async function handleCreatePaymentIntent(
   };
 
   // Refuse payment creation if page is outdated (missing expectedTotalCents) or showed a different total
-  if (checkoutMode !== 'security_deposit_only') {
+  // Applies to ALL modes including security_deposit_only.
+  {
     const rawExpectedTotal = body.expectedTotalCents ?? body.clientTotalCents;
     const rawExpectedStay = body.expectedStayTotalCents;
     if (rawExpectedTotal === undefined || rawExpectedTotal === null || rawExpectedTotal === '') {
@@ -614,7 +619,9 @@ export async function handleCreatePaymentIntent(
     if (!Number.isInteger(expectedTotalNum) || expectedTotalNum !== totalCents) {
       return jsonResponse(
         {
-          error: 'Your stay price just updated. Please review the new total and confirm again.',
+          error: checkoutMode === 'security_deposit_only'
+            ? 'Your deposit amount just updated. Please refresh this page and confirm again.'
+            : 'Your stay price just updated. Please review the new total and confirm again.',
           code: 'price_changed',
           quote: authoritativeQuote
         },
@@ -622,7 +629,7 @@ export async function handleCreatePaymentIntent(
         origin
       );
     }
-    if (rawExpectedStay !== undefined && rawExpectedStay !== null && rawExpectedStay !== '') {
+    if (checkoutMode !== 'security_deposit_only' && rawExpectedStay !== undefined && rawExpectedStay !== null && rawExpectedStay !== '') {
       const expectedStayNum = Number(rawExpectedStay);
       if (!Number.isInteger(expectedStayNum) || expectedStayNum !== stayTotalCents) {
         return jsonResponse(

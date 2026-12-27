@@ -672,7 +672,8 @@ test('6. Reward points redemption and deposit-only links for Airbnb, Vrbo, Booki
         lodgifyReservationId: `OTA-${channel.toUpperCase()}-1`,
         arrival: '2027-02-01',
         departure: depDate,
-        depositAmountCents: 100 // tampered client deposit must be ignored
+        depositAmountCents: 100, // tampered client deposit must be ignored
+        expectedTotalCents: expectedDep
       })
     }), deps);
     assert.equal(depPiRes.status, 200);
@@ -688,7 +689,8 @@ test('6. Reward points redemption and deposit-only links for Airbnb, Vrbo, Booki
         channelSource: channel,
         lodgifyReservationId: `OTA-${channel.toUpperCase()}-1`,
         arrival: '2027-02-01',
-        departure: depDate
+        departure: depDate,
+        expectedTotalCents: expectedDep
       })
     }), deps);
     assert.equal(ppDepCreate.status, 200);

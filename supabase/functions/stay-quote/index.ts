@@ -2,8 +2,8 @@
 // Read-only server-authoritative Lodgify quote endpoint for direct checkout.
 // Zero secrets in responses; light per-IP rate limit and NO success cache (Cache-Control: no-store).
 
-import { checkLodgifyAvailability } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
+import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -178,8 +178,55 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
   const departure = url.searchParams.get('departure') || url.searchParams.get('checkout') || url.searchParams.get('checkout_date') || '';
   const guestsParam = url.searchParams.get('guests');
   const guests = guestsParam === null ? 2 : guestsParam;
-  const modeParam = (url.searchParams.get('mode') || 'stay_with_deposit').trim().toLowerCase();
+  const modeParam = (url.searchParams.get('checkoutMode') || url.searchParams.get('mode') || 'stay_with_deposit').trim().toLowerCase();
+  const isDepositOnly = modeParam === 'security_deposit_only';
   const includeDeposit = modeParam !== 'stay_only' && url.searchParams.get('includeDeposit') !== 'false';
+
+  if (isDepositOnly) {
+    const cleanProp = String(propertyId || '').trim();
+    if (!LODGIFY_ROOM_TYPES[cleanProp]) {
+      return jsonResponse({ ok: false, code: 'invalid_property', error: 'Unsupported property ID.' }, 400, origin);
+    }
+    const endMs = parseIsoUtc(departure);
+    if (!endMs) {
+      return jsonResponse({ ok: false, code: 'invalid_dates', error: 'A valid check-out date (YYYY-MM-DD) is required.' }, 400, origin);
+    }
+    let depNights: number | null = null;
+    if (arrival) {
+      const startMs = parseIsoUtc(arrival);
+      if (!startMs || endMs <= startMs) {
+        return jsonResponse({ ok: false, code: 'invalid_dates', error: 'Check-out date must be after check-in date.' }, 400, origin);
+      }
+      depNights = Math.round((endMs - startMs) / 86400000);
+      if (depNights > 3650) {
+        return jsonResponse({ ok: false, code: 'invalid_dates', error: 'Stay length is out of supported range.' }, 400, origin);
+      }
+    }
+    const loaded = await loadDepositTiers(getEnv('SUPABASE_URL') || '', getEnv('SUPABASE_SERVICE_ROLE_KEY') || '', fetchImpl);
+    const tierNights = depNights === null ? 1 : depNights;
+    const dep = calcDeposit(tierNights, loaded.tiers, loaded.source);
+    return jsonResponse({
+      ok: true,
+      available: true,
+      source: dep.depositRule.source,
+      checkoutMode: 'security_deposit_only',
+      propertyId: cleanProp,
+      arrival: arrival || null,
+      departure,
+      nights: depNights,
+      currency: 'USD',
+      roomRateCents: 0,
+      nightlyRateCents: 0,
+      discountCents: 0,
+      feesCents: 0,
+      taxCents: 0,
+      lodgingSubtotalCents: 0,
+      stayTotalCents: 0,
+      depositAmountCents: dep.depositAmountCents,
+      depositRule: dep.depositRule,
+      totalCents: dep.depositAmountCents
+    }, 200, origin, { 'Cache-Control': 'no-store' });
+  }
 
   const valid = validateStayParams({ propertyId, arrival, departure, guests, now });
   if (!valid.ok) {
