@@ -11,6 +11,12 @@
 //   - retain (only when claim_hold = true) -> retains deposit with required damage/inspection notes
 // Plain manual refunds on clean stays (claim_hold = false) are explicitly refused (HTTP 409).
 
+import {
+  getPayPalAccessToken,
+  isPayPalDepositRow,
+  refundPayPalCapture
+} from '../_shared/paypal.ts';
+
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
   'https://oilgaterealty.github.io',
@@ -93,6 +99,20 @@ interface DepositRow {
   deposit_charge_id: string | null;
   deposit_refund_id: string | null;
   stripe_refund_id: string | null;
+  payment_method_type?: string | null;
+  paypal_order_id?: string | null;
+  paypal_capture_id?: string | null;
+  paypal_refund_id?: string | null;
+}
+
+function getBookingSyncFilter(row: DepositRow): string {
+  if (row.deposit_payment_intent_id) {
+    return `stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`;
+  }
+  if (row.paypal_order_id) {
+    return `paypal_order_id=eq.${encodeURIComponent(row.paypal_order_id)}`;
+  }
+  return '';
 }
 
 async function assertPatchOk(res: Response, label: string): Promise<void> {
@@ -131,10 +151,15 @@ Deno.serve(async (req: Request) => {
 
   const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
   const stripeMode = Deno.env.get('STRIPE_MODE') === 'live' ? 'live' : 'test';
-  if (!stripeSecret) {
-    return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
+  const paypalClientId = Deno.env.get('PAYPAL_CLIENT_ID') || '';
+  const paypalClientSecret = Deno.env.get('PAYPAL_CLIENT_SECRET') || '';
+  const paypalApiBase = Deno.env.get('PAYPAL_API_BASE') || 'https://api-m.paypal.com';
+  const hasPayPalConfig = Boolean(paypalClientId && paypalClientSecret);
+
+  if (!stripeSecret && !hasPayPalConfig) {
+    return jsonResponse({ error: 'Neither Stripe nor PayPal refund credentials are configured.' }, 503, origin);
   }
-  if (stripeMode !== 'live' && stripeSecret.startsWith('sk_live_')) {
+  if (stripeSecret && stripeMode !== 'live' && stripeSecret.startsWith('sk_live_')) {
     return jsonResponse({ error: 'Refused live Stripe secret key while STRIPE_MODE is not live.' }, 500, origin);
   }
 
@@ -152,16 +177,18 @@ Deno.serve(async (req: Request) => {
   const depositId = typeof body.depositId === 'string' ? body.depositId.trim() : '';
   const depositRef = typeof body.depositRef === 'string' ? body.depositRef.trim() : '';
   const paymentIntentId = typeof body.paymentIntentId === 'string' ? body.paymentIntentId.trim() : '';
+  const paypalOrderId = typeof body.paypalOrderId === 'string' ? body.paypalOrderId.trim() : '';
   const lodgifyReservationId = typeof body.lodgifyReservationId === 'string' ? body.lodgifyReservationId.trim() : '';
 
   let filterQuery = '';
   if (depositId) filterQuery = `id=eq.${encodeURIComponent(depositId)}`;
   else if (depositRef) filterQuery = `deposit_ref=eq.${encodeURIComponent(depositRef)}`;
   else if (paymentIntentId) filterQuery = `deposit_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}`;
+  else if (paypalOrderId) filterQuery = `paypal_order_id=eq.${encodeURIComponent(paypalOrderId)}`;
   else if (lodgifyReservationId) filterQuery = `lodgify_reservation_id=eq.${encodeURIComponent(lodgifyReservationId)}`;
   else {
     return jsonResponse(
-      { error: 'Provide depositId, depositRef, paymentIntentId, or lodgifyReservationId.' },
+      { error: 'Provide depositId, depositRef, paymentIntentId, paypalOrderId, or lodgifyReservationId.' },
       400,
       origin
     );
@@ -226,9 +253,10 @@ Deno.serve(async (req: Request) => {
       })
     }), 'ovr_security_deposits');
 
-    if (row.deposit_payment_intent_id) {
+    const bookingFilter = getBookingSyncFilter(row);
+    if (bookingFilter) {
       await fetch(
-        `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
+        `${supabaseUrl}/rest/v1/ovr_bookings?${bookingFilter}`,
         {
           method: 'PATCH',
           headers: dbHeaders,
@@ -283,9 +311,10 @@ Deno.serve(async (req: Request) => {
       })
     }), 'ovr_security_deposits');
 
-    if (row.deposit_payment_intent_id) {
+    const bookingFilter = getBookingSyncFilter(row);
+    if (bookingFilter) {
       await fetch(
-        `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
+        `${supabaseUrl}/rest/v1/ovr_bookings?${bookingFilter}`,
         {
           method: 'PATCH',
           headers: dbHeaders,
@@ -340,9 +369,10 @@ Deno.serve(async (req: Request) => {
       })
     }), 'ovr_security_deposits');
 
-    if (row.deposit_payment_intent_id) {
+    const bookingFilter = getBookingSyncFilter(row);
+    if (bookingFilter) {
       await fetch(
-        `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
+        `${supabaseUrl}/rest/v1/ovr_bookings?${bookingFilter}`,
         {
           method: 'PATCH',
           headers: dbHeaders,
@@ -420,6 +450,125 @@ Deno.serve(async (req: Request) => {
     );
   }
 
+  const reasonRaw = String(body.reason || 'requested_by_customer').trim();
+  const reason = VALID_REASONS.has(reasonRaw) ? reasonRaw : 'requested_by_customer';
+  const notes = claimHoldReason || row.claim_hold_reason || '';
+
+  const customIdemp = typeof body.idempotencyKey === 'string'
+    ? body.idempotencyKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+    : '';
+  const idempotencyKey =
+    customIdemp || `ovr-claim-resolve-${row.id}-${alreadyRefunded + refundAmountCents}`.slice(0, 120);
+
+  const newTotalRefunded = alreadyRefunded + refundAmountCents;
+  const isFullRefund = newTotalRefunded >= row.deposit_amount_cents;
+  const nextStatus = isFullRefund ? 'refunded_full' : 'refunded_partial';
+  const nextClaimHold = isFullRefund ? false : true;
+  const bookingFilter = getBookingSyncFilter(row);
+
+  if (isPayPalDepositRow(row)) {
+    const captureId = String(row.paypal_capture_id || '').trim();
+    if (!captureId) {
+      return jsonResponse(
+        { error: 'PayPal/Venmo deposit record is missing a paypal_capture_id.' },
+        409,
+        origin
+      );
+    }
+    if (!hasPayPalConfig) {
+      return jsonResponse(
+        { error: 'PayPal server credentials are not configured.' },
+        503,
+        origin
+      );
+    }
+
+    const accessToken = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase);
+    if (!accessToken) {
+      return jsonResponse({ error: 'Failed to authenticate with PayPal OAuth API.' }, 502, origin);
+    }
+
+    const ppRefund = await refundPayPalCapture({
+      apiBase: paypalApiBase,
+      accessToken,
+      captureId,
+      amountCents: refundAmountCents,
+      requestId: idempotencyKey,
+      noteToPayer: notes ? `Security deposit refund: ${notes.slice(0, 200)}` : `Security deposit refund (${row.deposit_ref})`
+    });
+
+    if (!ppRefund.ok || !ppRefund.refundId) {
+      return jsonResponse(
+        { error: ppRefund.error || 'PayPal refund execution failed.' },
+        ppRefund.status >= 400 ? ppRefund.status : 502,
+        origin
+      );
+    }
+
+    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      method: 'PATCH',
+      headers: dbHeaders,
+      body: JSON.stringify({
+        deposit_status: nextStatus,
+        ...(nextStatus === 'refunded_full' ? { deposit_released_at: nowIso } : {}),
+        claim_hold: nextClaimHold,
+        deposit_refund_id: ppRefund.refundId,
+        paypal_refund_id: ppRefund.refundId,
+        refunded_amount_cents: newTotalRefunded,
+        inspection_notes: notes || null,
+        inspected_at: nowIso,
+        refunded_at: nowIso,
+        updated_at: nowIso
+      })
+    }), 'ovr_security_deposits');
+
+    if (bookingFilter) {
+      await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?${bookingFilter}`, {
+        method: 'PATCH',
+        headers: dbHeaders,
+        body: JSON.stringify({
+          deposit_status: nextStatus,
+          ...(nextStatus === 'refunded_full' ? { deposit_released_at: nowIso } : {}),
+          claim_hold: nextClaimHold,
+          deposit_refund_id: ppRefund.refundId,
+          paypal_refund_id: ppRefund.refundId,
+          refunded_amount_cents: newTotalRefunded,
+          inspection_notes: notes || null,
+          inspected_at: nowIso,
+          refunded_at: nowIso,
+          updated_at: nowIso
+        })
+      });
+    }
+
+    return jsonResponse({
+      ok: true,
+      action: 'resolve_partial_refund',
+      provider: 'paypal',
+      refundId: ppRefund.refundId,
+      paypalRefundId: ppRefund.refundId,
+      refundStatus: ppRefund.refundStatus || 'COMPLETED',
+      depositId: row.id,
+      depositRef: row.deposit_ref,
+      paypalOrderId: row.paypal_order_id || null,
+      paypalCaptureId: captureId,
+      refundedAmountCents: refundAmountCents,
+      totalRefundedCents: newTotalRefunded,
+      depositAmountCents: row.deposit_amount_cents,
+      depositStatus: nextStatus,
+      claimHold: nextClaimHold,
+      inspectionNotes: notes || null,
+      inspectedAt: nowIso,
+      refundedAt: nowIso,
+      idempotencyKey,
+      mode: paypalApiBase.toLowerCase().includes('sandbox') ? 'test' : 'live'
+    }, 200, origin);
+  }
+
+  if (!stripeSecret) {
+    return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
+  }
+
   if (!row.deposit_payment_intent_id && !row.deposit_charge_id) {
     return jsonResponse(
       { error: 'Deposit record is missing a Stripe PaymentIntent or Charge ID.' },
@@ -427,10 +576,6 @@ Deno.serve(async (req: Request) => {
       origin
     );
   }
-
-  const reasonRaw = String(body.reason || 'requested_by_customer').trim();
-  const reason = VALID_REASONS.has(reasonRaw) ? reasonRaw : 'requested_by_customer';
-  const notes = claimHoldReason || row.claim_hold_reason || '';
 
   const formParams = new URLSearchParams();
   if (row.deposit_payment_intent_id) {
@@ -451,12 +596,6 @@ Deno.serve(async (req: Request) => {
     formParams.set('metadata[claim_notes]', notes.slice(0, 450));
   }
 
-  const customIdemp = typeof body.idempotencyKey === 'string'
-    ? body.idempotencyKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
-    : '';
-  const idempotencyKey =
-    customIdemp || `ovr-claim-resolve-${row.id}-${alreadyRefunded + refundAmountCents}`.slice(0, 120);
-
   const stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
     method: 'POST',
     headers: {
@@ -476,10 +615,6 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  const newTotalRefunded = alreadyRefunded + refundAmountCents;
-  const isFullRefund = newTotalRefunded >= row.deposit_amount_cents;
-  const nextStatus = isFullRefund ? 'refunded_full' : 'refunded_partial';
-  const nextClaimHold = isFullRefund ? false : true;
   const resolvedChargeId =
     typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
 
@@ -501,9 +636,9 @@ Deno.serve(async (req: Request) => {
     })
   }), 'ovr_security_deposits');
 
-  if (row.deposit_payment_intent_id) {
+  if (bookingFilter) {
     await fetch(
-      `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingFilter}`,
       {
         method: 'PATCH',
         headers: dbHeaders,

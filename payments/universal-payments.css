@@ -124,6 +124,23 @@
   box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.35), 0 3px 10px rgba(1, 35, 66, 0.12);
 }
 
+.up-method-btn:disabled,
+.up-method-btn.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+  border-color: rgba(15, 23, 42, 0.12);
+  background: #f3f4f6;
+}
+
+.up-method-btn:disabled:hover,
+.up-method-btn.is-disabled:hover {
+  border-color: rgba(15, 23, 42, 0.12);
+  transform: none;
+  box-shadow: none;
+}
+
 .up-method-btn svg {
   height: 22px;
   width: auto;

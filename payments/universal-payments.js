@@ -1022,8 +1022,40 @@ export async function mountUniversalCheckout({
     methodHintEl.classList.toggle('is-warn', Boolean(isWarn));
   };
 
+  const PAYPAL_REWARDS_NOTICE =
+    'PayPal and Venmo are unavailable while redeeming Oilgate ID Rewards. Pay by card or uncheck rewards to use PayPal or Venmo.';
+
+  const isPaypalBlockedByRewards = () =>
+    !isDepositOnly && Boolean(state.redeemRewards) && Number(state.pointsDiscountCents || 0) > 0;
+
+  const syncPaypalRewardsGuard = () => {
+    const blocked = isPaypalBlockedByRewards();
+    root.querySelectorAll('.up-method-btn[data-method="paypal"], .up-method-btn[data-method="venmo"]').forEach((btn) => {
+      btn.disabled = blocked;
+      btn.setAttribute('aria-disabled', blocked ? 'true' : 'false');
+      btn.classList.toggle('is-disabled', blocked);
+      if (blocked) {
+        btn.title = PAYPAL_REWARDS_NOTICE;
+      } else {
+        btn.removeAttribute('title');
+      }
+    });
+    if (blocked) {
+      if (state.selectedMethod === 'paypal' || state.selectedMethod === 'venmo') {
+        selectPaymentMethod('card');
+      }
+      if (paypalSlotEl) paypalSlotEl.hidden = true;
+      setMethodHint(PAYPAL_REWARDS_NOTICE, true);
+    } else if (methodHintEl && methodHintEl.textContent === PAYPAL_REWARDS_NOTICE) {
+      setMethodHint('', false);
+    }
+  };
+
   const selectPaymentMethod = (method, { userInitiated = false } = {}) => {
-    const normalized = method || 'card';
+    let normalized = method || 'card';
+    if ((normalized === 'paypal' || normalized === 'venmo') && isPaypalBlockedByRewards()) {
+      normalized = 'card';
+    }
     state.selectedMethod = normalized;
     if (methodGrid) methodGrid.setAttribute('data-selected-method', normalized);
     if (paymentSectionEl) paymentSectionEl.setAttribute('data-selected-method', normalized);
@@ -1054,7 +1086,11 @@ export async function mountUniversalCheckout({
       if (saveCardWrap) saveCardWrap.hidden = !canShowSaveCard;
       if (expressWrapEl) expressWrapEl.hidden = true;
       if (paypalSlotEl) paypalSlotEl.hidden = true;
-      setMethodHint('', false);
+      if (isPaypalBlockedByRewards()) {
+        setMethodHint(PAYPAL_REWARDS_NOTICE, true);
+      } else {
+        setMethodHint('', false);
+      }
       if (userInitiated) { try { state.paymentElement?.focus?.(); } catch {} }
       return;
     }
@@ -1132,7 +1168,7 @@ export async function mountUniversalCheckout({
   if (methodGrid) {
     methodGrid.addEventListener('click', (ev) => {
       const btn = ev.target.closest('.up-method-btn');
-      if (!btn) return;
+      if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
       const method = btn.getAttribute('data-method');
       if (method) selectPaymentMethod(method, { userInitiated: true });
     });
@@ -1222,6 +1258,7 @@ export async function mountUniversalCheckout({
     if (pointsRow) pointsRow.hidden = appliedDiscountCents <= 0;
     if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
     if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
+    syncPaypalRewardsGuard();
 
     const effectiveTotalCents = Math.max(0, Number(quote.totalCents || 0) - appliedDiscountCents);
     const effectiveTotalStr = formatUsd(effectiveTotalCents);
@@ -1560,6 +1597,10 @@ export async function mountUniversalCheckout({
       const sharedPaypalConfig = {
         style: { shape: 'rect', height: 46 },
         onClick: (_data, actions) => {
+          if (isPaypalBlockedByRewards()) {
+            setMethodHint(PAYPAL_REWARDS_NOTICE, true);
+            return actions.reject();
+          }
           if (!validateGuestInputs()) return actions.reject();
           return actions.resolve();
         },
@@ -1567,6 +1608,10 @@ export async function mountUniversalCheckout({
           if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
           const latestQuote = renderQuote();
           if (!latestQuote?.ok) return Promise.reject(new Error(latestQuote?.error || 'Invalid stay selection.'));
+          if (isPaypalBlockedByRewards() || Number(latestQuote.pointsDiscountCents || 0) > 0) {
+            setMethodHint(PAYPAL_REWARDS_NOTICE, true);
+            return Promise.reject(new Error(PAYPAL_REWARDS_NOTICE));
+          }
           return actions.order.create({
             purchase_units: [{
               description: isDepositOnly
@@ -1612,6 +1657,7 @@ export async function mountUniversalCheckout({
                 guestEmail: String(state.guestEmail || '').trim().toLowerCase(),
                 guestPhone: state.guestPhone || '',
                 fundingSource: String(data?.paymentSource || 'paypal').toLowerCase(),
+                channelSource: state.channelSource || (isDepositOnly ? 'lodgify' : 'direct'),
                 oilgateUserId: getCurrentOilgateUserId() || null,
                 lodgifyReservationId: state.lodgifyReservationId || null,
                 referralCode: state.referralCode || null,

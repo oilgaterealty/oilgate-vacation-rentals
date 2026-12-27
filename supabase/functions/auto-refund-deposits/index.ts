@@ -5,6 +5,12 @@
 // is automatically refunded in full via Stripe Refunds API with deterministic
 // Idempotency-Key (`ovr-auto-refund-<deposit_id>`).
 
+import {
+  getPayPalAccessToken,
+  isPayPalDepositRow,
+  refundPayPalCapture
+} from '../_shared/paypal.ts';
+
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
   'https://oilgaterealty.github.io',
@@ -63,6 +69,10 @@ interface DepositRow {
   deposit_charge_id: string | null;
   deposit_refund_id: string | null;
   stripe_refund_id: string | null;
+  payment_method_type?: string | null;
+  paypal_order_id?: string | null;
+  paypal_capture_id?: string | null;
+  paypal_refund_id?: string | null;
 }
 
 async function assertPatchOk(res: Response, label: string): Promise<void> {
@@ -106,10 +116,15 @@ Deno.serve(async (req: Request) => {
 
   const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
   const stripeMode = Deno.env.get('STRIPE_MODE') === 'live' ? 'live' : 'test';
-  if (!stripeSecret) {
-    return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
+  const paypalClientId = Deno.env.get('PAYPAL_CLIENT_ID') || '';
+  const paypalClientSecret = Deno.env.get('PAYPAL_CLIENT_SECRET') || '';
+  const paypalApiBase = Deno.env.get('PAYPAL_API_BASE') || 'https://api-m.paypal.com';
+  const hasPayPalConfig = Boolean(paypalClientId && paypalClientSecret);
+
+  if (!stripeSecret && !hasPayPalConfig) {
+    return jsonResponse({ error: 'Neither Stripe nor PayPal refund credentials are configured.' }, 503, origin);
   }
-  if (stripeMode !== 'live' && stripeSecret.startsWith('sk_live_')) {
+  if (stripeSecret && stripeMode !== 'live' && stripeSecret.startsWith('sk_live_')) {
     return jsonResponse({ error: 'Refused live Stripe secret key while STRIPE_MODE is not live.' }, 500, origin);
   }
 
@@ -146,6 +161,7 @@ Deno.serve(async (req: Request) => {
     `${supabaseUrl}/rest/v1/ovr_security_deposits` +
     `?deposit_status=eq.collected` +
     `&stripe_refund_id=is.null` +
+    `&paypal_refund_id=is.null` +
     `&deposit_refund_id=is.null` +
     `&auto_refund_at=not.is.null` +
     `&auto_refund_at=lte.${encodeURIComponent(nowIso)}` +
@@ -173,6 +189,8 @@ Deno.serve(async (req: Request) => {
     dryRun?: boolean;
   }> = [];
 
+  let cachedPayPalToken: string | null = null;
+
   for (const row of candidates) {
     checked += 1;
 
@@ -181,7 +199,7 @@ Deno.serve(async (req: Request) => {
       continue;
     }
 
-    if (row.deposit_status !== 'collected' || row.stripe_refund_id || row.deposit_refund_id) {
+    if (row.deposit_status !== 'collected' || row.stripe_refund_id || row.paypal_refund_id || row.deposit_refund_id) {
       continue;
     }
 
@@ -206,6 +224,145 @@ Deno.serve(async (req: Request) => {
         idempotencyKey,
         dryRun: true
       });
+      continue;
+    }
+
+    if (isPayPalDepositRow(row)) {
+      const captureId = String(row.paypal_capture_id || '').trim();
+      if (!captureId) {
+        const missingErr = 'PayPal/Venmo deposit record is missing a paypal_capture_id.';
+        await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            auto_refund_attempted_at: nowIso,
+            auto_refund_error: missingErr,
+            updated_at: nowIso
+          })
+        }), 'ovr_security_deposits');
+        errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: missingErr });
+        continue;
+      }
+
+      if (!hasPayPalConfig) {
+        const missingCfgErr = 'PayPal server credentials are not configured for PayPal deposit refunds.';
+        await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            auto_refund_attempted_at: nowIso,
+            auto_refund_error: missingCfgErr,
+            updated_at: nowIso
+          })
+        }), 'ovr_security_deposits');
+        errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: missingCfgErr });
+        continue;
+      }
+
+      try {
+        if (!cachedPayPalToken) {
+          cachedPayPalToken = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase);
+        }
+        if (!cachedPayPalToken) {
+          throw new Error('Failed to authenticate with PayPal OAuth API.');
+        }
+
+        const ppRefund = await refundPayPalCapture({
+          apiBase: paypalApiBase,
+          accessToken: cachedPayPalToken,
+          captureId,
+          amountCents: remainingCents,
+          requestId: idempotencyKey,
+          noteToPayer: `Automatic refundable security deposit refund (${row.deposit_ref})`
+        });
+
+        if (!ppRefund.ok || !ppRefund.refundId) {
+          const ppErr = ppRefund.error || 'PayPal refund failed.';
+          await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+            method: 'PATCH',
+            headers: dbHeaders,
+            body: JSON.stringify({
+              auto_refund_attempted_at: nowIso,
+              auto_refund_error: ppErr,
+              updated_at: nowIso
+            })
+          }), 'ovr_security_deposits');
+          errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: ppErr });
+          continue;
+        }
+
+        await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            deposit_status: 'refunded_full',
+            deposit_released_at: nowIso,
+            deposit_refund_id: ppRefund.refundId,
+            paypal_refund_id: ppRefund.refundId,
+            refunded_amount_cents: row.deposit_amount_cents,
+            refunded_at: nowIso,
+            auto_refund_attempted_at: nowIso,
+            auto_refund_error: null,
+            updated_at: nowIso
+          })
+        }), 'ovr_security_deposits');
+
+        const bookingFilter = row.deposit_payment_intent_id
+          ? `stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`
+          : (row.paypal_order_id ? `paypal_order_id=eq.${encodeURIComponent(row.paypal_order_id)}` : '');
+
+        if (bookingFilter) {
+          await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?${bookingFilter}`, {
+            method: 'PATCH',
+            headers: dbHeaders,
+            body: JSON.stringify({
+              deposit_status: 'refunded_full',
+              deposit_released_at: nowIso,
+              deposit_refund_id: ppRefund.refundId,
+              paypal_refund_id: ppRefund.refundId,
+              refunded_amount_cents: row.deposit_amount_cents,
+              refunded_at: nowIso,
+              updated_at: nowIso
+            })
+          });
+        }
+
+        refunded += 1;
+        refundedDeposits.push({
+          depositId: row.id,
+          depositRef: row.deposit_ref,
+          amountCents: remainingCents,
+          refundId: ppRefund.refundId,
+          idempotencyKey
+        });
+      } catch (err) {
+        const errMsg = String(err instanceof Error ? err.message : err || 'Unexpected PayPal auto-refund error.').slice(0, 500);
+        await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            auto_refund_attempted_at: nowIso,
+            auto_refund_error: errMsg,
+            updated_at: nowIso
+          })
+        }), 'ovr_security_deposits');
+        errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: errMsg });
+      }
+      continue;
+    }
+
+    if (!stripeSecret) {
+      const missingStripeErr = 'Stripe secret key is not configured for Stripe deposit refund.';
+      await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        method: 'PATCH',
+        headers: dbHeaders,
+        body: JSON.stringify({
+          auto_refund_attempted_at: nowIso,
+          auto_refund_error: missingStripeErr,
+          updated_at: nowIso
+        })
+      }), 'ovr_security_deposits');
+      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: missingStripeErr });
       continue;
     }
 
