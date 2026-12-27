@@ -542,3 +542,286 @@ test('Item 1e: stuck creating refund op older than 24h idempotency window parks 
   assert.equal(j2.code, 'refund_needs_review');
   assert.equal(stripePosts, 0);
 });
+
+// ============================================================================
+// ITEM 2: Post-settled refund failure (refund.failed / verified failed/canceled)
+// ============================================================================
+
+test('Item 2a: verified Stripe refund.failed after settled reopens deposit, sets claim_hold, flags review, and auto-refund does NOT resend', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const nowSec = Math.floor(now.getTime() / 1000);
+
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        booking_ref: 'OVR-BK-R4-2A', property_id: '603326', arrival: '2027-03-01', departure: '2027-03-04',
+        nights: 3, guests: 2, guest_name: 'Fake', guest_email: 'r42a@example.invalid',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+        deposit_amount_cents: 10000, refunded_amount_cents: 10000, deposit_status: 'refunded_full',
+        deposit_refund_id: 're_r4_2a', stripe_refund_id: 're_r4_2a', deposit_released_at: '2027-03-07T16:00:00.000Z',
+        stripe_payment_intent_id: 'pi_r4_2a', deposit_charge_id: 'ch_r4_2a',
+        payment_status: 'paid', lodgify_sync_status: 'synced', lodgify_booking_id: '9021'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-r4-2a', deposit_ref: 'OVR-DEP-R4-2A', booking_ref: 'OVR-BK-R4-2A', property_id: '603326',
+        guest_name: 'Fake', guest_email: 'r42a@example.invalid',
+        deposit_amount_cents: 10000, refunded_amount_cents: 10000, deposit_status: 'refunded_full',
+        deposit_refund_id: 're_r4_2a', stripe_refund_id: 're_r4_2a',
+        claim_hold: false, auto_refund_at: '2027-03-06T16:00:00.000Z',
+        deposit_payment_intent_id: 'pi_r4_2a', deposit_charge_id: 'ch_r4_2a'
+      }],
+      ovr_payment_events: [
+        {
+          stripe_event_id: 'op:deposit-ledger:dep-r4-2a',
+          event_type: 'op_deposit_ledger:1',
+          charge_id: 'dep:dep-r4-2a',
+          refund_id: 're_r4_2a',
+          payload_summary: {
+            deposit_id: 'dep-r4-2a', seq: 1, settled_cents: 10000, pending_cents: 0, reserved_cents: 10000,
+            refunds: { re_r4_2a: { cents: 10000, state: 'settled', source: 'stripe' } }
+          }
+        },
+        {
+          stripe_event_id: 'op:deposit-refund:dep-r4-2a:1',
+          event_type: 'op_deposit_refund:settled',
+          charge_id: 'dep:dep-r4-2a',
+          refund_id: 're_r4_2a',
+          payload_summary: { deposit_id: 'dep-r4-2a', seq: 1, refund_id: 're_r4_2a', requested_cents: 10000, provider: 'stripe' }
+        }
+      ]
+    }
+  });
+
+  let refundPosts = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.endsWith('/v1/refunds/re_r4_2a') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({
+        id: 're_r4_2a', status: 'failed', amount: 10000,
+        payment_intent: 'pi_r4_2a', charge: 'ch_r4_2a',
+        metadata: { purpose: 'auto_refundable_security_deposit_refund', deposit_id: 'dep-r4-2a' }
+      }), { status: 200 });
+    }
+    if (u.includes('/v1/refunds') && init?.method === 'POST') {
+      refundPosts += 1;
+      return new Response('{}', { status: 200 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const payload = JSON.stringify({
+    id: 'evt_r4_2a_failed',
+    type: 'refund.failed',
+    data: {
+      object: {
+        id: 're_r4_2a', status: 'failed', amount: 10000,
+        payment_intent: 'pi_r4_2a', charge: 'ch_r4_2a',
+        metadata: { purpose: 'auto_refundable_security_deposit_refund', deposit_id: 'dep-r4-2a' }
+      }
+    }
+  });
+  const whRes = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(payload, WEBHOOK_SECRET, nowSec) },
+    body: payload
+  }), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(whRes.status, 200);
+
+  const dep = db.tables.ovr_security_deposits[0];
+  assert.equal(dep.deposit_status, 'collected');
+  assert.equal(dep.refunded_amount_cents, 0);
+  assert.equal(dep.stripe_refund_id, null);
+  assert.equal(dep.deposit_refund_id, null);
+  assert.equal(dep.claim_hold, true);
+  assert.equal(dep.claim_hold_reason, 'refund_failed_needs_review');
+  assert.equal(dep.auto_refund_error, 'refund_failed_needs_review');
+
+  const bk = db.tables.ovr_bookings[0];
+  assert.equal(bk.deposit_status, 'collected');
+  assert.equal(bk.refunded_amount_cents, 0);
+  assert.equal(bk.claim_hold, true);
+  assert.equal(bk.deposit_released_at, null);
+
+  const rev = db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-r4-2a');
+  assert.equal(rev?.event_type, 'op_deposit_review:needs_review');
+  const op = db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-refund:dep-r4-2a:1');
+  assert.equal(op?.event_type, 'op_deposit_refund:failed');
+  const led = db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-ledger:dep-r4-2a');
+  assert.equal(led?.payload_summary?.settled_cents, 0);
+  assert.equal(led?.payload_summary?.refunds?.re_r4_2a?.state, 'failed');
+
+  // Auto-refund run afterward MUST NOT resend automatically
+  await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(refundPosts, 0, 'auto-refund must NOT resend a failed-after-settled refund automatically');
+});
+
+test('Item 2b: pending after settled still ignored; unverified failed stays settled; Stripe GET 503 retries', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const nowSec = Math.floor(now.getTime() / 1000);
+
+  const makeSeed = (id) => ({
+    ovr_security_deposits: [{
+      id, deposit_ref: `OVR-${id}`, property_id: '603326',
+      guest_name: 'Fake', guest_email: 'r42b@example.invalid',
+      deposit_amount_cents: 10000, refunded_amount_cents: 10000, deposit_status: 'refunded_full',
+      deposit_refund_id: `re_${id}`, stripe_refund_id: `re_${id}`,
+      claim_hold: false, deposit_payment_intent_id: `pi_${id}`, deposit_charge_id: `ch_${id}`
+    }],
+    ovr_payment_events: [{
+      stripe_event_id: `op:deposit-ledger:${id}`,
+      event_type: 'op_deposit_ledger:1',
+      charge_id: `dep:${id}`,
+      refund_id: `re_${id}`,
+      payload_summary: {
+        deposit_id: id, seq: 1, settled_cents: 10000, pending_cents: 0, reserved_cents: 10000,
+        refunds: { [`re_${id}`]: { cents: 10000, state: 'settled', source: 'stripe' } }
+      }
+    }]
+  });
+
+  // 1. Out-of-order pending after settled -> stays settled
+  const db1 = createStrictFakeSupabase({ seed: makeSeed('dep-r4-2b1') });
+  const p1 = JSON.stringify({
+    id: 'evt_r4_2b1', type: 'charge.refund.updated',
+    data: { object: { id: 're_dep-r4-2b1', status: 'pending', amount: 10000, payment_intent: 'pi_dep-r4-2b1', charge: 'ch_dep-r4-2b1', metadata: { deposit_id: 'dep-r4-2b1' } } }
+  });
+  const r1 = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(p1, WEBHOOK_SECRET, nowSec) }, body: p1
+  }), { env: makeEnv(), now: () => now, fetchImpl: (u, i) => db1.handleRequest(u, i) });
+  assert.equal(r1.status, 200);
+  assert.equal(db1.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+  assert.equal(db1.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-ledger:dep-r4-2b1').payload_summary.settled_cents, 10000);
+
+  // 2. Webhook says failed, but Stripe GET says succeeded -> stays settled!
+  const db2 = createStrictFakeSupabase({ seed: makeSeed('dep-r4-2b2') });
+  const p2 = JSON.stringify({
+    id: 'evt_r4_2b2', type: 'refund.failed',
+    data: { object: { id: 're_dep-r4-2b2', status: 'failed', amount: 10000, payment_intent: 'pi_dep-r4-2b2', charge: 'ch_dep-r4-2b2', metadata: { deposit_id: 'dep-r4-2b2' } } }
+  });
+  const r2 = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(p2, WEBHOOK_SECRET, nowSec) }, body: p2
+  }), {
+    env: makeEnv(), now: () => now,
+    fetchImpl: async (u, i) => {
+      if (String(u).startsWith(SUPABASE_URL)) return db2.handleRequest(u, i);
+      return new Response(JSON.stringify({ id: 're_dep-r4-2b2', status: 'succeeded', amount: 10000 }), { status: 200 });
+    }
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(db2.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+  assert.equal(db2.tables.ovr_security_deposits[0].claim_hold, false);
+
+  // 3. Stripe GET returns 503 -> webhook returns retryable 503 and leaves state intact
+  const db3 = createStrictFakeSupabase({ seed: makeSeed('dep-r4-2b3') });
+  const p3 = JSON.stringify({
+    id: 'evt_r4_2b3', type: 'refund.failed',
+    data: { object: { id: 're_dep-r4-2b3', status: 'failed', amount: 10000, payment_intent: 'pi_dep-r4-2b3', charge: 'ch_dep-r4-2b3', metadata: { deposit_id: 'dep-r4-2b3' } } }
+  });
+  const r3 = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(p3, WEBHOOK_SECRET, nowSec) }, body: p3
+  }), {
+    env: makeEnv(), now: () => now,
+    fetchImpl: async (u, i) => {
+      if (String(u).startsWith(SUPABASE_URL)) return db3.handleRequest(u, i);
+      return new Response('stripe down', { status: 503 });
+    }
+  });
+  assert.equal(r3.status, 503);
+  assert.equal(db3.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+});
+
+test('Item 2c: pre-release deposit without prior op:deposit-ledger reopens cleanly on verified refund.failed', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_security_deposits: [{
+        id: 'dep-r4-2c', deposit_ref: 'OVR-DEP-R4-2C', property_id: '603326',
+        guest_name: 'Fake', guest_email: 'r42c@example.invalid',
+        deposit_amount_cents: 10000, refunded_amount_cents: 10000, deposit_status: 'refunded_full',
+        deposit_refund_id: 're_legacy_1', stripe_refund_id: 're_legacy_1',
+        claim_hold: false, deposit_payment_intent_id: 'pi_r4_2c', deposit_charge_id: 'ch_r4_2c'
+      }]
+    }
+  });
+  const payload = JSON.stringify({
+    id: 'evt_r4_2c', type: 'refund.failed',
+    data: { object: { id: 're_legacy_1', status: 'failed', amount: 10000, payment_intent: 'pi_r4_2c', charge: 'ch_r4_2c', metadata: { deposit_id: 'dep-r4-2c' } } }
+  });
+  const res = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(payload, WEBHOOK_SECRET, nowSec) }, body: payload
+  }), {
+    env: makeEnv(), now: () => now,
+    fetchImpl: async (u, i) => {
+      const s = String(u);
+      if (s.startsWith(SUPABASE_URL)) return db.handleRequest(u, i);
+      if (s.endsWith('/v1/refunds/re_legacy_1')) return new Response(JSON.stringify({ id: 're_legacy_1', status: 'failed', amount: 10000 }), { status: 200 });
+      if (s.includes('/v1/refunds?')) return new Response(JSON.stringify({ has_more: false, data: [{ id: 're_legacy_1', status: 'failed', amount: 10000, payment_intent: 'pi_r4_2c', charge: 'ch_r4_2c', metadata: { deposit_id: 'dep-r4-2c' } }] }), { status: 200 });
+      throw new Error(`Unexpected: ${s}`);
+    }
+  });
+  assert.equal(res.status, 200);
+  assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+  assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 0);
+  assert.equal(db.tables.ovr_security_deposits[0].claim_hold, true);
+});
+
+test('Item 2d: partial refund failure where 1 of 2 settled refunds fails keeps the other settled refund', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_security_deposits: [{
+        id: 'dep-r4-2d', deposit_ref: 'OVR-DEP-R4-2D', property_id: '603326',
+        guest_name: 'Fake', guest_email: 'r42d@example.invalid',
+        deposit_amount_cents: 10000, refunded_amount_cents: 10000, deposit_status: 'refunded_full',
+        deposit_refund_id: 're_r4_2d_2', stripe_refund_id: 're_r4_2d_2',
+        claim_hold: false, deposit_payment_intent_id: 'pi_r4_2d', deposit_charge_id: 'ch_r4_2d'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:deposit-ledger:dep-r4-2d',
+        event_type: 'op_deposit_ledger:2',
+        charge_id: 'dep:dep-r4-2d',
+        refund_id: 're_r4_2d_2',
+        payload_summary: {
+          deposit_id: 'dep-r4-2d', seq: 2, settled_cents: 10000, pending_cents: 0, reserved_cents: 10000,
+          refunds: {
+            re_r4_2d_1: { cents: 4000, state: 'settled', source: 'stripe' },
+            re_r4_2d_2: { cents: 6000, state: 'settled', source: 'stripe' }
+          }
+        }
+      }]
+    }
+  });
+  const payload = JSON.stringify({
+    id: 'evt_r4_2d', type: 'refund.failed',
+    data: { object: { id: 're_r4_2d_2', status: 'failed', amount: 6000, payment_intent: 'pi_r4_2d', charge: 'ch_r4_2d', metadata: { deposit_id: 'dep-r4-2d' } } }
+  });
+  const res = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(payload, WEBHOOK_SECRET, nowSec) }, body: payload
+  }), {
+    env: makeEnv(), now: () => now,
+    fetchImpl: async (u, i) => {
+      const s = String(u);
+      if (s.startsWith(SUPABASE_URL)) return db.handleRequest(u, i);
+      if (s.endsWith('/v1/refunds/re_r4_2d_2')) return new Response(JSON.stringify({ id: 're_r4_2d_2', status: 'failed', amount: 6000 }), { status: 200 });
+      throw new Error(`Unexpected: ${s}`);
+    }
+  });
+  assert.equal(res.status, 200);
+  const dep = db.tables.ovr_security_deposits[0];
+  assert.equal(dep.deposit_status, 'refunded_partial');
+  assert.equal(dep.refunded_amount_cents, 4000);
+  assert.equal(dep.stripe_refund_id, 're_r4_2d_1');
+  assert.equal(dep.claim_hold, true);
+  assert.equal(dep.auto_refund_error, 'refund_failed_needs_review');
+});

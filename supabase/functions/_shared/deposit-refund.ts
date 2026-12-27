@@ -149,6 +149,10 @@ export function depositRefundOpKey(depositId: string, seq: number): string {
   return `op:deposit-refund:${depositId}:${seq}`;
 }
 
+export function depositReviewKey(depositId: string): string {
+  return `op:deposit-review:${depositId}`;
+}
+
 function latestRowTimestampMs(row: OpJournalRow | null | undefined): number {
   if (!row) return NaN;
   const upd = row.payload_summary?.updated_at ? Date.parse(String(row.payload_summary.updated_at)) : NaN;
@@ -323,27 +327,43 @@ export function computeLedgerTotals(
 function mergeRefundEntry(
   existing: { cents: number; state: RefundEntryState; source?: string } | undefined,
   incoming: LedgerRefundEntry
-): { cents: number; state: RefundEntryState; source?: string } {
+): { entry: { cents: number; state: RefundEntryState; source?: string }; reopened: boolean } {
   const cleanCents = Math.max(0, Math.round(Number(incoming.cents || 0)));
   if (!existing) {
     return {
-      cents: cleanCents,
-      state: incoming.state,
-      ...(incoming.source ? { source: incoming.source } : {})
+      entry: {
+        cents: cleanCents,
+        state: incoming.state,
+        ...(incoming.source ? { source: incoming.source } : {})
+      },
+      reopened: false
     };
   }
   // Never downgrade a settled refund back to pending on an out-of-order event.
   if (existing.state === 'settled' && incoming.state === 'pending') {
-    return existing;
+    return { entry: existing, reopened: false };
   }
-  // Never downgrade a settled refund to failed/canceled without explicit dispute handling.
+  // Reopen a settled refund ONLY when the failed/canceled state was verified live from the provider.
   if (existing.state === 'settled' && (incoming.state === 'failed' || incoming.state === 'canceled')) {
-    return existing;
+    if (incoming.verifiedFromProvider !== true) {
+      return { entry: existing, reopened: false };
+    }
+    return {
+      entry: {
+        cents: cleanCents > 0 ? cleanCents : existing.cents,
+        state: incoming.state,
+        ...(incoming.source || existing.source ? { source: incoming.source || existing.source } : {})
+      },
+      reopened: true
+    };
   }
   return {
-    cents: cleanCents > 0 ? cleanCents : existing.cents,
-    state: incoming.state,
-    ...(incoming.source || existing.source ? { source: incoming.source || existing.source } : {})
+    entry: {
+      cents: cleanCents > 0 ? cleanCents : existing.cents,
+      state: incoming.state,
+      ...(incoming.source || existing.source ? { source: incoming.source || existing.source } : {})
+    },
+    reopened: false
   };
 }
 
@@ -386,19 +406,24 @@ export async function mergeDepositLedger(
   depositCap: number,
   incoming: LedgerRefundEntry[],
   nowIso: string
-): Promise<{ ok: boolean; ledger: DepositLedgerSummary; status: number }> {
+): Promise<{ ok: boolean; ledger: DepositLedgerSummary; status: number; reopenedRefundIds: string[] }> {
   const key = depositLedgerKey(depositId);
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const existingRes = await readOp(sb, key);
     if (!existingRes.ok) {
-      return { ok: false, ledger: parseLedgerRow(null, depositCap), status: existingRes.status || 503 };
+      return { ok: false, ledger: parseLedgerRow(null, depositCap), status: existingRes.status || 503, reopenedRefundIds: [] };
     }
     const current = parseLedgerRow(existingRes.row, depositCap);
     const merged: Record<string, { cents: number; state: RefundEntryState; source?: string }> = { ...current.refunds };
+    const reopenedRefundIds: string[] = [];
     for (const item of incoming) {
       if (!item?.id || !/^[A-Za-z0-9_:\-]{1,120}$/.test(item.id)) continue;
-      merged[item.id] = mergeRefundEntry(merged[item.id], item);
+      const res = mergeRefundEntry(merged[item.id], item);
+      merged[item.id] = res.entry;
+      if (res.reopened && !reopenedRefundIds.includes(item.id)) {
+        reopenedRefundIds.push(item.id);
+      }
     }
     const totals = computeLedgerTotals(merged, depositCap);
     const nextSeq = current.seq + 1;
@@ -423,10 +448,10 @@ export async function mergeDepositLedger(
         nowIso
       });
       if (claim.claimed) {
-        return { ok: true, ledger: { seq: nextSeq, refunds: merged, ...totals }, status: 200 };
+        return { ok: true, ledger: { seq: nextSeq, refunds: merged, ...totals }, status: 200, reopenedRefundIds };
       }
       if (claim.error) {
-        return { ok: false, ledger: current, status: claim.status || 503 };
+        return { ok: false, ledger: current, status: claim.status || 503, reopenedRefundIds: [] };
       }
       continue;
     }
@@ -441,14 +466,170 @@ export async function mergeDepositLedger(
       nowIso
     });
     if (tr.ok) {
-      return { ok: true, ledger: { seq: nextSeq, refunds: merged, ...totals }, status: 200 };
+      return { ok: true, ledger: { seq: nextSeq, refunds: merged, ...totals }, status: 200, reopenedRefundIds };
     }
     if (tr.status >= 500) {
-      return { ok: false, ledger: current, status: tr.status };
+      return { ok: false, ledger: current, status: tr.status, reopenedRefundIds: [] };
     }
   }
 
-  return { ok: false, ledger: parseLedgerRow(null, depositCap), status: 409 };
+  return { ok: false, ledger: parseLedgerRow(null, depositCap), status: 409, reopenedRefundIds: [] };
+}
+
+export async function verifyStripeRefundFromProvider(
+  stripeSecret: string,
+  refundId: string,
+  fetchImpl: typeof fetch
+): Promise<{ ok: boolean; status: number; code: string; state?: RefundEntryState; cents?: number; chargeId?: string | null; paymentIntentId?: string | null }> {
+  if (!stripeSecret) {
+    return { ok: false, status: 503, code: 'stripe_not_configured' };
+  }
+  if (!refundId) {
+    return { ok: false, status: 400, code: 'missing_refund_id' };
+  }
+  let res: Response;
+  try {
+    res = await fetchImpl(`https://api.stripe.com/v1/refunds/${encodeURIComponent(refundId)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${stripeSecret}` }
+    });
+  } catch {
+    safeLog('error', { op: 'stripe_get_refund', status: 503, code: 'stripe_unreachable', id: refundId });
+    return { ok: false, status: 503, code: 'stripe_refund_verify_unavailable' };
+  }
+  if (!res.ok) {
+    safeLog('error', { op: 'stripe_get_refund', status: res.status, code: 'stripe_refund_verify_unavailable', id: refundId });
+    return { ok: false, status: 503, code: 'stripe_refund_verify_unavailable' };
+  }
+  const json = await res.json().catch(() => null) as Record<string, unknown> | null;
+  if (!json || typeof json !== 'object' || String(json.id || '') !== refundId) {
+    return { ok: false, status: 503, code: 'stripe_refund_verify_malformed' };
+  }
+  const rawAmt = Number(json.amount);
+  const cents = Number.isInteger(rawAmt) && rawAmt >= 0 ? rawAmt : undefined;
+  return {
+    ok: true,
+    status: 200,
+    code: 'ok',
+    state: mapStripeRefundStatus(json.status),
+    cents,
+    chargeId: typeof json.charge === 'string' ? json.charge : null,
+    paymentIntentId: typeof json.payment_intent === 'string' ? json.payment_intent : null
+  };
+}
+
+export async function flagDepositRefundFailedNeedsReview(
+  sb: SupabaseCtx,
+  row: DepositRowLike,
+  ledger: DepositLedgerSummary,
+  failedRefundId: string,
+  nowIso: string
+): Promise<{ newStatus: string; settledCents: number }> {
+  const depositCap = Math.max(0, Math.round(Number(row.deposit_amount_cents || 0)));
+  const newSettled = Math.min(depositCap, Math.max(0, ledger.settledCents));
+  const newStatus = newSettled <= 0
+    ? 'collected'
+    : (depositCap > 0 && newSettled >= depositCap ? 'refunded_full' : 'refunded_partial');
+  const nextRefundId = newSettled > 0 ? (ledger.latestSettledRefundId || null) : null;
+  const isPaypal = isPaypalDepositRow(row);
+
+  const depPatch: Record<string, unknown> = {
+    deposit_status: newStatus,
+    refunded_amount_cents: newSettled,
+    deposit_refund_id: nextRefundId,
+    ...(isPaypal ? {} : { stripe_refund_id: nextRefundId }),
+    refunded_at: newSettled > 0 ? nowIso : null,
+    claim_hold: true,
+    claim_hold_reason: 'refund_failed_needs_review',
+    claim_hold_at: nowIso,
+    claim_hold_by: 'system_refund_failed',
+    auto_refund_error: 'refund_failed_needs_review',
+    updated_at: nowIso
+  };
+
+  const depRes = await sb.fetchImpl(
+    `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`,
+    {
+      method: 'PATCH',
+      headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
+      body: JSON.stringify(depPatch)
+    }
+  );
+  await assertDbOkSafe(depRes, 'reopen_deposit_refund_failed');
+  const updatedDepRows = (await depRes.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+  if (!Array.isArray(updatedDepRows) || updatedDepRows.length !== 1) {
+    throw new SafeOperationError('reopen_deposit_refund_failed', 'deposit_patch_mismatch', 503);
+  }
+
+  const bkPatch: Record<string, unknown> = {
+    deposit_status: newStatus,
+    refunded_amount_cents: newSettled,
+    deposit_refund_id: nextRefundId,
+    ...(isPaypal ? {} : { stripe_refund_id: nextRefundId }),
+    refunded_at: newSettled > 0 ? nowIso : null,
+    claim_hold: true,
+    claim_hold_reason: 'refund_failed_needs_review',
+    claim_hold_at: nowIso,
+    claim_hold_by: 'system_refund_failed',
+    deposit_released_at: newStatus === 'refunded_full' ? nowIso : null,
+    updated_at: nowIso
+  };
+  await syncLinkedBookingForDeposit(sb, row, bkPatch);
+
+  // Mark matching op:deposit-refund row as failed.
+  const opsRes = await listDepositRefundOps(sb, row.id);
+  if (opsRes.ok) {
+    for (const op of opsRes.ops) {
+      if (op.refund_id === failedRefundId || String(op.payload_summary?.refund_id || '') === failedRefundId) {
+        if (op.event_type === 'op_deposit_refund:settled' || op.event_type === 'op_deposit_refund:pending' || op.event_type === 'op_deposit_refund:creating') {
+          await transitionOp(sb, {
+            key: op.stripe_event_id,
+            fromStates: [op.event_type],
+            toState: 'op_deposit_refund:failed',
+            chargeId: depositChargeGroupKey(row.id),
+            refundId: failedRefundId,
+            summary: { ...(op.payload_summary || {}), error_code: 'refund_failed_after_settled' },
+            nowIso
+          });
+        }
+      }
+    }
+  }
+
+  // Record review flag in op-journal for safety sweep alerting.
+  const revKey = depositReviewKey(row.id);
+  const revSummary: Record<string, unknown> = {
+    deposit_id: row.id,
+    deposit_ref: row.deposit_ref,
+    booking_ref: row.booking_ref || null,
+    failed_refund_id: failedRefundId,
+    reason_code: 'refund_failed_after_settled',
+    needs_review_code: 'refund_failed_needs_review',
+    settled_cents: newSettled
+  };
+  const revClaim = await tryClaimOp(sb, {
+    key: revKey,
+    state: 'op_deposit_review:needs_review',
+    chargeId: depositChargeGroupKey(row.id),
+    refundId: failedRefundId,
+    summary: revSummary,
+    nowIso
+  });
+  if (!revClaim.claimed && !revClaim.error && revClaim.row) {
+    await transitionOp(sb, {
+      key: revKey,
+      fromStates: [revClaim.row.event_type],
+      toState: 'op_deposit_review:needs_review',
+      chargeId: depositChargeGroupKey(row.id),
+      refundId: failedRefundId,
+      receivedAt: nowIso,
+      summary: revSummary,
+      nowIso
+    });
+  }
+
+  safeLog('error', { op: 'deposit_refund_failed_reopen', status: 409, code: 'refund_failed_needs_review', id: row.deposit_ref || row.id });
+  return { newStatus, settledCents: newSettled };
 }
 
 export async function listDepositRefundOps(

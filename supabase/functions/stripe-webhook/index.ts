@@ -2,12 +2,16 @@ import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, clea
 import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
 import { finalizePointsRedemption, releasePointsReservation } from '../_shared/loyalty-redemption.ts';
 import {
+  acquireDepositLock,
   classifyStripeRefundAttribution,
   fetchAllStripeDepositRefunds,
+  flagDepositRefundFailedNeedsReview,
   mapStripeRefundStatus,
   mergeDepositLedger,
   readDepositLedger,
+  releaseDepositLock,
   syncLinkedBookingForDeposit,
+  verifyStripeRefundFromProvider,
   type DepositRowLike,
   type LedgerRefundEntry
 } from '../_shared/deposit-refund.ts';
@@ -346,7 +350,10 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
     let eventChargeId: string | null = eventType === 'payment_intent.succeeded'
       ? cleanStr(obj.latest_charge, 120)
       : (eventType === 'charge.refunded' ? cleanStr(obj.id, 120) : cleanStr(obj.charge, 120));
-    let eventRefundId: string | null = eventType === 'charge.refund.updated' ? cleanStr(obj.id, 120) : null;
+    let eventRefundId: string | null =
+      (eventType === 'charge.refund.updated' || eventType === 'refund.failed' || eventType === 'refund.updated')
+        ? cleanStr(obj.id, 120)
+        : null;
 
     if (eventType === 'payment_intent.succeeded') {
       const piId = String(obj.id || '');
@@ -557,8 +564,16 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           );
         }
       }
-    } else if (eventType === 'charge.refunded' || eventType === 'charge.refund.updated') {
-      const isRefundObj = eventType === 'charge.refund.updated';
+    } else if (
+      eventType === 'charge.refunded' ||
+      eventType === 'charge.refund.updated' ||
+      eventType === 'refund.failed' ||
+      eventType === 'refund.updated'
+    ) {
+      const isRefundObj =
+        eventType === 'charge.refund.updated' ||
+        eventType === 'refund.failed' ||
+        eventType === 'refund.updated';
       const refundId = isRefundObj ? cleanStr(obj.id, 120) : null;
       const chargeId = isRefundObj ? cleanStr(obj.charge, 120) : cleanStr(obj.id, 120);
       const piId = cleanStr(obj.payment_intent, 120);
@@ -582,115 +597,189 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           stripe_refund_id: dep.stripe_refund_id ? String(dep.stripe_refund_id) : null,
         };
         const sbCtx = { supabaseUrl, dbHeaders, fetchImpl };
-        const depositCap = Number(depLike.deposit_amount_cents || 0);
-        const alreadyDbSettled = Math.max(0, Number(depLike.refunded_amount_cents || 0));
-        const ledgerRead = await readDepositLedger(sbCtx, depLike.id, depositCap);
-        if (!ledgerRead.ok) {
-          throw new SafeOperationError('deposit_refund_ledger', 'refund_ledger_unavailable', 503);
+        const lock = await acquireDepositLock(sbCtx, depLike.id, 'webhook', nowIso);
+        if (!lock.locked) {
+          throw new SafeOperationError('stripe_webhook_deposit_lock', lock.code || 'refund_in_progress', 503);
         }
-        const knownIds = new Set<string>(Object.keys(ledgerRead.ledger.refunds));
-        if (depLike.deposit_refund_id) knownIds.add(depLike.deposit_refund_id);
-        if (depLike.stripe_refund_id) knownIds.add(depLike.stripe_refund_id);
+        try {
+          const depositCap = Number(depLike.deposit_amount_cents || 0);
+          const alreadyDbSettled = Math.max(0, Number(depLike.refunded_amount_cents || 0));
+          const ledgerRead = await readDepositLedger(sbCtx, depLike.id, depositCap);
+          if (!ledgerRead.ok) {
+            throw new SafeOperationError('deposit_refund_ledger', 'refund_ledger_unavailable', 503);
+          }
+          const hadPriorLedger = Object.keys(ledgerRead.ledger.refunds).length > 0;
+          const knownIds = new Set<string>(Object.keys(ledgerRead.ledger.refunds));
+          if (depLike.deposit_refund_id) knownIds.add(depLike.deposit_refund_id);
+          if (depLike.stripe_refund_id) knownIds.add(depLike.stripe_refund_id);
 
-        const incomingEntries: LedgerRefundEntry[] = [];
-        let depositRefundId: string | null = null;
-        let fallbackStandaloneSettled = 0;
+          const incomingEntries: LedgerRefundEntry[] = [];
+          let depositRefundId: string | null = null;
+          let fallbackStandaloneSettled = 0;
 
-        if (isRefundObj) {
-          if (refundId) {
-            const attribution = classifyStripeRefundAttribution(obj, depLike, knownIds);
-            if (attribution === 'deposit') {
-              const rState = mapStripeRefundStatus(obj.status);
-              const refundAmt = Math.max(0, Math.round(Number(obj.amount || 0)));
-              incomingEntries.push({ id: refundId, cents: refundAmt, state: rState, source: 'stripe', chargeId });
-              if (rState === 'settled') depositRefundId = refundId;
+          if (isRefundObj) {
+            if (refundId) {
+              const attribution = classifyStripeRefundAttribution(obj, depLike, knownIds);
+              if (attribution === 'deposit') {
+                let rState = mapStripeRefundStatus(obj.status);
+                let refundAmt = Math.max(0, Math.round(Number(obj.amount || 0)));
+                let verifiedFromProvider = false;
+                let entryChargeId = chargeId;
+                // Re-read failed/canceled refunds directly from Stripe before reopening any settled amount.
+                if (rState === 'failed' || rState === 'canceled' || eventType === 'refund.failed') {
+                  const verified = await verifyStripeRefundFromProvider(stripeSecret, refundId, fetchImpl);
+                  if (!verified.ok) {
+                    throw new SafeOperationError('stripe_refund_verify', verified.code, 503);
+                  }
+                  rState = verified.state || rState;
+                  if (verified.cents !== undefined) refundAmt = verified.cents;
+                  if (verified.chargeId) entryChargeId = verified.chargeId;
+                  verifiedFromProvider = true;
+                }
+                incomingEntries.push({
+                  id: refundId,
+                  cents: refundAmt,
+                  state: rState,
+                  source: 'stripe',
+                  chargeId: entryChargeId,
+                  verifiedFromProvider
+                });
+                if (rState === 'settled') depositRefundId = refundId;
+              }
+            }
+          } else {
+            const refundsObj = obj.refunds as Record<string, unknown> | undefined;
+            const hasExpandedData = Array.isArray(refundsObj?.data);
+            const hasMore = refundsObj?.has_more === true;
+            const chargeAmountCents = Number(obj.amount || 0);
+
+            if (hasExpandedData && !hasMore) {
+              const refundsData = refundsObj!.data as Array<Record<string, unknown>>;
+              for (const r of refundsData) {
+                const rid = cleanStr(r?.id, 120);
+                if (!rid) continue;
+                const attribution = classifyStripeRefundAttribution(r, depLike, knownIds);
+                if (attribution !== 'deposit') continue;
+                let st = mapStripeRefundStatus(r?.status);
+                let amt = Math.max(0, Math.round(Number(r?.amount || 0)));
+                let verifiedFromProvider = false;
+                if (st === 'failed' || st === 'canceled') {
+                  const verified = await verifyStripeRefundFromProvider(stripeSecret, rid, fetchImpl);
+                  if (!verified.ok) {
+                    throw new SafeOperationError('stripe_refund_verify', verified.code, 503);
+                  }
+                  st = verified.state || st;
+                  if (verified.cents !== undefined) amt = verified.cents;
+                  verifiedFromProvider = true;
+                }
+                incomingEntries.push({ id: rid, cents: amt, state: st, source: 'stripe', chargeId, verifiedFromProvider });
+                if (st === 'settled' && !depositRefundId) depositRefundId = rid;
+              }
+            } else if (stripeSecret && (depLike.deposit_payment_intent_id || depLike.deposit_charge_id)) {
+              const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds);
+              if (!full.ok) {
+                throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
+              }
+              for (const e of full.refunds) {
+                incomingEntries.push(e);
+                if (e.state === 'settled' && !depositRefundId) depositRefundId = e.id;
+              }
+            } else if ((!depLike.booking_ref && !depLike.booking_id) || (chargeAmountCents > 0 && chargeAmountCents === depositCap)) {
+              fallbackStandaloneSettled = Math.min(depositCap, Math.max(0, Math.round(Number(obj.amount_refunded || 0))));
             }
           }
-        } else {
-          const refundsObj = obj.refunds as Record<string, unknown> | undefined;
-          const hasExpandedData = Array.isArray(refundsObj?.data);
-          const hasMore = refundsObj?.has_more === true;
-          const chargeAmountCents = Number(obj.amount || 0);
 
-          if (hasExpandedData && !hasMore) {
-            const refundsData = refundsObj!.data as Array<Record<string, unknown>>;
-            for (const r of refundsData) {
-              const rid = cleanStr(r?.id, 120);
-              if (!rid) continue;
-              const attribution = classifyStripeRefundAttribution(r, depLike, knownIds);
-              if (attribution !== 'deposit') continue;
-              const st = mapStripeRefundStatus(r?.status);
-              const amt = Math.max(0, Math.round(Number(r?.amount || 0)));
-              incomingEntries.push({ id: rid, cents: amt, state: st, source: 'stripe', chargeId });
-              if (st === 'settled' && !depositRefundId) depositRefundId = rid;
-            }
-          } else if (stripeSecret && (depLike.deposit_payment_intent_id || depLike.deposit_charge_id)) {
+          // For pre-release deposits with NO prior op:deposit-ledger row, fetch full provider refund list
+          // when a verified failed/canceled refund arrives so any other settled refunds are preserved.
+          const verifiedFailedIds = incomingEntries
+            .filter((e) => e.verifiedFromProvider && (e.state === 'failed' || e.state === 'canceled'))
+            .map((e) => e.id);
+          if (
+            verifiedFailedIds.length > 0 &&
+            !hadPriorLedger &&
+            alreadyDbSettled > 0 &&
+            stripeSecret &&
+            (depLike.deposit_payment_intent_id || depLike.deposit_charge_id)
+          ) {
             const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds);
             if (!full.ok) {
               throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
             }
-            for (const e of full.refunds) {
-              incomingEntries.push(e);
-              if (e.state === 'settled' && !depositRefundId) depositRefundId = e.id;
+            const byId = new Map<string, LedgerRefundEntry>();
+            for (const e of full.refunds) byId.set(e.id, e);
+            for (const e of incomingEntries) byId.set(e.id, e);
+            incomingEntries.length = 0;
+            for (const e of byId.values()) incomingEntries.push(e);
+          }
+
+          let depositRefundedCents = alreadyDbSettled;
+          let handledReopen = false;
+          if (incomingEntries.length > 0) {
+            const merged = await mergeDepositLedger(sbCtx, depLike.id, depositCap, incomingEntries, nowIso);
+            if (!merged.ok) {
+              throw new SafeOperationError('deposit_refund_ledger', 'refund_ledger_unavailable', 503);
             }
-          } else if ((!depLike.booking_ref && !depLike.booking_id) || (chargeAmountCents > 0 && chargeAmountCents === depositCap)) {
-            fallbackStandaloneSettled = Math.min(depositCap, Math.max(0, Math.round(Number(obj.amount_refunded || 0))));
-          }
-        }
-
-        let depositRefundedCents = alreadyDbSettled;
-        if (incomingEntries.length > 0) {
-          const merged = await mergeDepositLedger(sbCtx, depLike.id, depositCap, incomingEntries, nowIso);
-          if (!merged.ok) {
-            throw new SafeOperationError('deposit_refund_ledger', 'refund_ledger_unavailable', 503);
-          }
-          // Recompute strictly from full per-refund-ID ledger (never lowered by out-of-order updates).
-          depositRefundedCents = Math.min(depositCap, Math.max(alreadyDbSettled, merged.ledger.settledCents));
-          if (!depositRefundId && merged.ledger.latestSettledRefundId) {
-            depositRefundId = merged.ledger.latestSettledRefundId;
-          }
-        } else if (fallbackStandaloneSettled > 0) {
-          depositRefundedCents = Math.min(depositCap, Math.max(alreadyDbSettled, fallbackStandaloneSettled));
-        }
-
-        if (depositRefundedCents > 0 && depositRefundedCents >= alreadyDbSettled) {
-          const settledNowIncreased = depositRefundedCents > alreadyDbSettled;
-          const statusNeedsSync = depLike.deposit_status !== 'refunded_full' && (depositCap > 0 && depositRefundedCents >= depositCap);
-          if (settledNowIncreased || statusNeedsSync || (!isRefundObj && depositRefundedCents > 0 && depLike.deposit_status === 'collected')) {
-            if (depositRefundId) eventRefundId = depositRefundId;
-            const fullRefund = depositCap > 0 && depositRefundedCents >= depositCap;
-            const newStatus = fullRefund ? 'refunded_full' : 'refunded_partial';
-            const patchBody: Record<string, unknown> = {
-              deposit_status: newStatus,
-              refunded_amount_cents: depositRefundedCents,
-              refunded_at: nowIso,
-              updated_at: nowIso,
-            };
-            if (depositRefundId) {
-              patchBody.stripe_refund_id = depositRefundId;
-              patchBody.deposit_refund_id = depositRefundId;
+            const legacySettledFailed =
+              !hadPriorLedger &&
+              alreadyDbSettled > 0 &&
+              verifiedFailedIds.length > 0 &&
+              merged.ledger.settledCents < alreadyDbSettled;
+            if (merged.reopenedRefundIds.length > 0 || legacySettledFailed) {
+              const failedRefId = merged.reopenedRefundIds[0] || verifiedFailedIds[0];
+              await flagDepositRefundFailedNeedsReview(sbCtx, depLike, merged.ledger, failedRefId, nowIso);
+              handledReopen = true;
+            } else {
+              // Recompute strictly from full per-refund-ID ledger (never lowered by out-of-order updates).
+              depositRefundedCents = Math.min(depositCap, Math.max(alreadyDbSettled, merged.ledger.settledCents));
+              if (!depositRefundId && merged.ledger.latestSettledRefundId) {
+                depositRefundId = merged.ledger.latestSettledRefundId;
+              }
             }
-
-            const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(depLike.id)}`, {
-              method: 'PATCH',
-              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-              body: JSON.stringify(patchBody),
-            });
-            await assertDbOk(patchDepRes, 'patch_deposit_refund_state');
-
-            const bkPatch: Record<string, unknown> = {
-              deposit_status: newStatus,
-              refunded_amount_cents: depositRefundedCents,
-              refunded_at: nowIso,
-              updated_at: nowIso,
-            };
-            if (fullRefund) bkPatch.deposit_released_at = nowIso;
-            if (depositRefundId) {
-              bkPatch.stripe_refund_id = depositRefundId;
-              bkPatch.deposit_refund_id = depositRefundId;
-            }
-            await syncLinkedBookingForDeposit(sbCtx, depLike, bkPatch);
+          } else if (fallbackStandaloneSettled > 0) {
+            depositRefundedCents = Math.min(depositCap, Math.max(alreadyDbSettled, fallbackStandaloneSettled));
           }
+
+          if (!handledReopen && depositRefundedCents > 0 && depositRefundedCents >= alreadyDbSettled) {
+            const settledNowIncreased = depositRefundedCents > alreadyDbSettled;
+            const statusNeedsSync = depLike.deposit_status !== 'refunded_full' && (depositCap > 0 && depositRefundedCents >= depositCap);
+            if (settledNowIncreased || statusNeedsSync || (!isRefundObj && depositRefundedCents > 0 && depLike.deposit_status === 'collected')) {
+              if (depositRefundId) eventRefundId = depositRefundId;
+              const fullRefund = depositCap > 0 && depositRefundedCents >= depositCap;
+              const newStatus = fullRefund ? 'refunded_full' : 'refunded_partial';
+              const patchBody: Record<string, unknown> = {
+                deposit_status: newStatus,
+                refunded_amount_cents: depositRefundedCents,
+                refunded_at: nowIso,
+                updated_at: nowIso,
+              };
+              if (depositRefundId) {
+                patchBody.stripe_refund_id = depositRefundId;
+                patchBody.deposit_refund_id = depositRefundId;
+              }
+
+              const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(depLike.id)}`, {
+                method: 'PATCH',
+                headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+                body: JSON.stringify(patchBody),
+              });
+              await assertDbOk(patchDepRes, 'patch_deposit_refund_state');
+
+              const bkPatch: Record<string, unknown> = {
+                deposit_status: newStatus,
+                refunded_amount_cents: depositRefundedCents,
+                refunded_at: nowIso,
+                updated_at: nowIso,
+              };
+              if (fullRefund) bkPatch.deposit_released_at = nowIso;
+              if (depositRefundId) {
+                bkPatch.stripe_refund_id = depositRefundId;
+                bkPatch.deposit_refund_id = depositRefundId;
+              }
+              await syncLinkedBookingForDeposit(sbCtx, depLike, bkPatch);
+            }
+          }
+        } finally {
+          await releaseDepositLock(sbCtx, depLike.id, 'webhook', nowIso, lock.leaseToken);
         }
       }
     }

@@ -2,10 +2,12 @@ import { safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-e
 import {
   acquireDepositLock,
   claimNextRefundSeqOp,
+  depositReviewKey,
   extractPaypalOrderIdFromRow,
   fetchAllStripeDepositRefunds,
   fetchPayPalDepositRefunds,
   findClaimOpByKey,
+  flagDepositRefundFailedNeedsReview,
   isPaypalDepositRow,
   listDepositRefundOps,
   mapPaypalRefundStatus,
@@ -318,6 +320,14 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           headers: dbHeaders,
           body: JSON.stringify(patch)
         }), 'ovr_security_deposits');
+        await transitionOp(sb, {
+          key: depositReviewKey(row.id),
+          fromStates: ['op_deposit_review:needs_review'],
+          toState: 'op_deposit_review:resolved',
+          chargeId: `dep:${row.id}`,
+          summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, reason_code: 'claim_hold_released' },
+          nowIso
+        });
 
         return jsonResponse({
           ok: true,
@@ -530,6 +540,14 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
       if (!mergedRes.ok) {
         return jsonResponse(safeErrorPayload('refund_ledger_unavailable', 'Unable to update refund ledger.'), 503, origin);
       }
+      if (mergedRes.reopenedRefundIds.length > 0) {
+        await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, mergedRes.reopenedRefundIds[0], nowIso);
+        return jsonResponse(
+          safeErrorPayload('refund_failed_needs_review', 'A previously settled PayPal refund failed and requires manual review.'),
+          409,
+          origin
+        );
+      }
       const ledger = mergedRes.ledger;
       if (ppStuck.kind === 'found') {
         const st = ppStuck.refund.state;
@@ -630,6 +648,10 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
 
       let idempotencyKey =
         customIdemp || `ovr-pp-claim-resolve-${row.id}-${effectiveReserved + refundAmountCents}`.slice(0, 120);
+      if (!customIdemp && opsRes.ops.some((o) => String(o.payload_summary?.idempotency_key || '') === idempotencyKey && (o.event_type === 'op_deposit_refund:failed' || o.event_type === 'op_deposit_refund:canceled'))) {
+        const nextSeq = opsRes.ops.reduce((m, o) => Math.max(m, Number(o.payload_summary?.seq ?? 0)), 0) + 1;
+        idempotencyKey = `${idempotencyKey}-s${nextSeq}`.slice(0, 120);
+      }
       let claimKey = customIdemp || idempotencyKey;
       let activeOpKey: string;
       let activeSeq: number;
@@ -827,6 +849,14 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
     if (!mergedRes.ok) {
       return jsonResponse(safeErrorPayload('refund_ledger_unavailable', 'Unable to update refund ledger.'), 503, origin);
     }
+    if (mergedRes.reopenedRefundIds.length > 0) {
+      await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, mergedRes.reopenedRefundIds[0], nowIso);
+      return jsonResponse(
+        safeErrorPayload('refund_failed_needs_review', 'A previously settled Stripe refund failed and requires manual review.'),
+        409,
+        origin
+      );
+    }
     const ledger = mergedRes.ledger;
     if (stStuck.kind === 'found') {
       const st = stStuck.refund.state;
@@ -933,6 +963,10 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
     const reason = VALID_REASONS.has(reasonRaw) ? reasonRaw : 'requested_by_customer';
     let idempotencyKey =
       customIdemp || `ovr-claim-resolve-${row.id}-${effectiveReserved + refundAmountCents}`.slice(0, 120);
+    if (!customIdemp && opsRes.ops.some((o) => String(o.payload_summary?.idempotency_key || '') === idempotencyKey && (o.event_type === 'op_deposit_refund:failed' || o.event_type === 'op_deposit_refund:canceled'))) {
+      const nextSeq = opsRes.ops.reduce((m, o) => Math.max(m, Number(o.payload_summary?.seq ?? 0)), 0) + 1;
+      idempotencyKey = `${idempotencyKey}-s${nextSeq}`.slice(0, 120);
+    }
     let claimKey = customIdemp || idempotencyKey;
     let activeOpKey: string;
     let activeSeq: number;

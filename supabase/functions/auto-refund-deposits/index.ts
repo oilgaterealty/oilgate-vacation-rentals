@@ -5,6 +5,7 @@ import {
   extractPaypalOrderIdFromRow,
   fetchAllStripeDepositRefunds,
   fetchPayPalDepositRefunds,
+  flagDepositRefundFailedNeedsReview,
   isPaypalDepositRow,
   listDepositRefundOps,
   mapPaypalRefundStatus,
@@ -370,6 +371,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           await recordError(row, 'refund_ledger_unavailable', mergedRes.status);
           continue;
         }
+        if (mergedRes.reopenedRefundIds.length > 0) {
+          await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, mergedRes.reopenedRefundIds[0], nowIso);
+          errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: 'refund_failed_needs_review' });
+          continue;
+        }
         const ledger = mergedRes.ledger;
         const effectiveSettled = Math.min(depositCap, Math.max(alreadyRefundedDb, ledger.settledCents));
         const effectiveReserved = Math.min(depositCap, Math.max(effectiveSettled + ledger.pendingCents, ledger.reservedCents));
@@ -571,6 +577,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       const mergedRes = await mergeDepositLedger(sb, row.id, depositCap, existingStripe.refunds, nowIso);
       if (!mergedRes.ok) {
         await recordError(row, 'refund_ledger_unavailable', mergedRes.status);
+        continue;
+      }
+      if (mergedRes.reopenedRefundIds.length > 0) {
+        await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, mergedRes.reopenedRefundIds[0], nowIso);
+        errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: 'refund_failed_needs_review' });
         continue;
       }
       const ledger = mergedRes.ledger;
