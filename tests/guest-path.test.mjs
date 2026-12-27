@@ -642,6 +642,88 @@ test('9. Editing a previously invalid date field to a valid date clears aria-inv
   }
 });
 
+test('10. Property booking forms declare action="/direct/checkout.html" method="get" fallback alongside data-book and novalidate', () => {
+  for (const page of PROPERTY_PAGES) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    const formMatch = html.match(/<form\b[^>]*\bdata-book\b[^>]*>/i);
+    assert.ok(formMatch, `${page.file} must contain <form data-book>`);
+    const tag = formMatch[0];
+    assert.match(tag, /\baction="\/direct\/checkout\.html"/i, `${page.file} form must declare action="/direct/checkout.html"`);
+    assert.match(tag, /\bmethod="get"/i, `${page.file} form must declare method="get"`);
+    assert.match(tag, /\bnovalidate\b/i, `${page.file} form must keep novalidate`);
+    assert.match(tag, /\baria-labelledby="stay-\d+-dates-title"/i, `${page.file} form must keep aria-labelledby`);
+  }
+});
+
+test('11. Out-of-range ?guests= values clamp to 1-6 and show an inline notice without losing date messages', () => {
+  const in10 = localIsoOffset(10);
+  const in13 = localIsoOffset(13);
+
+  // ?guests=0 without dates -> clamped to 1 with inline notice
+  let state = runV5Runtime({
+    pathname: '/unit-1-at-oilgate-at-oakdale.html',
+    search: '?guests=0',
+    stayId: '603326',
+  });
+  assert.equal(state.guestsSelect.value, '1', '?guests=0 must clamp to 1');
+  assert.match(state.msgEl.textContent, /adjusted from 0 to 1/i, '?guests=0 must show inline adjustment notice');
+  assert.match(state.msgEl.textContent, /1[–-]6 guests/i, '?guests=0 notice must explain 1-6 guest limit');
+
+  // ?guests=7 without dates -> clamped to 6 with inline notice
+  state = runV5Runtime({
+    pathname: '/unit-2-at-oilgate-at-oakdale.html',
+    search: '?guests=7',
+    stayId: '603323',
+  });
+  assert.equal(state.guestsSelect.value, '6', '?guests=7 must clamp to 6');
+  assert.match(state.msgEl.textContent, /adjusted from 7 to 6/i, '?guests=7 must show inline adjustment notice');
+  assert.match(state.msgEl.textContent, /1[–-]6 guests/i, '?guests=7 notice must explain 1-6 guest limit');
+
+  // Valid ?guests=4 without dates -> no clamping notice
+  state = runV5Runtime({
+    pathname: '/oilgate-at-parkgate.html',
+    search: '?guests=4',
+    stayId: '728474',
+  });
+  assert.equal(state.guestsSelect.value, '4', 'valid ?guests=4 must be preserved');
+  assert.equal(state.msgEl.textContent, '', 'valid ?guests=4 without dates must not show a clamping notice');
+
+  // Clamped ?guests=7 combined with valid dates -> keeps pre-filled notice AND guest-limit notice
+  state = runV5Runtime({
+    pathname: '/index.html',
+    search: `?checkin=${in10}&checkout=${in13}&guests=7`,
+    stayId: '603326',
+    withStayPicker: true,
+  });
+  assert.equal(state.guestsSelect.value, '6');
+  assert.equal(state.arrivalInput.value, in10);
+  assert.equal(state.departureInput.value, in13);
+  assert.match(state.msgEl.textContent, /Your stay dates are pre-filled/i, 'must keep pre-filled dates message');
+  assert.match(state.msgEl.textContent, /adjusted from 7 to 6/i, 'must append guest-limit clamping notice');
+
+  // Clamped ?guests=0 combined with check-in only -> keeps pre-filled notice AND guest-limit notice
+  state = runV5Runtime({
+    pathname: '/unit-1-at-oilgate-at-oakdale.html',
+    search: `?checkin=${in10}&guests=0`,
+    stayId: '603326',
+  });
+  assert.equal(state.guestsSelect.value, '1');
+  assert.equal(state.arrivalInput.value, in10);
+  assert.match(state.msgEl.textContent, /Your stay dates are pre-filled/i);
+  assert.match(state.msgEl.textContent, /adjusted from 0 to 1/i);
+
+  // Clamped ?guests=9 combined with invalid date -> keeps date error AND guest-limit notice
+  state = runV5Runtime({
+    pathname: '/unit-1-at-oilgate-at-oakdale.html',
+    search: '?checkin=2026-02-31&guests=9',
+    stayId: '603326',
+  });
+  assert.equal(state.guestsSelect.value, '6');
+  assert.equal(state.arrivalInput.value, '');
+  assert.match(state.msgEl.textContent, /dates in this link are not valid/i, 'must keep invalid date error visible');
+  assert.match(state.msgEl.textContent, /adjusted from 9 to 6/i, 'must preserve guest-limit notice alongside date error');
+});
+
 const PROPERTIES = [
   {
     name: 'Oakdale / Unit 1',
@@ -1105,11 +1187,16 @@ async function openIsolatedPage(cdp, localOrigin, viewport, networkAudit) {
     }
   });
 
+  const pageLocal404s = [];
+
   const offResponse = cdp.on('Network.responseReceived', (params, evSessionId) => {
     if (evSessionId !== sessionId) return;
     const url = params.response?.url || '';
     if (!isAllowedRequestUrl(url, localOrigin)) {
       networkAudit.externalResponsesBypassed.push(url);
+    } else if (params.response?.status === 404) {
+      pageLocal404s.push(url);
+      networkAudit.local404Urls.push(url);
     }
   });
 
@@ -1181,7 +1268,71 @@ async function openIsolatedPage(cdp, localOrigin, viewport, networkAudit) {
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
   }
 
-  return { send, evaluate, waitForCondition, waitForLoad, navigate, close };
+  return {
+    send,
+    evaluate,
+    waitForCondition,
+    waitForLoad,
+    navigate,
+    close,
+    getLocal404s: () => [...pageLocal404s],
+  };
+}
+
+async function verifyPageImagesLoaded(page, label) {
+  const result = await page.evaluate(`(async () => {
+    const imgs = [...document.querySelectorAll('img')].filter((img) => {
+      const isUnopenedLightboxPlaceholder =
+        img.hasAttribute('data-lb-img') && Boolean(img.closest('#lightbox-modal[hidden]'));
+      return !isUnopenedLightboxPlaceholder;
+    });
+
+    await Promise.all(
+      imgs.map((img) => {
+        if (img.loading === 'lazy') img.loading = 'eager';
+        if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+        return new Promise((resolve) => {
+          const timer = setTimeout(resolve, 6000);
+          const done = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          img.addEventListener('load', done, { once: true });
+          img.addEventListener('error', done, { once: true });
+        });
+      })
+    );
+
+    const broken = imgs
+      .filter((img) => !img.complete || img.naturalWidth <= 0)
+      .map((img) => img.getAttribute('src') || img.outerHTML.slice(0, 120));
+
+    return { total: imgs.length, broken };
+  })()`);
+
+  assert.ok(result.total > 0, `${label} should render at least one image`);
+  assert.deepEqual(
+    result.broken,
+    [],
+    `${label} has broken images (naturalWidth <= 0): ${result.broken.join(', ')}`
+  );
+}
+
+async function removeDirWithRetries(dirPath, { maxAttempts = 15, delayMs = 150 } = {}) {
+  if (!dirPath) return;
+  const retryableCodes = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await fs.promises.rm(dirPath, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      if (!retryableCodes.has(err?.code) || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 async function terminateProcess(proc) {
@@ -1228,6 +1379,7 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
   const networkAudit = {
     blockedExternalUrls: [],
     externalResponsesBypassed: [],
+    local404Urls: [],
   };
 
   before(async () => {
@@ -1252,8 +1404,8 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }
-    if (userDataDir && fs.existsSync(userDataDir)) {
-      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    if (userDataDir) {
+      await removeDirWithRetries(userDataDir);
     }
   });
 
@@ -1293,7 +1445,23 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
             `${property.file} has <img> elements missing non-empty alt text: ${imageAudit.missingAlt.join(', ')}`
           );
 
-          // 2. Phone readability check (375x812): zero horizontal overflow & readable body font sizes
+          // 2. Phone & desktop overflow + phone readability check
+          const overflowMetrics = await page.evaluate(`(() => ({
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+          }))()`);
+          assert.ok(
+            overflowMetrics.scrollWidth <= overflowMetrics.innerWidth,
+            `${property.file} at ${viewport.label} has horizontal overflow: scrollWidth=${overflowMetrics.scrollWidth} > innerWidth=${overflowMetrics.innerWidth}`
+          );
+
+          await verifyPageImagesLoaded(page, `${property.file} (${viewport.label})`);
+          assert.deepEqual(
+            page.getLocal404s(),
+            [],
+            `${property.file} (${viewport.label}) had local 404 responses: ${page.getLocal404s().join(', ')}`
+          );
+
           if (viewport.mobile) {
             const layoutMetrics = await page.evaluate(`(() => {
               const docEl = document.documentElement;
@@ -1588,7 +1756,382 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     }
   }
 
-  test('CDP Fetch blocker prevented all external network requests from bypassing local origin', () => {
+  for (const viewport of VIEWPORTS) {
+    test(`index.html on ${viewport.label}: stay picker, discovery cards, overflow, images & zero local 404s`, async () => {
+      const page = await openIsolatedPage(cdp, localOrigin, viewport, networkAudit);
+      try {
+        await page.navigate(`${localOrigin}/index.html`);
+        await page.waitForCondition(
+          `Boolean(document.querySelector('form[data-book] [name="arrival"]')?.min)`,
+          { description: 'v5.js booking form initialization on index.html' }
+        );
+
+        const layoutMetrics = await page.evaluate(`(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          bodySize: parseFloat(getComputedStyle(document.body).fontSize) || 0,
+        }))()`);
+        assert.ok(
+          layoutMetrics.scrollWidth <= layoutMetrics.innerWidth,
+          `index.html at ${viewport.label} has horizontal overflow: scrollWidth=${layoutMetrics.scrollWidth} > innerWidth=${layoutMetrics.innerWidth}`
+        );
+        if (viewport.mobile) {
+          assert.ok(layoutMetrics.bodySize >= 14, `index.html body font size (${layoutMetrics.bodySize}px) should be >= 14px on phone`);
+        }
+
+        // Verify [data-stay-picker] interactive selection
+        const pickerResult = await page.evaluate(`(() => {
+          const picker = document.querySelector('[data-stay-picker]');
+          const trigger = picker?.querySelector('.stay-trigger');
+          const popover = picker?.querySelector('.stay-popover');
+          const hiddenStay = picker?.querySelector('input[name="stay"]');
+          const parkgateOpt = picker?.querySelector('[role="option"][data-id="728474"]');
+          if (!picker || !trigger || !popover || !hiddenStay || !parkgateOpt) return { ok: false };
+          const initiallyHidden = popover.hidden;
+          trigger.click();
+          const opened = !popover.hidden && trigger.getAttribute('aria-expanded') === 'true';
+          parkgateOpt.click();
+          const closedAfterSelect = popover.hidden;
+          const selectedValue = hiddenStay.value;
+          const triggerName = (picker.querySelector('.stay-trigger-name')?.textContent || '').trim();
+          const ariaSelected = parkgateOpt.getAttribute('aria-selected');
+          return { ok: true, initiallyHidden, opened, closedAfterSelect, selectedValue, triggerName, ariaSelected };
+        })()`);
+        assert.equal(pickerResult.ok, true, 'index.html must render interactive [data-stay-picker]');
+        assert.equal(pickerResult.initiallyHidden, true, '[data-stay-picker] popover should start hidden');
+        assert.equal(pickerResult.opened, true, 'clicking stay trigger should open popover');
+        assert.equal(pickerResult.closedAfterSelect, true, 'selecting an option should close popover');
+        assert.equal(pickerResult.selectedValue, '728474', 'selecting Parkgate must update hidden stay input');
+        assert.equal(pickerResult.triggerName, 'Oilgate at Parkgate', 'selecting Parkgate must update trigger label');
+        assert.equal(pickerResult.ariaSelected, 'true', 'selected option must set aria-selected="true"');
+
+        // Verify 3 discovery cards link to the 3 property pages
+        const cards = await page.evaluate(`(() =>
+          [...document.querySelectorAll('.cards a.card')].map((a) => ({
+            href: a.getAttribute('href') || '',
+            title: (a.querySelector('h3')?.textContent || '').trim(),
+            facts: (a.querySelector('.card-facts')?.textContent || '').trim(),
+          }))
+        )()`);
+        assert.deepEqual(
+          cards.map((c) => c.href),
+          [
+            'unit-1-at-oilgate-at-oakdale.html',
+            'unit-2-at-oilgate-at-oakdale.html',
+            'oilgate-at-parkgate.html',
+          ],
+          'index.html discovery cards must link to all three property pages'
+        );
+        for (const card of cards) {
+          assert.ok(card.title.length > 0, 'discovery card must have a heading');
+          assert.match(card.facts, /3 bedrooms/i, 'discovery card must show bedroom facts');
+        }
+
+        await verifyPageImagesLoaded(page, `index.html (${viewport.label})`);
+        assert.deepEqual(
+          page.getLocal404s(),
+          [],
+          `index.html (${viewport.label}) had local 404 responses: ${page.getLocal404s().join(', ')}`
+        );
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  test('Connected funnel: index.html discovery card -> property page -> /direct/checkout.html', async () => {
+    const page = await openIsolatedPage(cdp, localOrigin, VIEWPORTS[1], networkAudit);
+    try {
+      await page.navigate(`${localOrigin}/index.html`);
+
+      const propLoadPromise = page.waitForLoad(15000);
+      await page.evaluate(`document.querySelector('.cards a.card[href="oilgate-at-parkgate.html"]').click()`);
+      await propLoadPromise;
+
+      await page.waitForCondition(
+        `location.pathname === '/oilgate-at-parkgate.html' && Boolean(document.querySelector('form[data-book] [name="arrival"]')?.min)`,
+        { description: 'Parkgate page navigation and v5.js initialization' }
+      );
+
+      const arrivalFuture = isoDateDaysFromToday(35);
+      const departureFuture = isoDateDaysFromToday(38);
+      await page.evaluate(`(() => {
+        const form = document.querySelector('form[data-book]');
+        const inEl = form.querySelector('[name="arrival"]');
+        const outEl = form.querySelector('[name="departure"]');
+        const guestsEl = form.querySelector('[name="guests"]');
+        inEl.value = ${JSON.stringify(arrivalFuture)};
+        inEl.dispatchEvent(new Event('change', { bubbles: true }));
+        outEl.value = ${JSON.stringify(departureFuture)};
+        outEl.dispatchEvent(new Event('change', { bubbles: true }));
+        guestsEl.value = '4';
+        guestsEl.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+
+      const checkoutLoadPromise = page.waitForLoad(15000);
+      await page.evaluate(`document.querySelector('form[data-book] button[type="submit"]').click()`);
+      await checkoutLoadPromise;
+
+      await page.waitForCondition(
+        `(() => {
+          if (!location.pathname.endsWith('/direct/checkout.html')) return false;
+          const total = document.querySelector('[data-up-total]')?.textContent?.trim() || '';
+          return /^\\$[\\d,]+\\.\\d{2}$/.test(total) && total !== '$0.00';
+        })()`,
+        { description: 'direct/checkout.html hydration from connected funnel' }
+      );
+
+      const checkoutState = await page.evaluate(`(() => ({
+        pathname: location.pathname,
+        stay: document.querySelector('#up-stay-select')?.value || '',
+        arrival: document.querySelector('#up-arrival')?.value || '',
+        departure: document.querySelector('#up-departure')?.value || '',
+        guests: document.querySelector('#up-guests')?.value || '',
+        total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
+      }))()`);
+
+      const expectedQuote = calculateStayQuote({
+        propertyId: '728474',
+        arrival: arrivalFuture,
+        departure: departureFuture,
+        guests: 4,
+        pricesData: FAKE_PRICES_DATA,
+        includeDeposit: true,
+      });
+      assert.equal(expectedQuote.ok, true);
+      assert.equal(checkoutState.pathname, '/direct/checkout.html');
+      assert.equal(checkoutState.stay, '728474');
+      assert.equal(checkoutState.arrival, arrivalFuture);
+      assert.equal(checkoutState.departure, departureFuture);
+      assert.equal(checkoutState.guests, '4');
+      assert.equal(checkoutState.total, expectedQuote.formatted.total);
+      assert.deepEqual(page.getLocal404s(), [], `Connected funnel had local 404s: ${page.getLocal404s().join(', ')}`);
+    } finally {
+      await page.close();
+    }
+  });
+
+  for (const viewport of VIEWPORTS) {
+    test(`direct/checkout.html on ${viewport.label}: interactive validation, deposit tiers ($100/$500/$1,000), Test Mode preview & health`, async () => {
+      const page = await openIsolatedPage(cdp, localOrigin, viewport, networkAudit);
+      try {
+        const arrival = isoDateDaysFromToday(30);
+        const depShort = isoDateDaysFromToday(33);   // 3 nights -> $100 deposit
+        const depWeekly = isoDateDaysFromToday(40);  // 10 nights -> $500 deposit
+        const depMonthly = isoDateDaysFromToday(60); // 30 nights -> $1,000 deposit
+
+        await page.navigate(
+          `${localOrigin}/direct/checkout.html?stay=603326&arrival=${arrival}&departure=${depShort}&guests=3`
+        );
+        await page.waitForCondition(
+          `Boolean(document.querySelector('#up-stay-select') && /^\\$[\\d,]+\\.\\d{2}$/.test((document.querySelector('[data-up-total]')?.textContent || '').trim()))`,
+          { description: `direct/checkout.html hydration on ${viewport.label}` }
+        );
+
+        const overflow = await page.evaluate(`(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        }))()`);
+        assert.ok(
+          overflow.scrollWidth <= overflow.innerWidth,
+          `direct/checkout.html at ${viewport.label} has horizontal overflow: scrollWidth=${overflow.scrollWidth} > innerWidth=${overflow.innerWidth}`
+        );
+
+        await verifyPageImagesLoaded(page, `direct/checkout.html (${viewport.label})`);
+
+        // 1. Empty guest validation blocks Test Mode preview and surfaces inline field errors
+        const validationState = await page.evaluate(`(() => {
+          document.querySelector('[data-up-preview-submit]').click();
+          return {
+            nameErrHidden: document.querySelector('#up-err-name')?.hidden,
+            emailErrHidden: document.querySelector('#up-err-email')?.hidden,
+            phoneErrHidden: document.querySelector('#up-err-phone')?.hidden,
+            termsErrHidden: document.querySelector('#up-err-terms')?.hidden,
+            nameInvalid: document.querySelector('#up-guest-name')?.getAttribute('aria-invalid'),
+            statusHidden: document.querySelector('[data-up-return-status]')?.hidden,
+          };
+        })()`);
+        assert.equal(validationState.nameErrHidden, false, 'empty guest name must show #up-err-name');
+        assert.equal(validationState.emailErrHidden, false, 'empty email must show #up-err-email');
+        assert.equal(validationState.phoneErrHidden, false, 'empty phone must show #up-err-phone');
+        assert.equal(validationState.termsErrHidden, false, 'unchecked terms must show #up-err-terms');
+        assert.equal(validationState.nameInvalid, 'true', 'empty guest name must set aria-invalid="true"');
+        assert.equal(validationState.statusHidden, true, 'invalid guest details must not complete test preview');
+
+        // 2. Dynamic deposit tiers: 3 nights ($100), 10 nights ($500), 30 nights ($1,000)
+        const tiers = [
+          { departure: depShort, expectedDeposit: '$100.00' },
+          { departure: depWeekly, expectedDeposit: '$500.00' },
+          { departure: depMonthly, expectedDeposit: '$1,000.00' },
+        ];
+        for (const tier of tiers) {
+          const tierState = await page.evaluate(`(() => {
+            const dep = document.querySelector('#up-departure');
+            dep.value = ${JSON.stringify(tier.departure)};
+            dep.dispatchEvent(new Event('change', { bubbles: true }));
+            return {
+              deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
+              total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
+            };
+          })()`);
+          const expected = calculateStayQuote({
+            propertyId: '603326',
+            arrival,
+            departure: tier.departure,
+            guests: 3,
+            pricesData: FAKE_PRICES_DATA,
+            includeDeposit: true,
+          });
+          assert.equal(expected.ok, true);
+          assert.equal(tierState.deposit, tier.expectedDeposit, `departure ${tier.departure} should select ${tier.expectedDeposit} deposit tier`);
+          assert.equal(tierState.total, expected.formatted.total, `departure ${tier.departure} total should match quote`);
+        }
+
+        // 3. Valid guest details + Run test checkout in safe Test Mode
+        const previewState = await page.evaluate(`(() => {
+          document.querySelector('#up-guest-name').value = 'Alex Jordan';
+          document.querySelector('#up-guest-email').value = 'alex.test@example.com';
+          document.querySelector('#up-guest-phone').value = '3305550142';
+          document.querySelector('#up-terms').checked = true;
+          document.querySelector('[data-up-preview-submit]').click();
+          return {
+            statusHidden: document.querySelector('[data-up-return-status]')?.hidden,
+            statusText: (document.querySelector('[data-up-return-status]')?.textContent || '').trim(),
+            msgText: (document.querySelector('[data-up-msg]')?.textContent || '').trim(),
+          };
+        })()`);
+        assert.equal(previewState.statusHidden, false, 'valid test checkout should show status banner');
+        assert.match(previewState.statusText, /Test preview verified/i);
+        assert.match(previewState.statusText, /No charge was made/i);
+        assert.match(previewState.msgText, /Test checkout flow validated cleanly/i);
+
+        assert.deepEqual(
+          page.getLocal404s(),
+          [],
+          `direct/checkout.html (${viewport.label}) had local 404 responses: ${page.getLocal404s().join(', ')}`
+        );
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  for (const viewport of VIEWPORTS) {
+    test(`404.html on ${viewport.label}: recovery links, navigation, overflow, images & zero local 404s`, async () => {
+      const page = await openIsolatedPage(cdp, localOrigin, viewport, networkAudit);
+      try {
+        await page.navigate(`${localOrigin}/404.html`);
+
+        const pageInfo = await page.evaluate(`(() => ({
+          title: (document.querySelector('#hero-title')?.textContent || '').trim(),
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          recoveryHrefs: [...document.querySelectorAll('#availability a[href]')].map((a) => a.getAttribute('href') || ''),
+        }))()`);
+
+        assert.ok(pageInfo.title.length > 0, '404.html must render a hero heading');
+        assert.ok(
+          pageInfo.scrollWidth <= pageInfo.innerWidth,
+          `404.html at ${viewport.label} has horizontal overflow: scrollWidth=${pageInfo.scrollWidth} > innerWidth=${pageInfo.innerWidth}`
+        );
+        assert.deepEqual(
+          pageInfo.recoveryHrefs,
+          [
+            '/index.html',
+            '/unit-1-at-oilgate-at-oakdale.html',
+            '/unit-2-at-oilgate-at-oakdale.html',
+            '/oilgate-at-parkgate.html',
+          ],
+          '404.html must provide recovery links to homepage and all three properties'
+        );
+
+        await verifyPageImagesLoaded(page, `404.html (${viewport.label})`);
+
+        // Click recovery link to homepage and confirm navigation succeeds
+        const homeLoadPromise = page.waitForLoad(15000);
+        await page.evaluate(`document.querySelector('#availability a[href="/index.html"]').click()`);
+        await homeLoadPromise;
+        const landedPath = await page.evaluate(`location.pathname`);
+        assert.equal(landedPath, '/index.html', '404.html Back to homepage link must navigate to /index.html');
+
+        assert.deepEqual(
+          page.getLocal404s(),
+          [],
+          `404.html (${viewport.label}) had local 404 responses: ${page.getLocal404s().join(', ')}`
+        );
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  test('Pepper concierge handoff pre-fills homepage stay picker, dates, and guest count', async () => {
+    const page = await openIsolatedPage(cdp, localOrigin, VIEWPORTS[1], networkAudit);
+    try {
+      await page.navigate(`${localOrigin}/index.html`);
+      await page.waitForCondition(
+        `Boolean(document.querySelector('.pepper-fab'))`,
+        { description: 'Pepper concierge FAB mount on index.html' }
+      );
+
+      const checkin = isoDateDaysFromToday(42);
+      const checkout = isoDateDaysFromToday(45);
+
+      // Open Pepper drawer and submit a stay request
+      const opened = await page.evaluate(`(() => {
+        const fab = document.querySelector('.pepper-fab');
+        const drawer = document.querySelector('#pepper-drawer');
+        fab.click();
+        return !drawer.hidden && fab.getAttribute('aria-expanded') === 'true';
+      })()`);
+      assert.equal(opened, true, 'clicking .pepper-fab should open #pepper-drawer');
+
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        const form = document.querySelector('.pepper-form');
+        input.value = ${JSON.stringify(`Book Parkgate from ${checkin} to ${checkout} for 4 guests`)};
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+
+      await page.waitForCondition(
+        `Boolean(document.querySelector('.pepper-reserve-cta'))`,
+        { description: 'Pepper deterministic stay reply with Reserve CTA' }
+      );
+
+      const ctaHref = await page.evaluate(`document.querySelector('.pepper-reserve-cta')?.getAttribute('href') || ''`);
+      assert.ok(ctaHref.includes(`checkin=${checkin}`), `Pepper CTA href (${ctaHref}) must include checkin=${checkin}`);
+      assert.ok(ctaHref.includes(`checkout=${checkout}`), `Pepper CTA href (${ctaHref}) must include checkout=${checkout}`);
+      assert.ok(ctaHref.includes('guests=4'), `Pepper CTA href (${ctaHref}) must include guests=4`);
+
+      const handoffLoadPromise = page.waitForLoad(15000);
+      await page.evaluate(`document.querySelector('.pepper-reserve-cta').click()`);
+      await handoffLoadPromise;
+
+      await page.waitForCondition(
+        `document.querySelector('form[data-book] [name="arrival"]')?.value === ${JSON.stringify(checkin)}`,
+        { description: 'Homepage booking form pre-fill from Pepper CTA handoff' }
+      );
+
+      const prefilled = await page.evaluate(`(() => ({
+        stay: document.querySelector('form[data-book] input[name="stay"]')?.value || '',
+        arrival: document.querySelector('form[data-book] [name="arrival"]')?.value || '',
+        departure: document.querySelector('form[data-book] [name="departure"]')?.value || '',
+        guests: document.querySelector('form[data-book] [name="guests"]')?.value || '',
+        msg: (document.querySelector('form[data-book] [data-book-msg]')?.textContent || '').trim(),
+      }))()`);
+
+      assert.equal(prefilled.stay, '728474', 'Pepper handoff must select Parkgate (728474)');
+      assert.equal(prefilled.arrival, checkin, 'Pepper handoff must pre-fill check-in date');
+      assert.equal(prefilled.departure, checkout, 'Pepper handoff must pre-fill check-out date');
+      assert.equal(prefilled.guests, '4', 'Pepper handoff must pre-fill guest count');
+      assert.match(prefilled.msg, /Your stay dates are pre-filled/i, 'Pepper handoff must show pre-filled notice');
+      assert.deepEqual(page.getLocal404s(), [], `Pepper handoff had local 404s: ${page.getLocal404s().join(', ')}`);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('CDP Fetch blocker prevented all external network requests and zero local 404 responses occurred', () => {
     assert.deepEqual(
       networkAudit.externalResponsesBypassed,
       [],
@@ -1597,6 +2140,11 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     assert.ok(
       networkAudit.blockedExternalUrls.length > 0,
       'Expected CDP Fetch blocker to intercept external requests (e.g. Google Fonts / external scripts)'
+    );
+    assert.deepEqual(
+      networkAudit.local404Urls,
+      [],
+      `Local 404 responses detected during browser suite: ${networkAudit.local404Urls.join(', ')}`
     );
   });
 });
@@ -2040,7 +2588,115 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
 
 });
 
-test('10. Shared mobile tap targets in v5.css meet 44px touch height and 404.html loads Oilgate ID assets', () => {
+test('10. Editable HTML pages use production og:image, canonical/noindex metadata, and valid VacationRental JSON-LD', () => {
+  const PRODUCTION_ORIGIN = 'https://vacationrentals.oilgaterealty.com';
+  const editablePages = [
+    {
+      file: 'unit-1-at-oilgate-at-oakdale.html',
+      name: 'Oakdale / Unit 1',
+      imagePath: 'v4-preview/photos/u1/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: 'unit-2-at-oilgate-at-oakdale.html',
+      name: 'Oakdale / Unit 2',
+      imagePath: 'v4-preview/photos/u2/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: 'oilgate-at-parkgate.html',
+      name: 'Oilgate at Parkgate',
+      imagePath: 'v4-preview/photos/pg/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: '404.html',
+      name: null,
+      imagePath: 'v5-preview/img/experience-oakdale-exterior.webp',
+      isProperty: false,
+    },
+  ];
+
+  for (const page of editablePages) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+    assert.ok(headMatch, `${page.file} must have a <head> block`);
+    const head = headMatch[1];
+
+    // Reject legacy GitHub Pages domain anywhere in the editable page
+    assert.equal(
+      html.includes('oilgaterealty.github.io'),
+      false,
+      `${page.file} must not reference oilgaterealty.github.io`
+    );
+
+    // Verify og:image uses custom production domain and points to an existing local asset
+    const ogImageMatch = head.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+    assert.ok(ogImageMatch, `${page.file} must declare og:image`);
+    const expectedImageUrl = `${PRODUCTION_ORIGIN}/${page.imagePath}`;
+    assert.equal(
+      ogImageMatch[1],
+      expectedImageUrl,
+      `${page.file} og:image must point to ${expectedImageUrl}`
+    );
+    assert.equal(
+      fs.existsSync(path.join(ROOT, page.imagePath)),
+      true,
+      `${page.file} og:image asset ${page.imagePath} must exist in repository`
+    );
+
+    if (page.isProperty) {
+      const expectedCanonical = `${PRODUCTION_ORIGIN}/${page.file}`;
+      const canonicalMatch = head.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i);
+      assert.ok(canonicalMatch, `${page.file} must declare a canonical link`);
+      assert.equal(
+        canonicalMatch[1],
+        expectedCanonical,
+        `${page.file} canonical link must self-reference ${expectedCanonical}`
+      );
+
+      // Parse and validate VacationRental JSON-LD structured data
+      const ldMatches = [...head.matchAll(/<script\s+type="application\/ld\+json">([\s\S]*?)<\/script>/gi)];
+      assert.equal(ldMatches.length, 1, `${page.file} must contain exactly one JSON-LD script block`);
+      const ld = JSON.parse(ldMatches[0][1]);
+      assert.equal(ld['@context'], 'https://schema.org');
+      assert.equal(ld['@type'], 'VacationRental');
+      assert.equal(ld.name, page.name);
+      assert.ok(typeof ld.description === 'string' && ld.description.includes(page.name));
+      assert.equal(ld.url, expectedCanonical);
+      assert.equal(ld.image, expectedImageUrl);
+      assert.deepEqual(ld.address, {
+        '@type': 'PostalAddress',
+        addressLocality: 'Akron',
+        addressRegion: 'OH',
+        addressCountry: 'US',
+      });
+      assert.equal(ld.email, 'oilgaterealty@gmail.com');
+      assert.equal(ld.checkinTime, '15:00');
+      assert.equal(ld.checkoutTime, '11:00');
+      assert.equal(ld.petsAllowed, false);
+      assert.equal(ld.numberOfRooms, 3);
+      assert.equal(ld.numberOfBathroomsTotal, 1);
+      assert.deepEqual(ld.occupancy, {
+        '@type': 'QuantitativeValue',
+        maxValue: 6,
+      });
+    } else {
+      assert.match(
+        head,
+        /<meta\s+name="robots"\s+content="noindex"\s*\/?>/i,
+        '404.html must declare <meta name="robots" content="noindex">'
+      );
+      assert.equal(
+        /<link\s+rel="canonical"/i.test(head),
+        false,
+        '404.html must not declare a canonical link'
+      );
+    }
+  }
+});
+
+test('11. Shared mobile tap targets in v5.css meet 44px touch height and 404.html loads Oilgate ID assets', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
   const html404 = fs.readFileSync(path.join(ROOT, '404.html'), 'utf8');
 
