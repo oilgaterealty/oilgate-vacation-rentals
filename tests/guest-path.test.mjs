@@ -14,6 +14,12 @@ import {
   resolveNightlyRateCents,
   parseCheckoutUrlMode,
 } from '../payments/payments-core.js';
+import {
+  SAFE as PEPPER_SAFE,
+  answer as pepperAnswer,
+  detectIntent as pepperDetectIntent,
+  safeReply as pepperSafeReply,
+} from '../v5-preview/assets/pepper-core.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -3573,3 +3579,93 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
     );
   });
 });
+
+describe('Pepper December 2026 facts and safeReply deposit refund guard', () => {
+  const PEPPER_KNOWLEDGE = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-knowledge.json'), 'utf8')
+  );
+
+  test('1. Pepper answers Unit 2 beds, piano, parking, cameras, lockbox check-in, and shared laundry accurately', () => {
+    const beds = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('What beds are in Unit 2?'), { text: 'What beds are in Unit 2?' });
+    assert.notEqual(beds, PEPPER_SAFE);
+    assert.match(beds, /2\s+queen/i);
+    assert.match(beds, /Penthouse Suite/i);
+    assert.match(beds, /Angel Room/i);
+    assert.match(beds, /1\s+double/i);
+
+    const piano = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Does Unit 2 have a piano?'), { text: 'Does Unit 2 have a piano?' });
+    assert.notEqual(piano, PEPPER_SAFE);
+    assert.match(piano, /does not have a piano|no piano|only Unit 1/i);
+
+    const parking = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Where do I park at Unit 2?'), { text: 'Where do I park at Unit 2?' });
+    assert.notEqual(parking, PEPPER_SAFE);
+    assert.match(parking, /Oakdale Unit 2 guests have free driveway parking/i);
+    assert.doesNotMatch(parking, /Unit 2[^.]*street parking/i);
+
+    const cameras = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Are there security cameras?'), { text: 'Are there security cameras?' });
+    assert.notEqual(cameras, PEPPER_SAFE);
+    assert.match(cameras, /outdoor security camera/i);
+    assert.doesNotMatch(cameras, /doesn['’]t mention/i);
+
+    const checkin = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('How do I check in?'), { text: 'How do I check in?' });
+    assert.notEqual(checkin, PEPPER_SAFE);
+    assert.match(checkin, /lockbox/i);
+    assert.doesNotMatch(checkin, /Entry is keyless at every home/i);
+
+    const laundry = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Is there a washer and dryer?'), { text: 'Is there a washer and dryer?' });
+    assert.notEqual(laundry, PEPPER_SAFE);
+    assert.match(laundry, /basement laundry room[\s\S]*shared with Unit 1/i);
+  });
+
+  test('2. Pepper answers Unit 1 cameras/piano and Parkgate ramp/wheelchair limitation accurately', () => {
+    const u1Cameras = pepperAnswer(PEPPER_KNOWLEDGE, '603326', pepperDetectIntent('Does Unit 1 have outdoor cameras?'), { text: 'Does Unit 1 have outdoor cameras?' });
+    assert.notEqual(u1Cameras, PEPPER_SAFE);
+    assert.match(u1Cameras, /outdoor security camera/i);
+
+    const u1Piano = pepperAnswer(PEPPER_KNOWLEDGE, '603326', pepperDetectIntent('Does Unit 1 have a piano?'), { text: 'Does Unit 1 have a piano?' });
+    assert.notEqual(u1Piano, PEPPER_SAFE);
+    assert.match(u1Piano, /piano/i);
+
+    const pgAccess = pepperAnswer(PEPPER_KNOWLEDGE, '728474', pepperDetectIntent('Is Parkgate wheelchair accessible?'), { text: 'Is Parkgate wheelchair accessible?' });
+    assert.notEqual(pgAccess, PEPPER_SAFE);
+    assert.match(pgAccess, /ramp/i);
+    assert.match(pgAccess, /one bedroom[\s\S]{0,40}wheelchair/i);
+    assert.doesNotMatch(pgAccess, /\bwheelchair accessible\b/i);
+  });
+
+  test('3. Pepper deposit answer passes safeReply with 7-10 days refunded-charge copy while safeReply still blocks general booking refund promises', () => {
+    const depositReply = pepperAnswer(
+      PEPPER_KNOWLEDGE,
+      'all',
+      pepperDetectIntent('How does the security deposit work?'),
+      { text: 'How does the security deposit work?' }
+    );
+    assert.notEqual(depositReply, PEPPER_SAFE, 'Verified security deposit reply must NOT fall back to SAFE');
+    assert.match(depositReply, /\$100[\s\S]*\$500[\s\S]*\$1,000/);
+    assert.match(depositReply, /7\s+to\s+10\s+days/i);
+    assert.match(depositReply, /card\s+or\s+bank/i);
+    assert.match(depositReply, /charge\s+that\s+gets\s+refunded,\s*not\s+a\s+hold/i);
+
+    // Verified deposit wording passes safeReply directly
+    assert.equal(pepperSafeReply(PEPPER_KNOWLEDGE.common.deposit), PEPPER_KNOWLEDGE.common.deposit);
+
+    // General booking cancellation refund promise MUST still be blocked
+    assert.equal(
+      pepperSafeReply('We will give you a full refund if you cancel your booking.'),
+      PEPPER_SAFE
+    );
+
+    // Mixing "security deposit" with a general cancellation refund promise MUST still be blocked
+    assert.equal(
+      pepperSafeReply('Your security deposit is a charge that gets refunded, not a hold, and we will also refund your entire booking if you cancel.'),
+      PEPPER_SAFE
+    );
+
+    // Other existing safety guards remain intact
+    assert.equal(pepperSafeReply('Call us at 330-555-0199 for help.'), PEPPER_SAFE);
+    assert.equal(pepperSafeReply('We can offer you a 20% discount today.'), PEPPER_SAFE);
+    assert.equal(pepperSafeReply('We guarantee early check-in.'), PEPPER_SAFE);
+    assert.equal(pepperSafeReply('Total is $999 for the stay.'), PEPPER_SAFE);
+  });
+});
+

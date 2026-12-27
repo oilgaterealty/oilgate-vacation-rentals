@@ -5,7 +5,7 @@
     "greeting": "Hi there! I'm Pepper, your Oilgate Vacation Rentals concierge. Ask me anything about our three private 3-bedroom Akron homes (Oakdale Unit 1, Oakdale Unit 2 with the Penthouse Suite, and Parkgate): house rules, amenities, beds, check-in, parking, pets, nearby spots, or how to reserve.",
     "units": "We offer three private 3-bedroom, 1-bathroom homes in Akron, Ohio, all with smart home entry, Cable TV + free pay-per-view, fast Wi-Fi, free parking, and no cleaning fees, ever:\n• Oakdale Unit 1: First-floor charm with wood coffered ceilings, workspace in each bedroom, full private kitchen.\n• Oakdale Unit 2: Upper-level home featuring the huge PENTHOUSE SUITE spanning the entire upper floor, separate dining room, and workspaces in each bedroom.\n• Oilgate at Parkgate: Completely renovated home with 2 queen + 1 full beds, 75-inch TV, private deck, and big yard.",
     "cleaning": "No cleaning fees, ever, unless house rules are broken.",
-    "checkin": "Check-in starts at 3:00 PM and checkout is by 11:00 AM (Akron local time). Your personal smart lock door code is sent at 2:45 PM on check-in day. Entry is keyless at every home.",
+    "checkin": "Check-in starts at 3:00 PM and checkout is by 11:00 AM (Akron local time). Your personal smart lock door code is sent at 2:45 PM on check-in day. Oakdale Unit 2 requires a key from the lockbox after using the door code, Oakdale Unit 1 offers an optional lockbox key, and Parkgate uses the door code.",
     "earlycheckin": "Standard times are check-in from 3:00 PM and checkout by 11:00 AM. The house rules ask guests to keep to those times unless arrangements were made in advance, so email oilgaterealty@gmail.com before your stay to ask about an early check-in or late checkout. It depends on the schedule and isn't set until the host replies.",
     "pets": "No, pets are not allowed. All three of our Akron homes are pet-free, and that covers every kind of animal, from dogs and cats to reptiles, birds, fish, and small animals. If you have a question about a service animal, email oilgaterealty@gmail.com before booking.",
     "smoking": "No. Smoking is not allowed at any of our homes, and that includes cigarettes, cigars, vapes, and hookah. The house rules say no smoking in the home, and every listing is marked smoking not allowed. Breaking house rules can bring a cleaning fee. If you have a question the rules don't spell out, like smoking outdoors, email oilgaterealty@gmail.com first.",
@@ -26,7 +26,7 @@
     "safety": "For any emergency, call 911. For a safety hazard, notify management right away by emailing oilgaterealty@gmail.com. Every home has smoke and carbon monoxide detectors.",
     "trash": "Trash and recycling go out Sunday night for pickup Monday morning. Put everything in the right bins, set the bins at the curb Sunday night, bring them back Monday, and don't park in front of the trash cans then.",
     "cancellation": "All paid prepayments are non-refundable. Your exact terms are shown at Reserve checkout before you pay.",
-    "deposit": "A refundable security deposit is collected at Reserve checkout based on stay length: $100 for 1–6 nights, $500 for 7–27 nights, and $1,000 for 28+ nights. It is released after checkout inspection as long as house rules are followed. It usually reaches you in 7 to 10 days, depending on your card.",
+    "deposit": "A refundable security deposit is collected at Reserve checkout based on stay length: $100 for 1–6 nights, $500 for 7–27 nights, and $1,000 for 28+ nights. It is a charge that gets refunded, not a hold, and usually comes back in 7 to 10 days after checkout inspection as long as house rules are followed, depending on your card or bank.",
     "payment": "100% of the total is due at the time of reservation. Pay only through Reserve checkout, never in chat.",
     "rules": "House rules at every home:\n• No parties. Up to 3 visitors at a time; no overnight visitors unless approved and paid for.\n• No smoking in the home.\n• No pets.\n• Quiet hours 10:00 PM to 10:00 AM, and no excessive noise at any time.\n• Up to 6 overnight guests, all listed on the booking. Person booking must be 18+.\n• Check-in from 3:00 PM, checkout by 11:00 AM.\n• Trash and recycling to the curb Sunday night for Monday pickup.\n• No alterations, like rearranging furniture, without permission.\n• Guests are responsible for damage they cause.",
     "nearby": "All three homes are minutes from Akron's famous Swenson's, Highland Square, downtown Akron, LeBron James' I PROMISE School, and the LeBron James Home Court museum. Parkgate is also close to Sand Run Metro Park. Around Akron you'll find Cuyahoga Valley National Park, the Akron Zoo, Stan Hywet Hall & Gardens, and Blossom Music Center. Use the Reserve section's map, or your maps app, for exact drive times from the home you book.",
@@ -96,7 +96,7 @@
       "bedsCount": 3,
       "bathrooms": 1,
       "beds": "Oakdale Unit 1 has 3 bedrooms, 3 beds (2 double, 1 queen), and 1 bathroom, sleeping up to 6 guests.",
-      "amenities": "Oakdale Unit 1 includes free cable TV with free pay-per-view, Fire TV + a workspace in each bedroom, fast Wi-Fi, full private kitchen, charcoal grill, piano, air conditioning, ceiling fans, washer and dryer in the shared basement laundry room, original wood coffered ceilings, 1 bathroom, free street parking, and smart home entry.",
+      "amenities": "Oakdale Unit 1 includes free cable TV with free pay-per-view, Fire TV + a workspace in each bedroom, fast Wi-Fi, full private kitchen, charcoal grill, piano, air conditioning, ceiling fans, washer and dryer in the shared basement laundry room, outdoor security cameras, original wood coffered ceilings, 1 bathroom, free street parking, and smart lock entry (with an optional lockbox key).",
       "parking": "Oakdale Unit 1 guests park free on the street. The driveway is reserved for Unit 2 guests, so please don't block it.",
       "laundry": "Oakdale Unit 1 has a free washer and dryer in the basement laundry room, which is shared with Unit 2. Please clean up after yourself and remove laundry right after each cycle. An iron and board are provided.",
       "grill": "Yes, Oakdale Unit 1 has a charcoal grill.",
@@ -104,7 +104,7 @@
       "piano": "Yes, Oakdale Unit 1 has a piano.",
       "outdoor": "Oakdale Unit 1 has a charcoal grill. A deck and big yard are features of our Parkgate home.",
       "accessibility": "Oakdale Unit 1 is listed as not wheelchair accessible. Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
-      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
+      "cameras": "Oakdale Unit 1 has outdoor security cameras on the exterior of the property. No camera is inside the home."
     },
     "603323": {
       "name": "Oakdale / Unit 2",
@@ -113,16 +113,16 @@
       "bedrooms": 3,
       "bedsCount": 3,
       "bathrooms": 1,
-      "beds": "Oakdale Unit 2 has 3 bedrooms, 3 beds (2 double, 1 queen), and 1 bathroom, including the massive PENTHOUSE SUITE spanning the entire upper floor. Sleeps up to 6 guests.",
-      "amenities": "Oakdale Unit 2 features the huge Penthouse Suite (whole upper floor), separate dining room, full private kitchen, grill, piano, air conditioning, a workspace in each bedroom, Fire TV with free cable including pay-per-view, fast Wi-Fi, washer and dryer in the shared basement laundry room, 1 bathroom, driveway parking, and smart home entry.",
+      "beds": "Oakdale Unit 2 has 3 bedrooms, 3 beds (2 queen beds in the Penthouse Suite and Angel Room, plus 1 double bed), and 1 bathroom, including the massive PENTHOUSE SUITE spanning the entire upper floor. Sleeps up to 6 guests.",
+      "amenities": "Oakdale Unit 2 features the huge Penthouse Suite (whole upper floor), separate dining room, full private kitchen, grill, air conditioning, a workspace in each bedroom, Fire TV with free cable including pay-per-view, fast Wi-Fi, washer and dryer in the shared basement laundry room, outdoor security cameras, 1 bathroom, driveway parking, and smart lock door code plus required lockbox key entry.",
       "parking": "Oakdale Unit 2 guests have free driveway parking. Unit 1 guests park on the street, so coordinate with them if needed to avoid blocking anyone in.",
       "laundry": "Oakdale Unit 2 has a free washer and dryer in the basement laundry room, the only space shared with Unit 1. Please clean up after yourself and remove laundry right after each cycle. An iron and board are provided.",
       "grill": "Yes, Oakdale Unit 2 has a grill.",
       "dishwasher": "Oakdale Unit 2 doesn't list a dishwasher. Parkgate is the home with a dishwasher.",
-      "piano": "Yes, Oakdale Unit 2 has a piano.",
+      "piano": "No, Oakdale Unit 2 does not have a piano. Oakdale Unit 1 is the only home with a piano.",
       "outdoor": "Oakdale Unit 2 has a grill. A deck and big yard are features of our Parkgate home.",
       "accessibility": "Oakdale Unit 2 is an upper-level unit and is listed as not wheelchair accessible. Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
-      "cameras": "The Oakdale listing doesn't mention security cameras. Parkgate has outdoor security cameras. No camera is listed inside any home."
+      "cameras": "Oakdale Unit 2 has outdoor security cameras on the exterior of the property. No camera is inside the home."
     },
     "728474": {
       "name": "Oilgate at Parkgate",
@@ -137,23 +137,23 @@
       "laundry": "Parkgate has its own free in-home washer and dryer, plus an iron and board.",
       "grill": "Parkgate doesn't list a grill. The Oakdale units have grills. Parkgate does have a private deck and big yard.",
       "dishwasher": "Yes, Parkgate has a dishwasher.",
-      "piano": "Parkgate doesn't have a piano. Both Oakdale units do.",
+      "piano": "Parkgate doesn't have a piano. Oakdale Unit 1 is the only home with a piano.",
       "outdoor": "Parkgate has a private deck and a big backyard.",
       "accessibility": "Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
       "cameras": "Parkgate has outdoor security cameras and a security system for peace of mind. No camera is listed inside the home."
     }
   },
   "allHomes": {
-    "beds": "All three homes are private 3-bedroom, 1-bathroom homes that sleep up to 6:\n• Oakdale Unit 1: 2 double beds + 1 queen.\n• Oakdale Unit 2: 2 double beds + 1 queen, including the Penthouse Suite.\n• Parkgate: 2 queen beds + 1 full.",
-    "amenities": "Every home includes free cable TV with free pay-per-view, fast Wi-Fi, a full private kitchen, a washer and dryer, air conditioning, free parking, and smart home entry. Highlights: Oakdale Unit 1 has original coffered ceilings, a piano and a charcoal grill; Oakdale Unit 2 has the Penthouse Suite, a dining room, a piano and a grill; Parkgate is fully renovated with a 75-inch TV, dishwasher, private deck and big yard.",
+    "beds": "All three homes are private 3-bedroom, 1-bathroom homes that sleep up to 6:\n• Oakdale Unit 1: 2 double beds + 1 queen.\n• Oakdale Unit 2: 2 queen beds (Penthouse Suite and Angel Room) + 1 double bed.\n• Parkgate: 2 queen beds + 1 full.",
+    "amenities": "Every home includes free cable TV with free pay-per-view, fast Wi-Fi, a full private kitchen, a washer and dryer, air conditioning, free parking, outdoor security cameras, and smart home entry. Highlights: Oakdale Unit 1 has original coffered ceilings, a piano and a charcoal grill; Oakdale Unit 2 has the Penthouse Suite, a dining room, and a grill; Parkgate is fully renovated with a 75-inch TV, dishwasher, private deck and big yard.",
     "parking": "Parking is free at every home. Oakdale Unit 1 guests park on the street, Oakdale Unit 2 guests use the driveway, and Parkgate has driveway or street parking (the garage isn't in use, and please don't park on the grass).",
     "laundry": "Every home has a free washer and dryer. The Oakdale units share a basement laundry room; Parkgate has its own in-home laundry.",
     "grill": "Both Oakdale units have a grill (Unit 1's is charcoal). Parkgate doesn't list a grill, but it has a private deck and big yard.",
     "dishwasher": "Parkgate has a dishwasher. The Oakdale units don't list one.",
-    "piano": "Both Oakdale units have a piano. Parkgate doesn't.",
+    "piano": "Oakdale Unit 1 has a piano. Oakdale Unit 2 and Parkgate do not.",
     "outdoor": "Parkgate has a private deck and a big backyard. The Oakdale units each have a grill.",
     "accessibility": "The Oakdale units are not wheelchair accessible (and Unit 2 is upstairs). Parkgate has a ramp at the front, but one bedroom can't be reached by wheelchair. Please email oilgaterealty@gmail.com before booking with any specific access needs.",
-    "cameras": "Parkgate has outdoor security cameras and a security system. The Oakdale listing doesn't mention cameras. No camera is listed inside any home."
+    "cameras": "Every home has outdoor security cameras on the exterior (Parkgate also has a security system). No camera is inside any home."
   },
   "gatewayBase": "https://pepper-chat.oilgaterealty.workers.dev",
   "liveChatEnabled": true
