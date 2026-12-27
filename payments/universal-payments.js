@@ -1645,6 +1645,13 @@ export async function mountUniversalCheckout({
     }, delayMs);
   };
 
+  const isStripeCanceledError = (error) => {
+    if (!error || typeof error !== 'object') return false;
+    if (String(error.payment_intent?.status || '').toLowerCase() === 'canceled') return true;
+    const msg = String(error.message || '').toLowerCase();
+    return msg.includes('status canceled') || (error.code === 'payment_intent_unexpected_state' && msg.includes('cancel'));
+  };
+
   const runPreConfirmCheck = async (quoteObj, overrides = {}) => {
     if (!resolvedConfig.paymentIntentEndpoint || !state.activePaymentIntentId) {
       return { ok: false, error: 'Payment session is not ready. Please wait a moment and try again.' };
@@ -1946,8 +1953,16 @@ export async function mountUniversalCheckout({
             }
           });
           if (error) {
-            msgEl.className = 'up-form-msg is-error';
-            msgEl.textContent = error.message || 'Payment could not be completed.';
+            if (isStripeCanceledError(error)) {
+              clearCheckoutAttempt();
+              state.activePaymentIntentId = null;
+              await initializeStripeElements();
+              msgEl.className = 'up-form-msg is-info';
+              msgEl.textContent = 'Your previous checkout session was updated in another tab. We refreshed your payment form. Please confirm again.';
+            } else {
+              msgEl.className = 'up-form-msg is-error';
+              msgEl.textContent = error.message || 'Payment could not be completed.';
+            }
           }
         });
         expressEl.mount(mountEl);
@@ -2560,8 +2575,16 @@ export async function mountUniversalCheckout({
         }
       });
       if (error) {
-        msgEl.className = 'up-form-msg is-error';
-        msgEl.textContent = error.message || 'Check your payment details and try again.';
+        if (isStripeCanceledError(error)) {
+          clearCheckoutAttempt();
+          state.activePaymentIntentId = null;
+          await initializeStripeElements();
+          msgEl.className = 'up-form-msg is-info';
+          msgEl.textContent = 'Your previous checkout session was updated in another tab. We refreshed your payment form. Please confirm again.';
+        } else {
+          msgEl.className = 'up-form-msg is-error';
+          msgEl.textContent = error.message || 'Check your payment details and try again.';
+        }
       }
     } catch (err) {
       msgEl.className = 'up-form-msg is-error';

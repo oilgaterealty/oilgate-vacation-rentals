@@ -2385,3 +2385,73 @@ test('Item 2: Stripe return checks payment_intent_client_secret first and stops 
     envFail.restore();
   }
 });
+
+// ============================================================================
+// Item 10: Two tabs: Stripe canceled PI clears attempt & rebuilds form cleanly
+// ============================================================================
+
+test('Item 10: Stripe confirmPayment canceled error hides raw message, clears attempt, and rebuilds with a new attemptKey', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  const cpiKeys = [];
+  let confirmCount = 0;
+
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+    paypalVenmo: { enabled: false, clientId: '' }
+  };
+  const env = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    stripe: () => ({
+      elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }),
+      confirmPayment: async () => {
+        confirmCount += 1;
+        return {
+          error: {
+            code: 'payment_intent_unexpected_state',
+            message: 'You cannot confirm this PaymentIntent because it has status canceled.',
+            payment_intent: { status: 'canceled' }
+          }
+        };
+      }
+    }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+      if (u.includes('create-payment-intent')) {
+        const b = JSON.parse(String(init?.body || '{}'));
+        if (b.action === 'prepare_confirm') return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        cpiKeys.push(b.attemptKey);
+        return new Response(JSON.stringify({ clientSecret: `cs_10_${cpiKeys.length}`, paymentIntentId: `pi_10_${cpiKeys.length}` }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-guest-name').value = 'Pat Guest';
+    env.bySelector.get('#up-guest-email').value = 'pat10@example.com';
+    env.bySelector.get('#up-guest-phone').value = '3305550110';
+    env.bySelector.get('#up-terms').checked = true;
+    await env.bySelector.get('[data-up-form]').dispatchEvent('submit');
+
+    assert.equal(confirmCount, 1);
+    assert.equal(cpiKeys.length, 2, 'must rebuild form with a new create-payment-intent call');
+    assert.notEqual(cpiKeys[0], cpiKeys[1], 'rebuilt form must use a NEW attemptKey');
+    const shown = env.bySelector.get('[data-up-msg]').textContent;
+    assert.equal(shown.toLowerCase().includes('you cannot confirm this paymentintent'), false, 'raw Stripe message must NOT be shown');
+    assert.match(shown, /refreshed your payment form/i);
+  } finally {
+    env.restore();
+  }
+});
