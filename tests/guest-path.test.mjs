@@ -7,7 +7,13 @@ import os from 'node:os';
 import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { calculateStayQuote } from '../payments/payments-core.js';
+import {
+  PROPERTIES as CORE_PROPERTIES,
+  DEFAULT_TAX_RATE,
+  resolveNightlyRateCents,
+  calculateStayQuote,
+  parseCheckoutUrlMode,
+} from '../payments/payments-core.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2039,3 +2045,362 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
   );
 
 });
+
+describe('Offline checkout defect diagnostics & owner patch contract', () => {
+  const UNIVERSAL_PAYMENTS_SRC = fs.readFileSync(
+    path.join(ROOT, 'payments/universal-payments.js'),
+    'utf8'
+  );
+  const UNIVERSAL_PAYMENTS_LINES = UNIVERSAL_PAYMENTS_SRC.split(/\r?\n/);
+  const PRICES_JSON_RAW = fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8');
+  const PRICES_JSON = JSON.parse(PRICES_JSON_RAW);
+  const DIRECT_INDEX_HTML = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
+  const DIRECT_INDEX_LINES = DIRECT_INDEX_HTML.split(/\r?\n/);
+
+  test('1. renderStaySummaryBlock (L782-L801) throws ReferenceError on undefined model.guestName and crashes renderDiditCard (L838, L849, L862)', () => {
+    // Verify exact source defect locations in payments/universal-payments.js
+    const summaryStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderStaySummaryBlock(');
+    const checkinStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderCheckinGrid(');
+    assert.ok(summaryStart > -1 && checkinStart > summaryStart, 'renderStaySummaryBlock block must exist');
+    const renderStaySummaryBlockSrc = UNIVERSAL_PAYMENTS_SRC.slice(summaryStart, checkinStart).trim();
+
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[790], // 1-indexed line 791
+      /\bmodel\.guestName\b/,
+      'payments/universal-payments.js:L791 currently reads undeclared model.guestName'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[837], // 1-indexed line 838 (verified branch)
+      /renderStaySummaryBlock\(stay,/,
+      'renderDiditCard verified branch at L838 calls renderStaySummaryBlock(stay, ...)'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[848], // 1-indexed line 849 (in_review branch)
+      /renderStaySummaryBlock\(stay,/,
+      'renderDiditCard in_review branch at L849 calls renderStaySummaryBlock(stay, ...)'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[861], // 1-indexed line 862 (pending branch)
+      /renderStaySummaryBlock\(stay,/,
+      'renderDiditCard pending branch at L862 calls renderStaySummaryBlock(stay, ...)'
+    );
+
+    // formatStaySummaryData (L728-L765) also omits guestName from its returned stay object
+    const formatStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function formatStaySummaryData(');
+    const enterStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function enterConfirmedView(');
+    const formatStaySummarySrc = UNIVERSAL_PAYMENTS_SRC.slice(formatStart, enterStart);
+    assert.equal(
+      /\bguestName\b/.test(formatStaySummarySrc),
+      false,
+      'formatStaySummaryData currently omits guestName from the stay summary object'
+    );
+
+    // Offline runtime reproduction of the exact ReferenceError thrown by renderStaySummaryBlock
+    const escapeHtml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const normalizeGuestName = (raw) =>
+      String(raw || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .split(' ')
+        .map((t) => (t ? t[0].toUpperCase() + t.slice(1).toLowerCase() : ''))
+        .join(' ');
+    const formatUsd = (cents) => `$${(Number(cents || 0) / 100).toFixed(2)}`;
+
+    const sampleStay = {
+      propertyName: 'Oakdale / Unit 1',
+      streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302',
+      arrival: '2027-02-01',
+      departure: '2027-02-04',
+      nights: 3,
+      guests: 2,
+      totalDisplay: '$479.72',
+      depositCents: 10000,
+      hasDates: true,
+      guestName: 'alex jordan',
+    };
+
+    const buggyFn = vm.runInNewContext(
+      `(${renderStaySummaryBlockSrc})`,
+      { escapeHtml, normalizeGuestName, formatUsd }
+    );
+    assert.throws(
+      () => buggyFn(sampleStay, { showTotal: true, showStreetAddress: false }),
+      { name: 'ReferenceError', message: /model is not defined/ },
+      'Current renderStaySummaryBlock crashes with ReferenceError: model is not defined'
+    );
+
+    // Expected post-fix contract: reading stay.guestName renders cleanly for both pending & verified states
+    const patchedSrc = renderStaySummaryBlockSrc.replaceAll('model.guestName', 'stay.guestName');
+    const patchedFn = vm.runInNewContext(
+      `(${patchedSrc})`,
+      { escapeHtml, normalizeGuestName, formatUsd }
+    );
+    const pendingHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: false });
+    assert.match(pendingHtml, /<dt>Guest<\/dt><dd>Alex Jordan<\/dd>/, 'Post-fix confirmation must render normalized guest name');
+    assert.match(pendingHtml, /Oakdale \/ Unit 1/, 'Post-fix confirmation must render property name');
+    assert.match(pendingHtml, /\$479\.72/, 'Post-fix confirmation must render total paid');
+    assert.equal(
+      pendingHtml.includes('data-up-verified-address'),
+      false,
+      'Pending confirmation must not reveal street address before ID verification'
+    );
+
+    const verifiedHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: true });
+    assert.match(
+      verifiedHtml,
+      /data-up-verified-address><strong>205 Oakdale Ave, Unit 1, Akron, OH 44302<\/strong>/,
+      'Verified confirmation must include property street address'
+    );
+  });
+
+  test('2. Pricing math double-taxes tax-inclusive averageNightly from data/prices.json and holds stale fallback/base rates', () => {
+    // Verify data/prices.json freshness metadata (L3, L12)
+    assert.equal(PRICES_JSON.checkedAt, '2026-12-12T15:57:20.910Z', 'data/prices.json:L3 checkedAt');
+    assert.equal(PRICES_JSON.freshnessHours, 48, 'data/prices.json:L12 freshnessHours');
+    const auditRefMs = Date.parse('2026-12-27T00:00:00Z');
+    const snapshotAgeHours = (auditRefMs - Date.parse(PRICES_JSON.checkedAt)) / 3600000;
+    assert.ok(
+      snapshotAgeHours > PRICES_JSON.freshnessHours,
+      `data/prices.json is ${Math.round(snapshotAgeHours)}h old, exceeding ${PRICES_JSON.freshnessHours}h freshnessHours`
+    );
+
+    // Verify all three properties explicitly mark averageNightly as tax- and weekly-discount-inclusive (L52, L194, L337)
+    for (const id of ['603323', '603326', '728474']) {
+      const direct = PRICES_JSON.properties[id].channels.direct;
+      assert.match(
+        direct.method,
+        /taxes and weekly discount included/i,
+        `data/prices.json property ${id} direct.method states taxes and weekly discount are already included`
+      );
+    }
+
+    // Current defect: resolveNightlyRateCents (L294-L303) reads tax-inclusive averageNightly,
+    // and calculateStayQuote (L348-L354) multiplies by DEFAULT_TAX_RATE (0.1225) a second time.
+    const u1NightlyCents = resolveNightlyRateCents('603326', PRICES_JSON);
+    assert.equal(u1NightlyCents, 11276, 'resolveNightlyRateCents uses Unit 1 averageNightly ($112.76)');
+    assert.equal(DEFAULT_TAX_RATE, 0.1225, 'DEFAULT_TAX_RATE is 12.25%');
+
+    const u1SevenNight = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2027-02-01',
+      departure: '2027-02-08',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: false,
+    });
+    assert.equal(u1SevenNight.ok, true);
+    assert.equal(u1SevenNight.lodgingSubtotalCents, 78932, '7 * $112.76 = $789.32 (already matches sevenNightTotal $789.34)');
+    assert.equal(u1SevenNight.estimatedTaxCents, 9669, 'Current code adds $96.69 (12.25%) tax a second time');
+    assert.equal(u1SevenNight.stayTotalCents, 88601, 'Double-taxed 7-night total is $886.01 vs $789.34 sevenNightTotal');
+
+    // Expected post-fix contract: pre-tax baseRate ($125) vs tax-inclusive averageNightly ($112.76) must not be double-taxed
+    const u1Direct = PRICES_JSON.properties['603326'].channels.direct;
+    const u1SevenNightTotalCents = Math.round(u1Direct.sevenNightTotal * 100);
+    assert.equal(u1SevenNightTotalCents, 78934, 'data/prices.json:L195 Unit 1 sevenNightTotal is $789.34');
+    assert.ok(
+      u1SevenNight.stayTotalCents - u1SevenNightTotalCents > 9000,
+      'Double taxation inflates Unit 1 7-night quote by over $90'
+    );
+
+    // Stale fallback/base rates in payments/payments-core.js PROPERTIES (L109-L110, L143-L144) vs data/prices.json (L196, L339, L343)
+    assert.equal(CORE_PROPERTIES['603326'].fallbackNightlyUsd, 113.02, 'Unit 1 fallbackNightlyUsd at L109 is stale (113.02)');
+    assert.equal(u1Direct.averageNightly, 112.76, 'data/prices.json:L196 Unit 1 averageNightly is 112.76');
+    assert.notEqual(
+      CORE_PROPERTIES['603326'].fallbackNightlyUsd,
+      u1Direct.averageNightly,
+      'Unit 1 fallbackNightlyUsd drifts from data/prices.json averageNightly'
+    );
+
+    const pgDirect = PRICES_JSON.properties['728474'].channels.direct;
+    assert.equal(CORE_PROPERTIES['728474'].fallbackNightlyUsd, 117.38, 'Parkgate fallbackNightlyUsd at L143 is stale (117.38)');
+    assert.equal(pgDirect.averageNightly, 116.74, 'data/prices.json:L339 Parkgate averageNightly is 116.74');
+    assert.equal(CORE_PROPERTIES['728474'].baseNightlyUsd, 133, 'Parkgate baseNightlyUsd at L144 is stale (133)');
+    assert.equal(pgDirect.nightlyPrices[0].baseRate, 130, 'data/prices.json:L343 Parkgate baseRate is 130');
+    assert.notEqual(
+      CORE_PROPERTIES['728474'].fallbackNightlyUsd,
+      pgDirect.averageNightly,
+      'Parkgate fallbackNightlyUsd drifts from data/prices.json averageNightly'
+    );
+    assert.notEqual(
+      CORE_PROPERTIES['728474'].baseNightlyUsd,
+      pgDirect.nightlyPrices[0].baseRate,
+      'Parkgate baseNightlyUsd drifts from data/prices.json nightlyPrices[0].baseRate'
+    );
+  });
+
+  test('3. Past check-in dates are accepted by calculateStayQuote/validateGuestInputs and todayIso uses UTC instead of local time', () => {
+    // Current defect: calculateStayQuote (payments-core.js:L326-L338) accepts historical check-in dates
+    const pastQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2020-01-01',
+      departure: '2020-01-03',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(pastQuote.ok, true, 'Current calculateStayQuote accepts past dates 2020-01-01 -> 2020-01-03');
+    assert.equal(pastQuote.nights, 2);
+    assert.equal(pastQuote.totalCents, 35315, 'Current calculateStayQuote quotes $353.15 for a 2020 stay');
+    assert.equal(pastQuote.formatted.total, '$353.15');
+
+    // Current defect: form has novalidate (L513) and validateGuestInputs (L1247-L1255) never checks arrivalInput or past dates
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[512], // 1-indexed line 513
+      /<form class="up-form" data-up-form novalidate>/,
+      'universal-payments.js:L513 disables native browser date min validation with novalidate'
+    );
+    const validateFnBlock = UNIVERSAL_PAYMENTS_LINES.slice(1232, 1300).join('\n');
+    assert.match(validateFnBlock, /if \(departureInput\)/, 'validateGuestInputs checks departureInput at L1247');
+    assert.equal(
+      /\barrivalInput\b/.test(validateFnBlock),
+      false,
+      'validateGuestInputs never validates arrivalInput or rejects past check-in dates'
+    );
+
+    // Current defect: defaultDates() (L127-L135) uses local calendar date while todayIso (L992-L994) uses UTC
+    const defaultDatesBlock = UNIVERSAL_PAYMENTS_LINES.slice(126, 135).join('\n');
+    assert.match(
+      defaultDatesBlock,
+      /now\.getFullYear\(\),\s*now\.getMonth\(\),\s*now\.getDate\(\)/,
+      'defaultDates() at L127-L135 uses local date components'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[991], // 1-indexed line 992
+      /const todayIso = new Date\(\)\.toISOString\(\)\.slice\(0, 10\);/,
+      'universal-payments.js:L992 computes todayIso in UTC via toISOString()'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_LINES[992], // 1-indexed line 993
+      /if \(arrivalInput\) arrivalInput\.min = todayIso;/,
+      'universal-payments.js:L993 assigns UTC todayIso to arrivalInput.min'
+    );
+
+    // Deterministic proof of the 7 PM EST / 8 PM EDT timezone rollover mismatch
+    // 8:30 PM EST on 2026-12-26 is 01:30 UTC on 2026-12-27
+    const akronEvening = new Date('2026-12-26T20:30:00-05:00');
+    const utcTodayIso = akronEvening.toISOString().slice(0, 10);
+    const akronLocalIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(akronEvening);
+    assert.equal(utcTodayIso, '2026-12-27', 'UTC ISO rolls over to next day after 7 PM EST');
+    assert.equal(akronLocalIso, '2026-12-26', 'Akron local date is still 2026-12-26');
+    assert.notEqual(utcTodayIso, akronLocalIso, 'UTC todayIso breaks same-day check-in after 7 PM EST / 8 PM EDT');
+  });
+
+  test('4. Invalid URL parameters are silently coerced and clearing #up-arrival retains stale total', () => {
+    // Current defect: parseCheckoutUrlMode (payments-core.js:L559-L566) silently drops impossible dates & invalid guests with no warning metadata
+    const impossibleDate = parseCheckoutUrlMode('?checkin=2026-02-31&checkout=2026-03-05&guests=0');
+    assert.equal(impossibleDate.arrival, '', 'Impossible date 2026-02-31 is silently dropped to empty string');
+    assert.equal(impossibleDate.departure, '2026-03-05');
+    assert.equal(impossibleDate.guests, null, 'guests=0 is silently coerced to null');
+    assert.equal('warnings' in impossibleDate, false, 'parseCheckoutUrlMode returns no warnings/errors metadata');
+
+    for (const badGuests of ['-1', '7', 'abc']) {
+      const parsed = parseCheckoutUrlMode(`?guests=${badGuests}`);
+      assert.equal(parsed.guests, null, `guests=${badGuests} is silently coerced to null`);
+    }
+
+    const reversedDates = parseCheckoutUrlMode('?checkin=2027-05-10&checkout=2027-05-05');
+    assert.equal(reversedDates.arrival, '2027-05-10');
+    assert.equal(reversedDates.departure, '2027-05-05', 'Reversed dates pass through parseCheckoutUrlMode without flagging an error');
+
+    // Verify silent fallback coercion in universal-payments.js (L310-L312, L354-L359)
+    const stateInitBlock = UNIVERSAL_PAYMENTS_LINES.slice(309, 313).join('\n');
+    assert.match(stateInitBlock, /arrival:\s*urlMode\.arrival \|\|.*fallbackDates\.arrival/);
+    assert.match(stateInitBlock, /guests:\s*Number\(urlMode\.guests \|\|.*\|\| 2\)/);
+    const coerceBlock = UNIVERSAL_PAYMENTS_LINES.slice(353, 359).join('\n');
+    assert.match(coerceBlock, /state\.guests = 2;/, 'L355 silently resets invalid guests to 2');
+    assert.match(
+      coerceBlock,
+      /if \(state\.departure <= state\.arrival\)[\s\S]*state\.departure = addDaysIso\(state\.arrival, 3\);/,
+      'L357-L359 silently overwrites reversed/same-day departure with arrival + 3 days'
+    );
+
+    // Current defect: #up-arrival (L465) is not marked required and its change handler (L1837-L1853) skips clearing state.arrival
+    assert.equal(
+      /\brequired\b/.test(UNIVERSAL_PAYMENTS_LINES[464]), // 1-indexed line 465
+      false,
+      'universal-payments.js:L465 #up-arrival input omits required attribute'
+    );
+    const arrivalChangeBlock = UNIVERSAL_PAYMENTS_LINES.slice(1836, 1853).join('\n');
+    assert.match(
+      arrivalChangeBlock,
+      /if \(arrivalInput\.value\)\s*\{\s*state\.arrival = arrivalInput\.value;/,
+      'L1839-L1840 only updates state.arrival when arrivalInput.value is truthy'
+    );
+
+    // Reproduce stale $479.72 total when #up-arrival is cleared on a 3-night Unit 1 stay
+    const initialQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2027-02-01',
+      departure: '2027-02-04',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(initialQuote.ok, true);
+    assert.equal(initialQuote.formatted.total, '$479.72', '3-night Unit 1 stay with deposit quotes $479.72');
+
+    // Simulating current change handler when user clears #up-arrival (value becomes '')
+    const buggyState = { arrival: '2027-02-01', departure: '2027-02-04' };
+    const clearedValue = '';
+    if (clearedValue) buggyState.arrival = clearedValue;
+    const staleQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: buggyState.arrival,
+      departure: buggyState.departure,
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(staleQuote.ok, true, 'Current handler keeps previous state.arrival and re-quotes stale total');
+    assert.equal(staleQuote.formatted.total, '$479.72', 'Stale total remains $479.72 after clearing #up-arrival');
+
+    // Expected post-fix contract: clearing #up-arrival sets state.arrival = '' and invalidates the quote
+    const postFixQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: clearedValue,
+      departure: '2027-02-04',
+      guests: 2,
+      pricesData: PRICES_JSON,
+      includeDeposit: true,
+    });
+    assert.equal(postFixQuote.ok, false, 'Post-fix cleared #up-arrival must invalidate the stay quote');
+    assert.match(postFixQuote.error, /valid check-in and check-out dates/i);
+  });
+
+  test('5. direct/index.html renders mojibake question marks (L6, L22) instead of an ellipsis', () => {
+    const titleLine = DIRECT_INDEX_LINES[5]; // 1-indexed line 6
+    const bodyLine = DIRECT_INDEX_LINES[21]; // 1-indexed line 22
+
+    assert.equal(
+      titleLine,
+      '<title>Oilgate Vacation Rentals | Redirecting?</title>',
+      'direct/index.html:L6 currently renders literal "?" mojibake in <title>'
+    );
+    assert.equal(
+      bodyLine,
+      '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>?</p>',
+      'direct/index.html:L22 currently renders literal "?" mojibake in fallback <p>'
+    );
+
+    // Expected post-fix strings use Unicode ellipsis (\u2026) or &hellip;
+    assert.equal(titleLine.includes('\u2026') || titleLine.includes('&hellip;'), false);
+    assert.equal(bodyLine.includes('\u2026') || bodyLine.includes('&hellip;'), false);
+    assert.equal(
+      DIRECT_INDEX_HTML.includes('Redirecting?'),
+      true,
+      'Documents current mojibake defect pending owner-approved fix in protected direct/index.html'
+    );
+  });
+});
+
