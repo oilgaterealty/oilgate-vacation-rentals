@@ -20,9 +20,9 @@ import {
   cleanGuestPhone,
   type OvrBookingRow
 } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
-import { readOp, sha256Hex, transitionOp } from '../_shared/op-journal.ts';
+import { listOpsByChargeId, readOp, sha256Hex, transitionOp } from '../_shared/op-journal.ts';
 import { finalizePointsRedemption, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -753,6 +753,23 @@ export async function handlePaypalCaptureOrder(
         return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
       }
 
+      // Item 3a: refuse overlapping paid/processing local bookings (half-open dates, excluding this PayPal order).
+      const localOverlap = await checkLocalBookingOverlap({
+        supabaseUrl,
+        dbHeaders,
+        propertyId,
+        arrival,
+        departure,
+        excludePaypalOrderId: orderId,
+        fetchImpl
+      });
+      if (!localOverlap.ok) {
+        return jsonResponse(safeErrorPayload('availability_unavailable', PRICE_UNAVAILABLE_MESSAGE), 503, origin);
+      }
+      if (!localOverlap.available) {
+        return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available.'), 409, origin);
+      }
+
       const stayPrice = await fetchLodgifyStayPrice({
         propertyId,
         arrival,
@@ -803,6 +820,82 @@ export async function handlePaypalCaptureOrder(
         origin
       );
     }
+    // Item 3b: before capturing PayPal, ensure no card PI for the same attempt is paid/processing,
+    // and cancel any open card PI first (if cancel fails, do NOT capture PayPal).
+    const rawAttemptKeyForPeer = typeof body.attemptKey === 'string'
+      ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+      : '';
+    const cartAttemptIdForPeer = (opSummary?.claim_key ? String(opSummary.claim_key) : '')
+      || (rawAttemptKeyForPeer ? (await sha256Hex(`attempt:${rawAttemptKeyForPeer}`)).slice(0, 32) : '');
+    if (cartAttemptIdForPeer) {
+      const peerOps = await listOpsByChargeId({ supabaseUrl, dbHeaders, fetchImpl }, `att:${cartAttemptIdForPeer}`);
+      if (!peerOps.ok) {
+        return jsonResponse(safeErrorPayload('checkout_journal_unavailable', 'Unable to verify checkout state. No payment was taken.'), 503, origin);
+      }
+      const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
+      for (const op of peerOps.rows) {
+        if (!String(op.stripe_event_id || '').startsWith('op:checkout:stripe:') || !op.payment_intent_id) continue;
+        const peerPi = String(op.payment_intent_id);
+        const bkRes = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(peerPi)}&select=booking_ref,oilgate_user_id,payment_status&limit=1`,
+          { headers: dbHeaders }
+        ).catch(() => null);
+        if (!bkRes || !bkRes.ok) {
+          return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify checkout state. No payment was taken.'), 503, origin);
+        }
+        const bkRows = (await bkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const bkRow = bkRows[0] || null;
+        if (bkRow && ['paid', 'processing', 'refunded'].includes(String(bkRow.payment_status || ''))) {
+          return jsonResponse(safeErrorPayload('payment_already_submitted', 'A card payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
+        }
+        if (stripeSecret) {
+          const piGet = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(peerPi)}`, {
+            headers: { Authorization: `Bearer ${stripeSecret}` }
+          }).catch(() => null);
+          if (!piGet || !piGet.ok) {
+            return jsonResponse(safeErrorPayload('stripe_unavailable', 'Unable to cancel open card checkout before PayPal capture. No payment was taken.'), 503, origin);
+          }
+          const piObj = await piGet.json().catch(() => null);
+          const piSt = String(piObj?.status || '');
+          if (piSt === 'succeeded' || piSt === 'processing') {
+            return jsonResponse(safeErrorPayload('payment_already_submitted', 'A card payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
+          }
+          if (['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(piSt)) {
+            const cancelRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(peerPi)}/cancel`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${stripeSecret}` }
+            }).catch(() => null);
+            const cancelJson = cancelRes?.ok ? await cancelRes.json().catch(() => null) : null;
+            if (!cancelRes?.ok || String(cancelJson?.status || '') !== 'canceled') {
+              return jsonResponse(safeErrorPayload('stripe_cancel_failed', 'Unable to switch from card to PayPal safely right now. No payment was taken.'), 409, origin);
+            }
+          }
+          await fetchImpl(
+            `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(peerPi)}&payment_status=in.(pending_payment,failed)`,
+            {
+              method: 'PATCH',
+              headers: { ...dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ payment_status: 'canceled', updated_at: nowIso })
+            }
+          ).catch(() => null);
+          await fetchImpl(
+            `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(peerPi)}&deposit_status=eq.pending`,
+            {
+              method: 'PATCH',
+              headers: { ...dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ deposit_status: 'failed', updated_at: nowIso })
+            }
+          ).catch(() => null);
+          if (bkRow?.booking_ref && bkRow?.oilgate_user_id) {
+            await releasePointsReservation(
+              { supabaseUrl, dbHeaders, fetchImpl },
+              { bookingRef: String(bkRow.booking_ref), oilgateUserId: String(bkRow.oilgate_user_id), reason: 'switched_to_paypal', nowIso }
+            );
+          }
+        }
+      }
+    }
+
     let reservedPaypalPoints = false;
     const preCapPts = Math.round((pointsDiscountCents / 100) * POINTS_PER_DOLLAR_REDEEM);
     if (preCapPts > 0) {

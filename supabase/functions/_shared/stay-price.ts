@@ -387,3 +387,55 @@ export async function fetchLodgifyStayPrice(params: {
     effectiveNightlyCents
   };
 }
+
+export interface LocalOverlapCheckResult {
+  ok: boolean;
+  available: boolean;
+  degraded?: boolean;
+  status: number;
+  conflictRef?: string | null;
+}
+
+/**
+ * Half-open date overlap check against local ovr_bookings rows in paid or processing state.
+ * Checkout day may equal the next guest's check-in day (arrival < departure AND departure > arrival).
+ */
+export async function checkLocalBookingOverlap(opts: {
+  supabaseUrl: string;
+  dbHeaders: Record<string, string>;
+  propertyId: string;
+  arrival: string;
+  departure: string;
+  excludePaymentIntentId?: string | null;
+  excludePaypalOrderId?: string | null;
+  fetchImpl: typeof fetch;
+}): Promise<LocalOverlapCheckResult> {
+  const { supabaseUrl, dbHeaders, propertyId, arrival, departure, excludePaymentIntentId, excludePaypalOrderId, fetchImpl } = opts;
+  if (!supabaseUrl || !propertyId || !arrival || !departure) {
+    return { ok: false, available: false, degraded: true, status: 503 };
+  }
+  try {
+    const res = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_bookings?property_id=eq.${encodeURIComponent(propertyId)}&payment_status=in.(paid,processing)&arrival=lt.${encodeURIComponent(departure)}&departure=gt.${encodeURIComponent(arrival)}&select=id,booking_ref,arrival,departure,payment_status,stripe_payment_intent_id,paypal_order_id&limit=10`,
+      { headers: dbHeaders }
+    );
+    if (!res.ok) {
+      return { ok: false, available: false, degraded: true, status: 503 };
+    }
+    const rows = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
+    if (!Array.isArray(rows)) {
+      return { ok: false, available: false, degraded: true, status: 503 };
+    }
+    const conflict = rows.find((r) => {
+      if (excludePaymentIntentId && String(r.stripe_payment_intent_id || '') === excludePaymentIntentId) return false;
+      if (excludePaypalOrderId && String(r.paypal_order_id || '') === excludePaypalOrderId) return false;
+      return true;
+    });
+    if (conflict) {
+      return { ok: true, available: false, status: 409, conflictRef: conflict.booking_ref ? String(conflict.booking_ref) : null };
+    }
+    return { ok: true, available: true, status: 200 };
+  } catch {
+    return { ok: false, available: false, degraded: true, status: 503 };
+  }
+}

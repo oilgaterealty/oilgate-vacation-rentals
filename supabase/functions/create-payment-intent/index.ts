@@ -1,8 +1,8 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
-import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -475,6 +475,256 @@ export async function handleCreatePaymentIntent(
     return jsonResponse({ ok: true, canceled: true, paymentIntentId: targetPiId }, 200, origin);
   }
 
+  // Helper: refuse when another payment for the same cart attempt is already paid/processing (Item 3b).
+  const checkAttemptPeersSubmitted = async (
+    cartAttemptIdToCheck: string,
+    excludePiId: string | null = null
+  ): Promise<{ ok: boolean; blocked: boolean; status: number }> => {
+    if (!cartAttemptIdToCheck) return { ok: true, blocked: false, status: 200 };
+    const dbHdrs = { apikey: requiredDbKey, Authorization: `Bearer ${requiredDbKey}`, 'Content-Type': 'application/json' };
+    const sbLocal = { supabaseUrl: requiredDbUrl, dbHeaders: dbHdrs, fetchImpl };
+    const listed = await listOpsByChargeId(sbLocal, `att:${cartAttemptIdToCheck}`);
+    if (!listed.ok) return { ok: false, blocked: false, status: 503 };
+    for (const op of listed.rows) {
+      const key = String(op.stripe_event_id || '');
+      const sum = op.payload_summary || {};
+      if (key.startsWith('op:checkout:paypal:') && sum.order_id) {
+        const oid = String(sum.order_id);
+        const ppOp = await readOp(sbLocal, `op:paypal:${oid}`);
+        if (!ppOp.ok) return { ok: false, blocked: false, status: 503 };
+        if (ppOp.row && ['op_paypal:paid', 'op_paypal:processing'].includes(String(ppOp.row.event_type || ''))) {
+          return { ok: true, blocked: true, status: 409 };
+        }
+        const bkRes = await fetchImpl(
+          `${requiredDbUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(oid)}&select=payment_status&limit=1`,
+          { headers: dbHdrs }
+        ).catch(() => null);
+        if (bkRes?.ok) {
+          const bkRows = (await bkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (bkRows[0] && ['paid', 'processing', 'refunded'].includes(String(bkRows[0].payment_status || ''))) {
+            return { ok: true, blocked: true, status: 409 };
+          }
+        }
+      } else if (key.startsWith('op:checkout:stripe:') && op.payment_intent_id) {
+        const peerPi = String(op.payment_intent_id);
+        if (excludePiId && peerPi === excludePiId) continue;
+        const bkRes = await fetchImpl(
+          `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(peerPi)}&select=payment_status&limit=1`,
+          { headers: dbHdrs }
+        ).catch(() => null);
+        if (bkRes?.ok) {
+          const bkRows = (await bkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (bkRows[0] && ['paid', 'processing', 'refunded'].includes(String(bkRows[0].payment_status || ''))) {
+            return { ok: true, blocked: true, status: 409 };
+          }
+        }
+      }
+    }
+    return { ok: true, blocked: false, status: 200 };
+  };
+
+  // Pre-confirm server check (Item 3c): verify dates, overlap, total & persist current guest details/referral/saveCard.
+  if (String(body.action || '').trim() === 'prepare_confirm' || String(body.mode || '').trim() === 'prepare_confirm') {
+    const targetPiId = typeof body.paymentIntentId === 'string' ? body.paymentIntentId.trim().slice(0, 120) : '';
+    if (!targetPiId || !targetPiId.startsWith('pi_')) {
+      return jsonResponse({ error: 'Valid paymentIntentId is required.' }, 400, origin);
+    }
+    const prepModeRaw = String(
+      body.checkoutMode || (String(body.mode || '') !== 'prepare_confirm' ? body.mode : '') || 'stay_with_deposit'
+    ).trim();
+    if (!VALID_MODES.has(prepModeRaw)) {
+      return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
+    }
+    const prepMode = prepModeRaw as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+    const prepPropId = String(body.propertyId || '').trim();
+    if (!PROPERTIES[prepPropId]) {
+      return jsonResponse({ error: 'Unsupported property selection.' }, 400, origin);
+    }
+    const prepArr = String(body.checkinDate || body.checkin_date || body.arrival || '').trim();
+    const prepDep = String(body.checkoutDate || body.checkout_date || body.departure || '').trim();
+    const prepDbHdrs = { apikey: requiredDbKey, Authorization: `Bearer ${requiredDbKey}`, 'Content-Type': 'application/json' };
+    const prepSb = { supabaseUrl: requiredDbUrl, dbHeaders: prepDbHdrs, fetchImpl };
+    const prepOgUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
+    const prepRawAttemptKey = typeof body.attemptKey === 'string'
+      ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+      : '';
+    const prepCartAttemptId = prepRawAttemptKey
+      ? (await sha256Hex(`attempt:${prepRawAttemptKey}`)).slice(0, 32)
+      : '';
+
+    const piGetRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(targetPiId)}`, {
+      headers: { Authorization: `Bearer ${stripeSecret}` }
+    }).catch(() => null);
+    if (!piGetRes || !piGetRes.ok) {
+      return jsonResponse(safeErrorPayload('pi_unavailable', 'Unable to verify your payment session. Please try again.'), 503, origin);
+    }
+    const piObj = await piGetRes.json().catch(() => null);
+    const piSt = String(piObj?.status || '');
+    if (piSt === 'canceled') {
+      return jsonResponse(safeErrorPayload('payment_canceled', 'Your previous checkout session expired. Please refresh and confirm again.'), 409, origin);
+    }
+    if (piSt === 'succeeded' || piSt === 'processing') {
+      return jsonResponse(safeErrorPayload('payment_already_submitted', 'Your payment has already been submitted. Please do not pay again.'), 409, origin);
+    }
+
+    // 3b peer check
+    const peers = await checkAttemptPeersSubmitted(prepCartAttemptId, targetPiId);
+    if (!peers.ok) return jsonResponse(safeErrorPayload('availability_unavailable', 'Unable to verify checkout state right now.'), 503, origin);
+    if (peers.blocked) {
+      return jsonResponse(safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
+    }
+
+    const prepTiers = await loadActiveDepositTiers(requiredDbUrl, requiredDbKey, fetchImpl);
+    let prepTotalCents = 0;
+    let prepDepositCents = 0;
+    let prepStayTotalCents = 0;
+    let prepQuote: Record<string, unknown> | null = null;
+    if (prepMode === 'security_deposit_only') {
+      const dd = validateDepositOnlyDates({ arrival: prepArr, departure: prepDep, now });
+      if (!dd.ok) return jsonResponse({ error: dd.error, code: dd.code }, dd.status, origin);
+      const calc = calculateSecurityDepositCents(dd.arrival && dd.nights ? dd.nights : 1, prepTiers.tiers, prepTiers.source);
+      prepDepositCents = calc.depositAmountCents;
+      prepTotalCents = prepDepositCents;
+      prepQuote = {
+        source: 'deposit_tiers', propertyId: prepPropId, arrival: prepArr || null, departure: prepDep || null,
+        nights: dd.nights ?? 0, guests: null, currency: 'USD', depositAmountCents: prepDepositCents, totalCents: prepTotalCents
+      };
+    } else {
+      const valid = validateStayParams({ propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: Number(body.guests ?? 2), now });
+      if (!valid.ok) return jsonResponse({ error: valid.error, code: valid.code }, valid.status, origin);
+      const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
+      const liveAvail = await checkLodgifyAvailability(prepPropId, prepArr, prepDep, lodgifyApiKey, fetchImpl);
+      if (!liveAvail.available) {
+        return jsonResponse(
+          { error: liveAvail.degraded ? 'Live calendar verification is temporarily unavailable. Please try again shortly.' : 'Selected dates are no longer available. Please choose different dates.', code: liveAvail.degraded ? 'availability_unavailable' : 'dates_unavailable' },
+          liveAvail.degraded ? 503 : 409,
+          origin
+        );
+      }
+      const localOverlap = await checkLocalBookingOverlap({
+        supabaseUrl: requiredDbUrl, dbHeaders: prepDbHdrs, propertyId: prepPropId, arrival: prepArr, departure: prepDep,
+        excludePaymentIntentId: targetPiId, fetchImpl
+      });
+      if (!localOverlap.ok) {
+        return jsonResponse(safeErrorPayload('availability_unavailable', 'Unable to verify local calendar availability. Please try again.'), 503, origin);
+      }
+      if (!localOverlap.available) {
+        return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available. Please choose different dates.'), 409, origin);
+      }
+      const stayPrice = await fetchLodgifyStayPrice({
+        propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: valid.guests, apiKey: lodgifyApiKey, fetchImpl, now
+      });
+      if (!stayPrice.ok) {
+        return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
+      }
+      prepStayTotalCents = stayPrice.stayTotalCents;
+      if (prepMode === 'stay_with_deposit') {
+        prepDepositCents = calculateSecurityDepositCents(valid.nights, prepTiers.tiers, prepTiers.source).depositAmountCents;
+      }
+      let prepPtsDisc = 0;
+      const bkPtsRes = await fetchImpl(
+        `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&select=points_discount_cents,points_redeemed&limit=1`,
+        { headers: prepDbHdrs }
+      ).catch(() => null);
+      if (bkPtsRes?.ok) {
+        const bkPtsRows = (await bkPtsRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (bkPtsRows[0]) prepPtsDisc = Math.max(0, Math.floor(Number(bkPtsRows[0].points_discount_cents || 0)));
+      }
+      prepTotalCents = Math.max(50, prepStayTotalCents - prepPtsDisc + prepDepositCents);
+      prepQuote = {
+        source: 'lodgify', propertyId: prepPropId, arrival: prepArr, departure: prepDep, nights: valid.nights, guests: valid.guests,
+        currency: 'USD', roomRateCents: stayPrice.roomRateCents, nightlyRateCents: stayPrice.effectiveNightlyCents,
+        discountCents: stayPrice.discountCents, discountName: stayPrice.discountName, feesCents: stayPrice.feesCents,
+        lodgingSubtotalCents: stayPrice.lodgingSubtotalCents, taxCents: stayPrice.taxCents, estimatedTaxCents: stayPrice.taxCents,
+        stayTotalCents: prepStayTotalCents, pointsDiscountCents: prepPtsDisc, depositAmountCents: prepDepositCents, totalCents: prepTotalCents
+      };
+    }
+
+    const expectedTotalNum = Number(body.expectedTotalCents ?? body.clientTotalCents);
+    const piAmt = Number(piObj?.amount);
+    if (
+      !Number.isInteger(expectedTotalNum) ||
+      expectedTotalNum !== prepTotalCents ||
+      (Number.isFinite(piAmt) && piAmt > 0 && piAmt !== prepTotalCents)
+    ) {
+      return jsonResponse(
+        { ok: false, code: 'price_changed', error: 'Your stay price just updated. Please review the new total and confirm again.', quote: prepQuote },
+        409,
+        origin
+      );
+    }
+
+    const prepName = normalizeGuestName(body.guestName) || 'Pending Guest Details';
+    const prepEmail = normalizeGuestEmail(body.guestEmail);
+    const prepPhone = cleanGuestPhone(body.guestPhone) || null;
+    const prepReferral = normalizeReferralCode(body.referralCode ?? body.referral_code);
+    const prepSaveCard = Boolean(body.saveCard === true && prepOgUser);
+
+    const updForm = new URLSearchParams();
+    if (prepEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(prepEmail)) {
+      updForm.set('receipt_email', prepEmail);
+    }
+    updForm.set('metadata[guest_name]', prepName);
+    if (prepEmail) updForm.set('metadata[guest_email]', prepEmail);
+    if (prepPhone) updForm.set('metadata[guest_phone]', prepPhone);
+    if (prepReferral) updForm.set('metadata[referral_code]', prepReferral);
+    updForm.set('metadata[save_card]', prepSaveCard ? 'true' : 'false');
+    updForm.set('setup_future_usage', prepSaveCard ? 'off_session' : '');
+
+    const updRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(targetPiId)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: updForm.toString()
+    }).catch(() => null);
+    if (!updRes || !updRes.ok) {
+      safeLog('error', { op: 'prepare_confirm_stripe_update', status: updRes?.status || 503, code: 'pi_update_failed', id: targetPiId });
+      return jsonResponse(safeErrorPayload('pi_update_failed', 'Unable to update your payment session. Please try again.'), 503, origin);
+    }
+
+    const patchFields: Record<string, unknown> = {
+      guest_name: prepName,
+      guest_email: prepEmail || 'pending@example.invalid',
+      guest_phone: prepPhone,
+      updated_at: now.toISOString()
+    };
+    if (prepMode !== 'security_deposit_only') {
+      const bkPatchRes = await fetchImpl(
+        `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&payment_status=in.(pending_payment,failed)`,
+        {
+          method: 'PATCH',
+          headers: { ...prepDbHdrs, Prefer: 'return=representation' },
+          body: JSON.stringify({ ...patchFields, referral_code: prepReferral })
+        }
+      ).catch(() => null);
+      if (!bkPatchRes || !bkPatchRes.ok) {
+        return jsonResponse(safeErrorPayload('booking_update_failed', 'Unable to save guest details. Please try again.'), 503, origin);
+      }
+      const bkPatched = (await bkPatchRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (!Array.isArray(bkPatched) || bkPatched.length !== 1) {
+        return jsonResponse(safeErrorPayload('booking_update_failed', 'Unable to verify your reservation record. Please refresh and try again.'), 409, origin);
+      }
+    }
+    if (prepDepositCents > 0) {
+      const depPatchRes = await fetchImpl(
+        `${requiredDbUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&deposit_status=eq.pending`,
+        {
+          method: 'PATCH',
+          headers: { ...prepDbHdrs, Prefer: 'return=representation' },
+          body: JSON.stringify(patchFields)
+        }
+      ).catch(() => null);
+      if (!depPatchRes || !depPatchRes.ok) {
+        return jsonResponse(safeErrorPayload('deposit_update_failed', 'Unable to save deposit details. Please try again.'), 503, origin);
+      }
+      const depPatched = (await depPatchRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (!Array.isArray(depPatched) || depPatched.length !== 1) {
+        return jsonResponse(safeErrorPayload('deposit_update_failed', 'Unable to verify your deposit record. Please refresh and try again.'), 409, origin);
+      }
+    }
+
+    return jsonResponse({ ok: true, paymentIntentId: targetPiId, saveCardEnabled: prepSaveCard, quote: prepQuote }, 200, origin);
+  }
+
   const requestedMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
   if (!VALID_MODES.has(requestedMode)) {
     return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
@@ -571,6 +821,22 @@ export async function handleCreatePaymentIntent(
         409,
         origin
       );
+    }
+
+    // Item 3a: refuse overlapping paid/processing local bookings (half-open dates).
+    const localOverlap = await checkLocalBookingOverlap({
+      supabaseUrl,
+      dbHeaders: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' },
+      propertyId,
+      arrival,
+      departure,
+      fetchImpl
+    });
+    if (!localOverlap.ok) {
+      return jsonResponse(safeErrorPayload('availability_unavailable', 'Live calendar verification is temporarily unavailable. Please try again shortly.'), 503, origin);
+    }
+    if (!localOverlap.available) {
+      return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available. Please choose different dates.'), 409, origin);
     }
 
     const stayPrice = await fetchLodgifyStayPrice({
@@ -763,6 +1029,14 @@ export async function handleCreatePaymentIntent(
   let attemptOpKey: string | null = null;
   let attemptRetrySeq = 1;
   if (rawAttemptKey) {
+    // Item 3b: refuse card PI if PayPal/Venmo or another PI for this same attempt is already paid/processing.
+    const peers = await checkAttemptPeersSubmitted(cartAttemptId);
+    if (!peers.ok) {
+      return jsonResponse(safeErrorPayload('checkout_journal_unavailable', 'Unable to initialize payment. Please try again.'), 503, origin);
+    }
+    if (peers.blocked) {
+      return jsonResponse(safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
+    }
     attemptHash = (await sha256Hex([
       'stripe', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
       guests, totalCents, depositAmountCents, pointsRedeemed, ogUser?.id || ''
@@ -771,9 +1045,11 @@ export async function handleCreatePaymentIntent(
     const claim = await tryClaimOp(sbCtx, {
       key: attemptOpKey,
       state: 'op_checkout:creating',
+      chargeId: cartAttemptId ? `att:${cartAttemptId}` : null,
       summary: {
         provider: 'stripe',
         attempt_hash: attemptHash,
+        claim_key: cartAttemptId || undefined,
         seq: 1,
         checkout_mode: checkoutMode,
         property_id: propertyId,
@@ -1236,6 +1512,7 @@ export async function handleCreatePaymentIntent(
       summary: {
         provider: 'stripe',
         attempt_hash: attemptHash,
+        claim_key: cartAttemptId || undefined,
         seq: attemptRetrySeq,
         payment_intent_id: String(stripeJson.id),
         booking_ref: bookingRef,

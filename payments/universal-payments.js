@@ -1645,6 +1645,68 @@ export async function mountUniversalCheckout({
     }, delayMs);
   };
 
+  const runPreConfirmCheck = async (quoteObj, overrides = {}) => {
+    if (!resolvedConfig.paymentIntentEndpoint || !state.activePaymentIntentId) {
+      return { ok: false, error: 'Payment session is not ready. Please wait a moment and try again.' };
+    }
+    const reqHeaders = { 'Content-Type': 'application/json' };
+    try {
+      const authToken = await window.OilgateAccount?.getToken?.();
+      if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
+    } catch (_) {}
+    const expectedTotal = isDepositOnly
+      ? Number(quoteObj?.depositAmountCents || 0)
+      : Number(quoteObj?.totalCents || 0);
+    let res = null;
+    let data = null;
+    try {
+      res = await fetch(resolvedConfig.paymentIntentEndpoint, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify({
+          action: 'prepare_confirm',
+          paymentIntentId: state.activePaymentIntentId,
+          checkoutMode: state.checkoutMode || 'stay_with_deposit',
+          propertyId: state.propertyId,
+          arrival: state.arrival,
+          departure: state.departure,
+          checkinDate: state.arrival,
+          checkoutDate: state.departure,
+          guests: Number(state.guests || 2),
+          guestName: normalizeGuestName(overrides.guestName || state.guestName),
+          guestEmail: String(overrides.guestEmail || state.guestEmail || '').trim().toLowerCase(),
+          guestPhone: String(overrides.guestPhone || state.guestPhone || ''),
+          referralCode: state.referralCode || null,
+          saveCard: Boolean(state.saveCard),
+          expectedTotalCents: expectedTotal,
+          attemptKey: readCheckoutAttempt()?.attemptKey || ''
+        })
+      });
+      data = await res.json().catch(() => null);
+    } catch {
+      return { ok: false, error: 'Unable to verify availability right now. Please try again.' };
+    }
+    if (res.status === 409 && data?.code === 'price_changed' && data?.quote) {
+      state.serverQuote = data.quote;
+      state.quoteStatus = 'ready';
+      state.quoteError = '';
+      state.priceChangeNotice = data.error || 'Your stay price just updated. Please review the new total and confirm again.';
+      state.pendingPriceConfirmation = true;
+      renderQuote();
+      return { ok: false, code: 'price_changed', error: state.priceChangeNotice };
+    }
+    if (res.status === 409 && (data?.code === 'consent_rebuild_required' || data?.code === 'payment_canceled')) {
+      if (data.code === 'payment_canceled') clearCheckoutAttempt();
+      state.activePaymentIntentId = null;
+      await initializeStripeElements();
+      return { ok: false, code: data.code, error: data.error || 'We refreshed your payment form. Please confirm again.' };
+    }
+    if (!res.ok || data?.ok === false) {
+      return { ok: false, code: data?.code || 'preconfirm_refused', error: data?.error || 'Unable to confirm availability right now. Please try again.' };
+    }
+    return { ok: true, data };
+  };
+
   const initializeStripeElements = async () => {
     if (!validation.readyForStripe) return;
     const myGen = ++stripeInitGen;
@@ -1882,6 +1944,16 @@ export async function mountUniversalCheckout({
           if (!validateGuestInputs()) {
             msgEl.className = 'up-form-msg is-error';
             msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
+            return;
+          }
+          const prepRes = await runPreConfirmCheck(renderQuote(), {
+            guestName: evName || state.guestName,
+            guestEmail: evEmail || state.guestEmail,
+            guestPhone: evPhone || state.guestPhone
+          });
+          if (!prepRes.ok) {
+            msgEl.className = 'up-form-msg is-error';
+            msgEl.textContent = prepRes.error;
             return;
           }
           savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
@@ -2479,6 +2551,16 @@ export async function mountUniversalCheckout({
       setStripeControlsDisabled(true);
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = 'Secure card payment is currently unavailable or refreshing. Please wait a moment or try another payment method.';
+      return;
+    }
+
+    msgEl.className = 'up-form-msg';
+    msgEl.textContent = 'Checking availability\u2026';
+    const prepRes = await runPreConfirmCheck(quote);
+    if (!prepRes.ok) {
+      msgEl.className = 'up-form-msg is-error';
+      msgEl.textContent = prepRes.error;
+      payBtn.disabled = false;
       return;
     }
 

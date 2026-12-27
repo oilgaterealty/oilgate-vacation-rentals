@@ -5,10 +5,10 @@
 // into a signed HMAC custom_id verified before capture in paypal-capture-order.
 
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
-import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
-import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { isStaleOp, listOpsByChargeId, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { findOpenAttemptPointsReservations } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -254,6 +254,22 @@ export async function handlePaypalCreateOrder(
       return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
     }
 
+    // Item 3a: refuse overlapping paid/processing local bookings (half-open dates).
+    const localOverlap = await checkLocalBookingOverlap({
+      supabaseUrl,
+      dbHeaders: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' },
+      propertyId,
+      arrival,
+      departure,
+      fetchImpl
+    });
+    if (!localOverlap.ok) {
+      return jsonResponse(safeErrorPayload('availability_unavailable', PRICE_UNAVAILABLE_MESSAGE), 503, origin);
+    }
+    if (!localOverlap.available) {
+      return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available.'), 409, origin);
+    }
+
     const stayPrice = await fetchLodgifyStayPrice({
       propertyId,
       arrival,
@@ -415,6 +431,40 @@ export async function handlePaypalCreateOrder(
   let attemptOpKey: string | null = null;
   let attemptRetrySeq = 1;
   if (rawAttemptKey) {
+    // Item 3b: refuse PayPal order if card PI for the same attempt is already paid/processing.
+    if (cartAttemptId) {
+      const peerOps = await listOpsByChargeId(sbCtxPre, `att:${cartAttemptId}`);
+      if (!peerOps.ok) {
+        return jsonResponse(safeErrorPayload('checkout_journal_unavailable', 'Unable to initialize PayPal order. Please try again.'), 503, origin);
+      }
+      const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
+      for (const op of peerOps.rows) {
+        if (!String(op.stripe_event_id || '').startsWith('op:checkout:stripe:') || !op.payment_intent_id) continue;
+        const peerPi = String(op.payment_intent_id);
+        const bkRes = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(peerPi)}&select=payment_status&limit=1`,
+          { headers: dbHeadersPre }
+        ).catch(() => null);
+        if (bkRes?.ok) {
+          const bkRows = (await bkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (bkRows[0] && ['paid', 'processing', 'refunded'].includes(String(bkRows[0].payment_status || ''))) {
+            return jsonResponse(safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
+          }
+        }
+        if (stripeSecret) {
+          const piRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(peerPi)}`, {
+            headers: { Authorization: `Bearer ${stripeSecret}` }
+          }).catch(() => null);
+          if (piRes?.ok) {
+            const piJson = await piRes.json().catch(() => null);
+            const piSt = String(piJson?.status || '');
+            if (piSt === 'succeeded' || piSt === 'processing') {
+              return jsonResponse(safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'), 409, origin);
+            }
+          }
+        }
+      }
+    }
     attemptHash = (await sha256Hex([
       'paypal', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
       guests, totalCents, depositAmountCents, pointsRedeemed, verifiedOgUserId || ''
@@ -423,9 +473,11 @@ export async function handlePaypalCreateOrder(
     const attClaim = await tryClaimOp(sbCtxPre, {
       key: attemptOpKey,
       state: 'op_checkout:creating',
+      chargeId: cartAttemptId ? `att:${cartAttemptId}` : null,
       summary: {
         provider: 'paypal',
         attempt_hash: attemptHash,
+        claim_key: cartAttemptId || undefined,
         seq: 1,
         checkout_mode: checkoutMode,
         property_id: propertyId,
@@ -824,6 +876,7 @@ export async function handlePaypalCreateOrder(
       summary: {
         provider: 'paypal',
         attempt_hash: attemptHash,
+        claim_key: cartAttemptId || undefined,
         seq: attemptRetrySeq,
         order_id: orderId,
         booking_ref: checkoutMode === 'security_deposit_only' ? null : bookingRef,

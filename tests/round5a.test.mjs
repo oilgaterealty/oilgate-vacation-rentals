@@ -1446,6 +1446,9 @@ test('Item 5a: same-attempt open points count as available on card re-create & P
       piCount += 1;
       return new Response(JSON.stringify({ id: `pi_i5_${piCount}`, client_secret: `cs_i5_${piCount}` }), { status: 200 });
     }
+    if (u.includes('/v1/payment_intents/pi_i5_') && u.endsWith('/cancel') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ id: 'pi_i5_1', status: 'canceled' }), { status: 200 });
+    }
     if (u.includes('/v1/payment_intents/pi_i5_') && (!init?.method || init.method === 'GET')) {
       return new Response(JSON.stringify({ id: 'pi_i5_1', status: 'requires_payment_method', client_secret: 'cs_i5_1' }), { status: 200 });
     }
@@ -1823,5 +1826,356 @@ test('Item 6c: client keeps previousPaymentIntentId until canceled and cancels s
     assert.equal(stored.previousPaymentIntentId, 'pi_6c_1', 'previousPaymentIntentId must be kept until cancel is confirmed');
   } finally {
     env.restore();
+  }
+});
+
+// ============================================================================
+// Item 3: Local overlap refusal (3a), single-provider attempt lock (3b), prepare_confirm (3c)
+// ============================================================================
+
+test('Item 3a: paid or processing local ovr_bookings refuse overlapping stays (half-open dates allow checkout == next checkin)', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [
+        {
+          id: 'bk-3a-paid', booking_ref: 'OVR-3A-PAID', property_id: '603326',
+          arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2,
+          guest_name: 'Booked Guest', guest_email: 'booked@example.com',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          stripe_payment_intent_id: 'pi_3a_paid', payment_status: 'paid'
+        },
+        {
+          id: 'bk-3a-proc', booking_ref: 'OVR-3A-PROC', property_id: '603326',
+          arrival: '2027-02-10', departure: '2027-02-13', nights: 3, guests: 2,
+          guest_name: 'Proc Guest', guest_email: 'proc@example.com',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          stripe_payment_intent_id: 'pi_3a_proc', payment_status: 'processing'
+        }
+      ]
+    }
+  });
+  let providerCalls = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-28');
+    if (u.includes('/v2/quote/')) {
+      const sp = new URL(u).searchParams;
+      return makeQuoteResponse('603326', sp.get('arrival'), sp.get('departure'), 2, 670117, 375, 45.94);
+    }
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      providerCalls += 1;
+      return new Response(JSON.stringify({ id: `pi_3a_ok_${providerCalls}`, client_secret: 'cs_ok' }), { status: 200 });
+    }
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      providerCalls += 1;
+      return new Response(JSON.stringify({ id: `PP-3A-OK-${providerCalls}`, status: 'CREATED' }), { status: 201 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  // Overlapping paid (2027-02-03..06) & processing (2027-02-12..15) refused with 0 provider calls
+  for (const [arr, dep] of [['2027-02-03', '2027-02-06'], ['2027-02-12', '2027-02-15']]) {
+    const rs = await handleCreatePaymentIntent(
+      new Request('https://fake.local/cpi', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: arr, departure: dep, guests: 2, expectedTotalCents: 52094 })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rs.status, 409, `card overlap ${arr}..${dep} must return 409`);
+    assert.equal((await rs.json()).code, 'dates_unavailable');
+
+    const rp = await handlePaypalCreateOrder(
+      new Request('https://fake.local/pp-create', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: arr, departure: dep, guests: 2, expectedTotalCents: 52094 })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rp.status, 409, `PayPal overlap ${arr}..${dep} must return 409`);
+    assert.equal((await rp.json()).code, 'dates_unavailable');
+  }
+  assert.equal(providerCalls, 0);
+
+  // Back-to-back checkout == next check-in (2027-02-04..2027-02-07) ALLOWED
+  const okCard = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-04', departure: '2027-02-07', guests: 2, expectedTotalCents: 52094 })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(okCard.status, 200);
+  const okPp = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-04', departure: '2027-02-07', guests: 2, expectedTotalCents: 52094 })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(okPp.status, 200);
+});
+
+test('Item 3b: same attempt allows card OR PayPal never both; PayPal capture cancels open card PI or refuses if card is paid/processing', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+
+  // Case 1: open card PI -> create PayPal -> capture PayPal cancels card PI BEFORE capturing PayPal
+  {
+    const db = createStrictFakeSupabase();
+    const events = [];
+    const orders = new Map();
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+      if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+      if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'pi_3b_open', client_secret: 'cs_3b_open', status: 'requires_payment_method' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/payment_intents/pi_3b_open') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ id: 'pi_3b_open', status: 'requires_payment_method' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/payment_intents/pi_3b_open/cancel') && init?.method === 'POST') {
+        events.push('stripe_cancel');
+        return new Response(JSON.stringify({ id: 'pi_3b_open', status: 'canceled' }), { status: 200 });
+      }
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+        const b = JSON.parse(String(init.body));
+        const ord = { id: 'PP-3B-1', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+        orders.set(ord.id, ord);
+        return new Response(JSON.stringify(ord), { status: 201 });
+      }
+      if (u.endsWith('/v2/checkout/orders/PP-3B-1') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(orders.get('PP-3B-1')), { status: 200 });
+      }
+      if (u.endsWith('/v2/checkout/orders/PP-3B-1/capture') && init?.method === 'POST') {
+        events.push('paypal_capture');
+        const ord = orders.get('PP-3B-1');
+        ord.status = 'COMPLETED';
+        ord.payer = { name: { given_name: 'One', surname: 'Way' }, email_address: 'oneway@example.com' };
+        ord.purchase_units[0].payments.captures = [{ id: 'CAP-3B-1', status: 'COMPLETED', amount: { currency_code: 'USD', value: '520.94' } }];
+        return new Response(JSON.stringify(ord), { status: 201 });
+      }
+      if (u.includes('/v1/reservation/booking')) return new Response('83001', { status: 200 });
+      if (u.endsWith('/book')) return new Response(null, { status: 204 });
+      throw new Error(`Unexpected: ${u}`);
+    };
+    const rCard = await handleCreatePaymentIntent(
+      new Request('https://fake.local/cpi', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: 'att-3b-cancel' })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rCard.status, 200);
+    const rPp = await handlePaypalCreateOrder(
+      new Request('https://fake.local/pp-create', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: 'att-3b-cancel' })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rPp.status, 200);
+    const { orderId } = await rPp.json();
+    const rCap = await handlePaypalCaptureOrder(
+      new Request('https://fake.local/pp-cap', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, attemptKey: 'att-3b-cancel' })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rCap.status, 200);
+    assert.deepEqual(events, ['stripe_cancel', 'paypal_capture'], 'open card PI MUST be canceled before PayPal capture');
+    const cardBk = db.tables.ovr_bookings.find((b) => b.stripe_payment_intent_id === 'pi_3b_open');
+    assert.equal(cardBk.payment_status, 'canceled');
+  }
+
+  // Case 2: card PI already succeeded -> PayPal create & capture both refuse 409 payment_already_submitted
+  {
+    const db = createStrictFakeSupabase();
+    let ppCapPosts = 0;
+    const orders = new Map();
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+      if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+      if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'pi_3b_paid', client_secret: 'cs_3b_paid' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/payment_intents/pi_3b_paid') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ id: 'pi_3b_paid', status: 'processing' }), { status: 200 });
+      }
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+        const b = JSON.parse(String(init.body));
+        const ord = { id: 'PP-3B-2', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+        orders.set(ord.id, ord);
+        return new Response(JSON.stringify(ord), { status: 201 });
+      }
+      if (u.endsWith('/v2/checkout/orders/PP-3B-2') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(orders.get('PP-3B-2')), { status: 200 });
+      }
+      if (u.endsWith('/v2/checkout/orders/PP-3B-2/capture')) {
+        ppCapPosts += 1;
+        return new Response('{}', { status: 201 });
+      }
+      throw new Error(`Unexpected: ${u}`);
+    };
+    const rCard = await handleCreatePaymentIntent(
+      new Request('https://fake.local/cpi', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: 'att-3b-paid' })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rCard.status, 200);
+    // Card is now processing on Stripe
+    const rPpBlocked = await handlePaypalCreateOrder(
+      new Request('https://fake.local/pp-create', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: 'att-3b-paid' })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(rPpBlocked.status, 409);
+    assert.equal((await rPpBlocked.json()).code, 'payment_already_submitted');
+    assert.equal(ppCapPosts, 0);
+  }
+});
+
+test('Item 3c: prepare_confirm checks dates+total & saves guest details/referral before confirmPayment; refused = no confirm', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const db = createStrictFakeSupabase();
+  let lastPiUpdate = '';
+  let availOpen = true;
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) {
+      if (!availOpen) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 0 }] }]), { status: 200 });
+      return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    }
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ id: 'pi_3c_1', client_secret: 'cs_3c_1', amount: 52094, status: 'requires_payment_method' }), { status: 200 });
+    }
+    if (u.endsWith('/v1/payment_intents/pi_3c_1') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ id: 'pi_3c_1', amount: 52094, status: 'requires_payment_method' }), { status: 200 });
+    }
+    if (u.endsWith('/v1/payment_intents/pi_3c_1') && init?.method === 'POST') {
+      lastPiUpdate = String(init.body || '');
+      return new Response(JSON.stringify({ id: 'pi_3c_1', amount: 52094, status: 'requires_payment_method' }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const cRes = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: 'att-3c' })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(cRes.status, 200);
+
+  // prepare_confirm saves real name, email, phone, referralCode on PI, booking, and deposit
+  const prepOk = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'prepare_confirm', paymentIntentId: 'pi_3c_1',
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2,
+        guestName: 'Final Guest', guestEmail: 'final3c@example.com', guestPhone: '3305550133', referralCode: 'OG-FRIEND9',
+        saveCard: false, expectedTotalCents: 52094, attemptKey: 'att-3c'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(prepOk.status, 200);
+  assert.ok(lastPiUpdate.includes('receipt_email=final3c%40example.com'));
+  assert.ok(lastPiUpdate.includes('OG-FRIEND9'));
+  assert.equal(db.tables.ovr_bookings[0].guest_name, 'Final Guest');
+  assert.equal(db.tables.ovr_bookings[0].guest_email, 'final3c@example.com');
+  assert.equal(db.tables.ovr_bookings[0].referral_code, 'OG-FRIEND9');
+  assert.equal(db.tables.ovr_security_deposits[0].guest_name, 'Final Guest');
+  assert.equal(db.tables.ovr_security_deposits[0].guest_email, 'final3c@example.com');
+
+  // Dates gone right before pay -> prepare_confirm returns 409 dates_unavailable
+  availOpen = false;
+  const prepBad = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'prepare_confirm', paymentIntentId: 'pi_3c_1',
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2,
+        guestName: 'Final Guest', guestEmail: 'final3c@example.com', guestPhone: '3305550133',
+        saveCard: false, expectedTotalCents: 52094, attemptKey: 'att-3c'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(prepBad.status, 409);
+  assert.equal((await prepBad.json()).code, 'dates_unavailable');
+
+  // Client check: refused prepare_confirm => stripe.confirmPayment NEVER called
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  let confirmCalled = 0;
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+    paypalVenmo: { enabled: false, clientId: '' }
+  };
+  const envCli = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    stripe: () => ({
+      elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }),
+      confirmPayment: async () => { confirmCalled += 1; return {}; }
+    }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+      if (u.includes('create-payment-intent')) {
+        const b = JSON.parse(String(init?.body || '{}'));
+        if (b.action === 'prepare_confirm') {
+          return new Response(JSON.stringify({ code: 'dates_unavailable', error: 'Selected dates are no longer available.' }), { status: 409 });
+        }
+        return new Response(JSON.stringify({ clientSecret: 'cs_3c_cli', paymentIntentId: 'pi_3c_cli' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    await mountUniversalCheckout({ root: envCli.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    envCli.bySelector.get('#up-departure').value = '2027-02-04';
+    envCli.bySelector.get('#up-guest-name').value = 'Pat Guest';
+    envCli.bySelector.get('#up-guest-email').value = 'pat3c@example.com';
+    envCli.bySelector.get('#up-guest-phone').value = '3305550133';
+    envCli.bySelector.get('#up-terms').checked = true;
+    await envCli.bySelector.get('[data-up-form]').dispatchEvent('submit');
+    assert.equal(confirmCalled, 0, 'confirmPayment MUST NOT be called when prepare_confirm refuses');
+    assert.match(envCli.bySelector.get('[data-up-msg]').textContent, /no longer available/i);
+  } finally {
+    envCli.restore();
   }
 });
