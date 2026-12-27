@@ -184,6 +184,35 @@ test('R7-B4 processing journal recovers the deposit of an already paid booking',
   assert.equal(h.db.tables.ovr_payment_events.find(row => row.stripe_event_id === op.stripe_event_id).event_type, 'op_paypal:paid');
 });
 
+test('R7-B5 a failed deposit lookup leaves Stripe event retryable', async () => {
+  const h = createJoinedHarness();
+  h.hooks.onDbFetch = url => url.includes('/ovr_security_deposits?') ? new Response('', { status: 500 }) : null;
+  const pi = { id: 'pi_test_retry', currency: 'usd', amount: 10000, amount_received: 10000, metadata: {} };
+  assert.equal((await r7Webhook(h, pi, 'succeeded')).status, 503);
+  assert.equal(h.db.tables.ovr_payment_events.length, 0);
+});
+
+test('R7-B2 filter old pending orders before the limit and close only stale 404s', async () => {
+  const h = createJoinedHarness();
+  const { orderId } = await r7Paypal(h);
+  const events = h.db.tables.ovr_payment_events;
+  const key = 'op:paypal:' + orderId;
+  const op = events.find(row => row.stripe_event_id === key);
+  const old = '2026-12-15T12:00:00.000Z';
+  for (let i = 0; i < 25; i++) events.unshift({
+    ...op, id: 'old' + i, stripe_event_id: 'op:paypal:old' + i, received_at: old, payload_summary: { started_at: old }
+  });
+  h.paypal.orders.delete(orderId);
+  h.advanceMs(3600000);
+  const first = await r7Sweep(h);
+  assert.equal(first.sweep.paypalPendingChecked, 1);
+  assert.equal(events.find(row => row.stripe_event_id === key).event_type, 'op_paypal:pending');
+  h.advanceMs(86400000);
+  await r7Sweep(h);
+  assert.equal(events.find(row => row.stripe_event_id === key).event_type, 'op_paypal:closed');
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'failed');
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);

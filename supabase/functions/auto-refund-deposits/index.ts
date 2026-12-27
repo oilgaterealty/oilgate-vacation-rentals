@@ -436,7 +436,7 @@ async function runSafetySweep(opts: {
           opByOrder.set(ord, op);
         }
       }
-      const opPendRes = await listOpsByEventTypes(sb, ['op_paypal:pending'], budget);
+      const opPendRes = await listOpsByEventTypes(sb, ['op_paypal:pending'], budget, new Date(nowMs - SEVEN_DAYS_MS).toISOString());
       if (opPendRes.ok) {
         for (const op of opPendRes.rows) {
           const ord = op.stripe_event_id.startsWith('op:paypal:')
@@ -493,11 +493,15 @@ async function runSafetySweep(opts: {
         const ordRes = await sb.fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
         }).catch(() => null);
-        if (!ordRes?.ok) {
+        const staleMissing = isPendingOnly && ordRes?.status === 404 &&
+          nowMs - Date.parse(String(opRow?.received_at || '')) > 24 * 60 * 60 * 1000;
+        if (!ordRes || (!ordRes.ok && !staleMissing)) {
           if (!isPendingOnly) addCandidate('paypal_lookup_unavailable', ref);
           continue;
         }
-        const ordJson = (await ordRes.json().catch(() => null)) as Record<string, unknown> | null;
+        const ordJson: Record<string, unknown> | null = staleMissing
+          ? { status: 'EXPIRED' }
+          : await ordRes.json().catch(() => null);
         const ordStatus = String(ordJson?.status || '').toUpperCase();
         const pus = Array.isArray(ordJson?.purchase_units) ? (ordJson!.purchase_units as Array<Record<string, unknown>>) : [];
         const payments = (pus[0]?.payments || {}) as Record<string, unknown>;

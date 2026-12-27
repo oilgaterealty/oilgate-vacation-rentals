@@ -175,7 +175,8 @@ export async function listOpsByChargeId(
 export async function listOpsByEventTypes(
   sb: SupabaseCtx,
   eventTypes: string[],
-  limit = 100
+  limit = 100,
+  receivedSince?: string
 ): Promise<{ ok: boolean; rows: OpJournalRow[]; status: number }> {
   if (!Array.isArray(eventTypes) || eventTypes.length === 0) {
     return { ok: true, rows: [], status: 200 };
@@ -186,7 +187,7 @@ export async function listOpsByEventTypes(
     : `event_type=in.(${eventTypes.map((t) => encodeURIComponent(t)).join(',')})`;
   try {
     const res = await sb.fetchImpl(
-      `${sb.supabaseUrl}/rest/v1/ovr_payment_events?${filter}&select=id,stripe_event_id,event_type,payment_intent_id,charge_id,refund_id,payload_summary,received_at&order=received_at.asc&limit=${safeLimit}`,
+      `${sb.supabaseUrl}/rest/v1/ovr_payment_events?${filter}${receivedSince ? '&received_at=gte.' + encodeURIComponent(receivedSince) : ''}&select=id,stripe_event_id,event_type,payment_intent_id,charge_id,refund_id,payload_summary,received_at&order=received_at.asc&limit=${safeLimit}`,
       { headers: sb.dbHeaders }
     );
     if (!res.ok) {
