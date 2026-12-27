@@ -1,87 +1,83 @@
-# Rollback (Undo) Plan — Oilgate Vacation Rentals (Round 2)
+# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 3)
 
-> **Status:** Rollback runbook only. Do **not** run any rollback, deploy, or push command until LaVante gives his explicit yes.
+No database schema migrations were applied, so no destructive SQL rollback is needed.
 
-Use these steps to restore today's exact live state (Cloudflare Pages deployment starting with **`6e39db20`** matching commit **`3bf5f15`**, and the 5 prior Supabase Edge Functions) with **no** database rollback needed.
+**CRITICAL:** Do **NOT** roll back `stripe-webhook`, `refund-security-deposit`, or `auto-refund-deposits` while payments or refunds started under the new release are still in flight. Follow the exact order below.
 
-## Pre-Release Baseline (Verified 2026-12-26)
+## Step 1 — Roll back the static site FIRST
 
-- **Static site host:** **Cloudflare Pages** project **`oilgate-vacation-rentals`** in the **Oilgate Realty** Cloudflare account (`d89433a4f23085ae180ad50e3ad20812`, `oilgaterealty@gmail.com`'s Account).
-  - **NOT** GitHub Pages. Do **not** target the Oilgate AI Cloudflare account (`4c883fbcb3e3d13215ee4bd3c777e91e`).
-- **Live static site deployment:** starts with **`6e39db20`**, matching commit **`3bf5f15`** (`feat(deposit): add reusable mobile-first multi-method /deposit page`).
-- **Live domain:** `https://vacationrentals.oilgaterealty.com`
-- **Supabase project:** `Oilgate Realty` (`ylvgptemlfdjcnjmhgta`, org `rdkektyoqsegzpyqcldn`)
-- **Saved server function snapshot (read-only):** `C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226`
-  - `create-payment-intent` v16 (updated `2026-12-19 00:05:28 UTC`, `verify_jwt: false`)
-  - `paypal-capture-order` v2 (updated `2026-12-18 23:57:51 UTC`, `verify_jwt: false`)
-  - `stripe-webhook` v10 (updated `2026-12-18 23:57:44 UTC`, `verify_jwt: false`)
-  - `auto-refund-deposits` v8 (updated `2026-12-18 23:58:20 UTC`, `verify_jwt: false`)
-  - `refund-security-deposit` v8 (updated `2026-12-18 23:58:27 UTC`, `verify_jwt: false`)
-- **Database:** No migrations and no new columns were added; no DB rollback is needed.
+Deploy the previous static baseline (`3bf5f15`) staged through an allow-list directory (do **not** publish `.md`, dotfiles, `supabase/`, or `tests/`).
 
-## Exact Rollback Order (Site First, Then Functions)
-
-Roll back the **Cloudflare Pages site first** so browsers stop calling `stay-quote` / `paypal-create-order` before restoring the prior server functions.
-
-### Step 1 — Roll Back Cloudflare Pages Site to `6e39db20` (`3bf5f15`)
-1. Confirm `wrangler` is authenticated to the **Oilgate Realty** account (`d89433a4f23085ae180ad50e3ad20812`, `oilgaterealty@gmail.com`'s Account):
-   ```powershell
-   wrangler whoami
-   ```
-   (If it shows the Oilgate AI account `4c883fbcb3e3d13215ee4bd3c777e91e`, stop and switch to Oilgate Realty first.)
-2. List deployments to get the full UUID starting with `6e39db20`:
-   ```powershell
-   $env:CLOUDFLARE_ACCOUNT_ID = "d89433a4f23085ae180ad50e3ad20812"
-   wrangler pages deployment list --project-name oilgate-vacation-rentals
-   ```
-3. Roll back to `<full-6e39db20-uuid>` in the **Cloudflare Pages dashboard** (*Workers & Pages → `oilgate-vacation-rentals` → Deployments → `6e39db20...` → Rollback to this deployment*), or via the Cloudflare API with an Oilgate Realty token (never print or commit tokens):
-   ```powershell
-   # POST https://api.cloudflare.com/client/v4/accounts/d89433a4f23085ae180ad50e3ad20812/pages/projects/oilgate-vacation-rentals/deployments/<full-6e39db20-uuid>/rollback
-   ```
-4. **Verify (read-only):**
-   - `GET https://vacationrentals.oilgaterealty.com/direct/checkout.html` loads `../payments/universal-payments.js?v=20261218fix3`.
-
-### Step 2 — Re-Deploy the 5 Saved Prior Functions (Keep `--no-verify-jwt`)
-Run from `C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226`:
-
-```powershell
-supabase functions deploy create-payment-intent --project-ref ylvgptemlfdjcnjmhgta --no-verify-jwt
-supabase functions deploy paypal-capture-order --project-ref ylvgptemlfdjcnjmhgta --no-verify-jwt
-supabase functions deploy stripe-webhook --project-ref ylvgptemlfdjcnjmhgta --no-verify-jwt
-supabase functions deploy auto-refund-deposits --project-ref ylvgptemlfdjcnjmhgta --no-verify-jwt
-supabase functions deploy refund-security-deposit --project-ref ylvgptemlfdjcnjmhgta --no-verify-jwt
+```bash
+git worktree add ../ovr-rollback-3bf5f15 3bf5f15
+# Copy only allow-listed public files from ../ovr-rollback-3bf5f15 and publish to your static host.
 ```
 
-**Verify (read-only, zero POSTs):**
-```powershell
-supabase functions list --project-ref ylvgptemlfdjcnjmhgta --output json | ConvertFrom-Json | Where-Object { $_.slug -in 'create-payment-intent','paypal-capture-order','stripe-webhook','auto-refund-deposits','refund-security-deposit' } | Select-Object slug,version,status,verify_jwt,updated_at
-Invoke-RestMethod "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent?tiers=1"
-curl.exe -i -X GET "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-capture-order"
-curl.exe -i -X GET "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/stripe-webhook"
-curl.exe -i -X GET "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/auto-refund-deposits"
-curl.exe -i -X GET "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/refund-security-deposit"
+What happens immediately after rolling back the static site while the **new** Edge Functions are still live:
+- Old `3bf5f15` card checkout omits `expectedTotalCents` -> new `create-payment-intent` refuses safely with HTTP `409` (`page_outdated`, `"Please refresh"`), taking zero money.
+- Old `3bf5f15` PayPal checkout creates client-side orders without `op:paypal` -> new `paypal-capture-order` refuses safely with HTTP `409`, capturing zero money.
+
+## Step 2 — Check for payments made just before the undo (read-only SQL)
+
+Run these read-only queries in the Supabase SQL Editor before rolling back any Edge Function:
+
+```sql
+-- 1. Bookings still in flight or not synced to Lodgify
+SELECT booking_ref, property_id, payment_status, lodgify_sync_status, lodgify_sync_error,
+       stripe_payment_intent_id, paypal_order_id, deposit_status, created_at, updated_at
+FROM public.ovr_bookings
+WHERE payment_status IN ('pending_payment', 'processing')
+   OR (payment_status = 'paid' AND COALESCE(lodgify_sync_status, '') <> 'synced')
+ORDER BY updated_at DESC;
+
+-- 2. Open/in-progress operation journal rows (Lodgify, PayPal, points, refunds, locks)
+SELECT stripe_event_id, event_type, payment_intent_id, charge_id, refund_id,
+       payload_summary, received_at
+FROM public.ovr_payment_events
+WHERE stripe_event_id LIKE 'op:%'
+  AND event_type IN (
+    'op_lodgify:creating',
+    'op_lodgify:created',
+    'op_lodgify:reconciling',
+    'op_lodgify:needs_review',
+    'op_paypal:pending',
+    'op_paypal:processing',
+    'op_points:reserved',
+    'op_deposit_refund:creating',
+    'op_deposit_refund:pending',
+    'op_deposit_lock:refunding',
+    'op_deposit_lock:auto_refund',
+    'op_deposit_lock:claim_hold'
+  )
+ORDER BY received_at DESC;
 ```
-Expect:
-- All 5 functions `ACTIVE` with `verify_jwt: false`.
-- `create-payment-intent?tiers=1` returns HTTP `200`.
-- The other 4 functions return HTTP `405` (reached function code, not gateway `401`).
 
-### Step 3 — Optional Cleanup of the 2 New Functions
-Leaving `stay-quote` and `paypal-create-order` deployed after rolling back the site is harmless, or remove them if desired:
+## Step 3 — Settle every in-flight payment BEFORE downgrading backend functions
 
-```powershell
-supabase functions delete stay-quote --project-ref ylvgptemlfdjcnjmhgta
-supabase functions delete paypal-create-order --project-ref ylvgptemlfdjcnjmhgta
+1. **`op_lodgify:creating` / `op_lodgify:created` / `op_lodgify:needs_review`**:
+   - Look up the `booking_ref` in Lodgify manually first.
+   - If the reservation already exists in Lodgify, confirm its status and update `lodgify_booking_id` and `lodgify_sync_status = 'synced'` in `ovr_bookings` — never create a duplicate booking.
+   - If `reason_code = 'lodgify_dates_unavailable'`, the guest has already paid; contact the guest to rebook or refund via Stripe/PayPal.
+2. **`op_paypal:pending` / `op_paypal:processing`**:
+   - Check the `order_id` in PayPal Dashboard. If captured/`COMPLETED`, let the **new** `paypal-capture-order` finish processing it before downgrading. If abandoned/void, cancel nothing manually and let it expire.
+3. **`op_points:reserved`**:
+   - Wait for `stripe-webhook` (`payment_intent.succeeded`, `payment_intent.payment_failed`, or `payment_intent.canceled`) to finalize or release the reserved points. Do **not** manually adjust `points_balance` while the Stripe PI is still open.
+4. **`op_deposit_refund:creating` / `op_deposit_refund:pending` / `op_deposit_lock:*`**:
+   - Check the refund status in Stripe or PayPal Dashboard using the saved `idempotency_key` / `refund_id`. Wait until the refund settles (`succeeded`/`COMPLETED`) or definitively fails (`failed`/`FAILED`) before downgrading `refund-security-deposit` or `auto-refund-deposits`.
+
+## Step 4 — Roll back Edge Functions ONLY after Step 2 returns zero unresolved rows
+
+Once zero paid bookings are unsynced and zero `op:*` rows are stuck in flight:
+
+```bash
+# Deploy checkout creation functions back to 3bf5f15 only if returning to full 3bf5f15
+supabase functions deploy create-payment-intent --no-verify-jwt
+supabase functions deploy paypal-capture-order --no-verify-jwt
+
+# Keep stripe-webhook, refund-security-deposit, and auto-refund-deposits on the new version
+# unless you have confirmed zero active op:deposit-* or op:points:* rows remain.
 ```
 
-### Step 4 — Only If GitHub Was Pushed Separately
-Cloudflare Pages is **not** GitHub Pages. Only run this if the release branch was separately pushed to `oilgaterealty/oilgate-vacation-rentals` (`main`) and LaVante explicitly approves reverting on GitHub:
-
-```powershell
-git revert --no-commit <merge-commit>
-git commit -m "revert: restore pre-pricing-fix checkout (3bf5f15)"
-git push origin main
-```
-
-## Warning
-Rolling back restores the known round-1 and round-2 bugs from `3bf5f15` (double-taxed averages, missing 28+ night 48% discount, browser-set PayPal amounts, schema-mismatched webhook/refund/loyalty writes, and silent deposit refund failures). Only roll back if a live blocker occurs, and re-verify checkout immediately.
+Notes:
+- Keep `stay-quote` and `paypal-create-order` deployed (or undeploy them only after confirming zero browser tabs still run the new `?v=20261227r3` checkout JS).
+- Do not drop or delete `op:*` rows from `ovr_payment_events` — they are safe audit history and contain zero guest PII.
