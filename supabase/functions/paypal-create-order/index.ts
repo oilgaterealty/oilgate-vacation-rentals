@@ -283,15 +283,17 @@ export async function handlePaypalCreateOrder(
     totalCents = stayTotalCents + depositAmountCents;
   }
 
+  // Always verify Oilgate ID when an Authorization bearer token is present (Item 11)
+  // so signed-in guests keep oilgate_user_id on orders/bookings even without redeeming points.
+  const ogUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
+  const verifiedOgUserId: string | null = ogUser ? ogUser.id : null;
+
   // Reward points redemption (server-verified)
   let pointsRedeemed = 0;
   let pointsDiscountCents = 0;
-  let verifiedOgUserId: string | null = null;
   const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
-  if (wantsRedeemPoints && checkoutMode !== 'security_deposit_only' && supabaseUrl && serviceRoleKey) {
-    const ogUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
+  if (wantsRedeemPoints && ogUser && checkoutMode !== 'security_deposit_only' && supabaseUrl && serviceRoleKey) {
     if (ogUser) {
-      verifiedOgUserId = ogUser.id;
       const loyRes = await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}&select=points_balance&limit=1`,
         { headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, Accept: 'application/json' } }
