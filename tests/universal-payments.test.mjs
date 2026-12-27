@@ -714,3 +714,214 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(depOverride.depositAmountCents, 25000);
   assert.equal(depOverride.depositRule.tier, 'override');
 });
+
+test('loyalty redemption floors to whole dollars (2,000 pts = $1) and enforces $0.50 stay_only minimum across all 3 homes', async () => {
+  const { computeLoyaltyRedemption } = await import('../payments/universal-payments.js');
+  const { computeVerifiedPayPalLoyalty } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const pricesData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8'));
+
+  const subDollarBalances = [
+    [2500, 2000, 100],
+    [3900, 2000, 100],
+    [34500, 34000, 1700]
+  ];
+
+  for (const propertyId of ['603326', '603323', '728474']) {
+    for (const includeDeposit of [true, false]) {
+      const q = calculateStayQuote({
+        propertyId,
+        arrival: '2027-02-10',
+        departure: '2027-02-13',
+        guests: 2,
+        pricesData,
+        includeDeposit
+      });
+      assert.equal(q.ok, true);
+      assert.equal(q.cleaningFeeCents, 0);
+
+      for (const [balance, expectedPts, expectedDiscountCents] of subDollarBalances) {
+        const client = computeLoyaltyRedemption({
+          pointsBalance: balance,
+          staySubtotalCents: q.stayTotalCents,
+          depositAmountCents: q.depositAmountCents,
+          redeemRewards: true,
+          isDepositOnly: false
+        });
+        const server = computeVerifiedPayPalLoyalty({
+          verifiedPointsBalance: balance,
+          requestedPointsRaw: client.pointsRedeemed,
+          wantsRedeemPoints: true,
+          checkoutMode: includeDeposit ? 'stay_with_deposit' : 'stay_only',
+          expectedSubtotalCents: q.lodgingSubtotalCents,
+          expectedTaxCents: q.estimatedTaxCents,
+          expectedDepositCents: q.depositAmountCents
+        });
+
+        assert.equal(client.pointsRedeemed, expectedPts, `${propertyId} balance ${balance} pts redeemed`);
+        assert.equal(client.pointsDiscountCents, expectedDiscountCents, `${propertyId} balance ${balance} discount cents`);
+        assert.equal(client.totalCents, q.totalCents - expectedDiscountCents);
+        assert.equal(server.pointsRedeemed, client.pointsRedeemed, `${propertyId} server/client pts parity`);
+        assert.equal(server.pointsDiscountCents, client.pointsDiscountCents, `${propertyId} server/client discount parity`);
+        assert.equal(server.expectedTotalCents, client.totalCents, `${propertyId} server/client total parity`);
+      }
+
+      // Non-loyalty booking unchanged
+      const noLoyalty = computeLoyaltyRedemption({
+        pointsBalance: 34500,
+        staySubtotalCents: q.stayTotalCents,
+        depositAmountCents: q.depositAmountCents,
+        redeemRewards: false,
+        isDepositOnly: false
+      });
+      assert.equal(noLoyalty.pointsRedeemed, 0);
+      assert.equal(noLoyalty.pointsDiscountCents, 0);
+      assert.equal(noLoyalty.totalCents, q.totalCents);
+    }
+
+    // Full-balance stay_only enforces $0.50 Stripe/PayPal minimum (never $0.00)
+    const stayOnly = calculateStayQuote({
+      propertyId,
+      arrival: '2027-02-10',
+      departure: '2027-02-11',
+      guests: 2,
+      pricesData,
+      includeDeposit: false
+    });
+    const fullBal = computeLoyaltyRedemption({
+      pointsBalance: 5000000,
+      staySubtotalCents: stayOnly.stayTotalCents,
+      depositAmountCents: 0,
+      redeemRewards: true,
+      isDepositOnly: false
+    });
+    assert.ok(fullBal.totalCents >= 50, `${propertyId} stay_only total must be >= 50 cents, got ${fullBal.totalCents}`);
+    assert.equal(fullBal.pointsDiscountCents % 100, 0, 'discount must be whole dollars');
+    assert.equal(fullBal.pointsRedeemed, (fullBal.pointsDiscountCents / 100) * 2000);
+    assert.equal(stayOnly.stayTotalCents - fullBal.pointsDiscountCents, fullBal.totalCents);
+
+    const serverFull = computeVerifiedPayPalLoyalty({
+      verifiedPointsBalance: 5000000,
+      requestedPointsRaw: fullBal.pointsRedeemed,
+      wantsRedeemPoints: true,
+      checkoutMode: 'stay_only',
+      expectedSubtotalCents: stayOnly.lodgingSubtotalCents,
+      expectedTaxCents: stayOnly.estimatedTaxCents,
+      expectedDepositCents: 0
+    });
+    assert.equal(serverFull.expectedTotalCents, fullBal.totalCents);
+    assert.equal(serverFull.pointsDiscountCents, fullBal.pointsDiscountCents);
+  }
+
+  // Exact $0.50 boundary check
+  const exactHalfDollar = computeLoyaltyRedemption({
+    pointsBalance: 500000,
+    staySubtotalCents: 12650,
+    depositAmountCents: 0,
+    redeemRewards: true,
+    isDepositOnly: false
+  });
+  assert.equal(exactHalfDollar.pointsDiscountCents, 12600);
+  assert.equal(exactHalfDollar.totalCents, 50);
+
+  const belowHalfDollar = computeLoyaltyRedemption({
+    pointsBalance: 500000,
+    staySubtotalCents: 12630,
+    depositAmountCents: 0,
+    redeemRewards: true,
+    isDepositOnly: false
+  });
+  assert.equal(belowHalfDollar.pointsDiscountCents, 12500);
+  assert.equal(belowHalfDollar.totalCents, 130);
+
+  // security_deposit_only ignores loyalty points
+  const depOnly = computeLoyaltyRedemption({
+    pointsBalance: 34500,
+    staySubtotalCents: 0,
+    depositAmountCents: 10000,
+    redeemRewards: true,
+    isDepositOnly: true
+  });
+  assert.equal(depOnly.pointsRedeemed, 0);
+  assert.equal(depOnly.pointsDiscountCents, 0);
+  assert.equal(depOnly.totalCents, 10000);
+});
+
+test('server quote hydration refreshes summary DOM and ovr_last_booking/confirmation prefer discounted totals', async () => {
+  const {
+    extractServerQuoteHydration,
+    applyDisplayedTotalsToDom,
+    resolvePendingQuoteTotals,
+    resolveConfirmationTotals,
+    resolveConfirmedPayPalTotals
+  } = await import('../payments/universal-payments.js');
+
+  const elements = {
+    '[data-up-points-row]': { hidden: false },
+    '[data-up-points-label]': { textContent: '' },
+    '[data-up-points-discount]': { textContent: '' },
+    '[data-up-total]': { textContent: '' }
+  };
+  const fakeRoot = { querySelector: (sel) => elements[sel] || null };
+  const fakeBtnTotal = { textContent: '' };
+  const fakeState = { pointsDiscountCents: 1700, redeemPoints: 34000, activeTotalCents: 46366, activeTotalDisplay: '$463.66', activeDepositCents: 10000, serverQuote: null };
+
+  // Server verifies balance changed to 10,000 pts ($5.00) instead of stale client $17.00
+  const hydrated = extractServerQuoteHydration(
+    {
+      pointsRedeemed: 10000,
+      pointsDiscountCents: 500,
+      quote: { totalCents: 47566, depositAmountCents: 10000, pointsRedeemed: 10000, pointsDiscountCents: 500 }
+    },
+    { pointsRedeemed: 34000, pointsDiscountCents: 1700, totalCents: 46366, depositAmountCents: 10000 }
+  );
+  assert.deepEqual(hydrated, { pointsRedeemed: 10000, pointsDiscountCents: 500, totalCents: 47566, depositAmountCents: 10000 });
+
+  fakeState.serverQuote = hydrated;
+  applyDisplayedTotalsToDom(fakeRoot, fakeBtnTotal, fakeState, hydrated);
+  assert.equal(elements['[data-up-points-row]'].hidden, false);
+  assert.equal(elements['[data-up-points-label]'].textContent, 'Oilgate ID Rewards (10,000 pts)');
+  assert.equal(elements['[data-up-points-discount]'].textContent, '-$5.00');
+  assert.equal(elements['[data-up-total]'].textContent, '$475.66');
+  assert.equal(fakeBtnTotal.textContent, '$475.66');
+
+  // If server drops balance to 0 pts, rewards row hides and total resets to full charge
+  const hydratedZero = extractServerQuoteHydration(
+    { pointsRedeemed: 0, pointsDiscountCents: 0, quote: { totalCents: 48066, depositAmountCents: 10000 } },
+    hydrated
+  );
+  fakeState.serverQuote = hydratedZero;
+  applyDisplayedTotalsToDom(fakeRoot, fakeBtnTotal, fakeState, hydratedZero);
+  assert.equal(elements['[data-up-points-row]'].hidden, true);
+  assert.equal(elements['[data-up-points-discount]'].textContent, '-$0.00');
+  assert.equal(elements['[data-up-total]'].textContent, '$480.66');
+  assert.equal(fakeBtnTotal.textContent, '$480.66');
+
+  // Pending booking context & confirmation prefer discounted totals over undiscounted computeQuote()
+  const undiscountedBaseQuote = { totalCents: 48066, depositAmountCents: 10000, formatted: { total: '$480.66' } };
+  const discountedState = {
+    pointsDiscountCents: 1700,
+    redeemPoints: 34000,
+    activeTotalCents: 46366,
+    activeTotalDisplay: '$463.66',
+    activeDepositCents: 10000,
+    serverQuote: { pointsRedeemed: 34000, pointsDiscountCents: 1700, totalCents: 46366, depositAmountCents: 10000 }
+  };
+  const saved = resolvePendingQuoteTotals(discountedState, undiscountedBaseQuote, null);
+  assert.equal(saved.totalCents, 46366);
+  assert.equal(saved.totalDisplay, '$463.66');
+  assert.equal(saved.pointsDiscountCents, 1700);
+  assert.equal(saved.pointsRedeemed, 34000);
+
+  const confFromSaved = resolveConfirmationTotals({ bookingCtx: {}, saved, state: discountedState, liveQuote: undiscountedBaseQuote });
+  assert.equal(confFromSaved.totalCents, 46366);
+  assert.equal(confFromSaved.totalDisplay, '$463.66');
+
+  const ppTotals = resolveConfirmedPayPalTotals(
+    { totalCents: 46366, depositAmountCents: 10000, pointsDiscountCents: 1700, pointsRedeemed: 34000 },
+    undiscountedBaseQuote
+  );
+  assert.equal(ppTotals.totalCents, 46366);
+  assert.equal(ppTotals.totalDisplay, '$463.66');
+  assert.equal(ppTotals.pointsDiscountCents, 1700);
+  assert.equal(ppTotals.pointsRedeemed, 34000);
+});

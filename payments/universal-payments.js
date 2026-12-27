@@ -330,10 +330,10 @@ export async function mountUniversalCheckout({
     termsAccepted: false,
     saveCard: false,
     referralCode: '',
-    pointsBalance: 0,
-    redeemRewards: false,
-    redeemPoints: 0,
-    pointsDiscountCents: 0,
+    pointsBalance: 0, redeemRewards: false,
+    redeemPoints: 0, pointsDiscountCents: 0,
+    activeTotalCents: 0, activeTotalDisplay: '',
+    activeDepositCents: urlMode.depositAmountCents || initialSelection?.depositAmountCents || defaultDepositCents, serverQuote: null,
     submitting: false,
     stripeReady: false,
     selectedMethod: 'card',
@@ -664,8 +664,9 @@ export async function mountUniversalCheckout({
     } catch { return null; }
   }
 
-  function savePendingBookingContext(overrideRef) {
+  function savePendingBookingContext(overrideRef, quoteOverride = null) {
     try {
+      const totals = resolvePendingQuoteTotals(state, computeQuote(), quoteOverride);
       const ctx = {
         bookingRef: overrideRef || state.activeBookingRef || state.activeDepositRef || '',
         guestName: state.guestName || '',
@@ -677,11 +678,10 @@ export async function mountUniversalCheckout({
         departure: state.departure || '',
         guests: Number(state.guests || 2),
         nights: calcNightsIso(state.arrival, state.departure),
-        totalCents: Number(computeQuote()?.totalCents || 0),
-        totalDisplay: computeQuote()?.formatted?.total || '',
-        depositCents: Number(computeQuote()?.depositAmountCents || 0),
-        isDepositOnly: Boolean(isDepositOnly),
-        savedAt: new Date().toISOString()
+        totalCents: totals.totalCents, totalDisplay: totals.totalDisplay,
+        pointsDiscountCents: totals.pointsDiscountCents, pointsRedeemed: totals.pointsRedeemed,
+        depositCents: totals.depositCents,
+        isDepositOnly: Boolean(isDepositOnly), savedAt: new Date().toISOString()
       };
       window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify(ctx));
       return ctx;
@@ -948,15 +948,15 @@ export async function mountUniversalCheckout({
     const oilgateUserId = String(bookingCtx.oilgateUserId || saved.oilgateUserId || getCurrentOilgateUserId() || '').trim();
     const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
     const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
-    let totalDisplay = '';
-    let liveDepositCents = 0;
-    try {
-      const liveQ = computeQuote();
-      totalDisplay = liveQ?.formatted?.total || '';
-      liveDepositCents = Number(liveQ?.depositAmountCents || 0);
-    } catch {}
-    const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
-    renderDiditCard({ bookingRef, guestPhone, propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId, arrival: bookingCtx.arrival || saved.arrival || state.arrival, departure: bookingCtx.departure || saved.departure || state.departure, guests: bookingCtx.guests || saved.guests || state.guests, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    let liveQ = null;
+    try { liveQ = computeQuote(); } catch {}
+    const { totalCents, totalDisplay, depositCents } = resolveConfirmationTotals({
+      bookingCtx,
+      saved,
+      state,
+      liveQuote: liveQ
+    });
+    renderDiditCard({ bookingRef, guestPhone, propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId, arrival: bookingCtx.arrival || saved.arrival || state.arrival, departure: bookingCtx.departure || saved.departure || state.departure, guests: bookingCtx.guests || saved.guests || state.guests, totalCents, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
     try {
       const res = await fetch(getDiditEndpoint(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -964,16 +964,16 @@ export async function mountUniversalCheckout({
       });
       const data = await res.json().catch(() => ({}));
       if (data.verificationUrl || data.sessionId) {
-        try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
+        try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalCents, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
       renderDiditCard({
-        bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
+        bookingRef, sessionId: data.sessionId || '', guestPhone, totalCents, totalDisplay,
         status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
         note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
       });
     } catch {
-      renderDiditCard({ bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
+      renderDiditCard({ bookingRef, guestPhone, totalCents, totalDisplay, status: 'pending_setup', configured: false });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
@@ -1206,27 +1206,26 @@ export async function mountUniversalCheckout({
       heroLeadEl.textContent = `Refundable ${amtStr} security deposit released after checkout inspection \u00b7 No cleaning fees, ever`;
     }
 
-    const pointsRow = root.querySelector('[data-up-points-row]');
-    const pointsLabel = root.querySelector('[data-up-points-label]');
-    const pointsDiscountEl = root.querySelector('[data-up-points-discount]');
-    let appliedDiscountCents = 0;
-    let appliedPoints = 0;
-    if (!isDepositOnly && state.redeemRewards && state.pointsBalance >= 2000) {
-      const maxCentsFromPts = Math.floor((state.pointsBalance * 100) / 2000);
-      const staySubtotalCents = Number(quote.stayTotalCents || 0);
-      appliedDiscountCents = Math.min(staySubtotalCents, maxCentsFromPts);
-      appliedPoints = Math.min(state.pointsBalance, Math.ceil((appliedDiscountCents * 2000) / 100));
-    }
-    state.pointsDiscountCents = appliedDiscountCents;
-    state.redeemPoints = appliedPoints;
-    if (pointsRow) pointsRow.hidden = appliedDiscountCents <= 0;
-    if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
-    if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
-
-    const effectiveTotalCents = Math.max(0, Number(quote.totalCents || 0) - appliedDiscountCents);
-    const effectiveTotalStr = formatUsd(effectiveTotalCents);
-    root.querySelector('[data-up-total]').textContent = effectiveTotalStr;
-    if (btnTotal) btnTotal.textContent = effectiveTotalStr;
+    const depositAmountCents = Number(quote.depositAmountCents || 0);
+    const staySubtotalCents = Number(quote.stayTotalCents || 0);
+    const loyalty = state.serverQuote
+      ? state.serverQuote
+      : computeLoyaltyRedemption({
+        pointsBalance: state.pointsBalance,
+        staySubtotalCents,
+        depositAmountCents,
+        redeemRewards: state.redeemRewards,
+        isDepositOnly
+      });
+    const appliedPoints = loyalty.pointsRedeemed;
+    const appliedDiscountCents = loyalty.pointsDiscountCents;
+    const effectiveTotalCents = loyalty.totalCents;
+    const effectiveTotalStr = applyDisplayedTotalsToDom(root, btnTotal, state, {
+      pointsRedeemed: appliedPoints,
+      pointsDiscountCents: appliedDiscountCents,
+      totalCents: effectiveTotalCents,
+      depositAmountCents: state.serverQuote?.depositAmountCents ?? depositAmountCents
+    });
     return { ...quote, pointsRedeemed: appliedPoints, pointsDiscountCents: appliedDiscountCents, totalCents: effectiveTotalCents, formatted: { ...quote.formatted, total: effectiveTotalStr } };
   };
 
@@ -1326,7 +1325,7 @@ export async function mountUniversalCheckout({
 
   const initializeStripeElements = async () => {
     if (!validation.readyForStripe) return;
-    const myGen = ++stripeInitGen;
+    const myGen = ++stripeInitGen; state.serverQuote = null;
     const quote = renderQuote();
     if (!quote.ok) {
       state.stripeReady = false;
@@ -1423,12 +1422,12 @@ export async function mountUniversalCheckout({
 
       state.activeBookingRef = data.bookingRef || null;
       state.activeDepositRef = data.depositRef || null;
+      const hydrated = extractServerQuoteHydration(data, quote);
+      if (hydrated) { state.serverQuote = hydrated; renderQuote(); }
       const appearance = buildStripeAppearance(brandTokens || {});
-      const elements = stripe.elements({
-        clientSecret: data.clientSecret,
-        appearance
-      });
+      const elements = stripe.elements({ clientSecret: data.clientSecret, appearance });
       state.elements = elements;
+      // Authoritative server totals hydrated into summary and pay button above
 
       const mountTargetedExpress = (targetWallet, mountSelector, readyKey) => {
         const mountEl = root.querySelector(mountSelector);
@@ -1487,7 +1486,7 @@ export async function mountUniversalCheckout({
             msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
             return;
           }
-          savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
+          savePendingBookingContext(state.activeBookingRef || state.activeDepositRef, buildAuthoritativeQuoteOverride(state));
           const { error } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
@@ -1649,13 +1648,13 @@ export async function mountUniversalCheckout({
             : `Payment and refundable security deposit received via PayPal/Venmo (${finalOrderId}). Check your email for arrival details.`;
           msgEl.className = 'up-form-msg is-success';
           msgEl.textContent = 'Payment captured cleanly.';
-          savePendingBookingContext(bookingRef);
+          const ppCtx = resolveConfirmedPayPalTotals(captureData, latestQuote);
+          savePendingBookingContext(bookingRef, ppCtx);
           triggerDiditVerification({
-            bookingRef,
-            guestName: normalizeGuestName(state.guestName),
-            guestEmail: state.guestEmail,
-            guestPhone: state.guestPhone,
-            oilgateUserId: getCurrentOilgateUserId()
+            bookingRef, guestName: normalizeGuestName(state.guestName),
+            guestEmail: state.guestEmail, guestPhone: state.guestPhone,
+            oilgateUserId: getCurrentOilgateUserId(),
+            totalCents: ppCtx.totalCents, totalDisplay: ppCtx.totalDisplay, depositCents: ppCtx.depositAmountCents
           });
           (diditCardEl || returnStatusEl).scrollIntoView({ behavior: 'smooth', block: 'center' });
         },
@@ -1716,19 +1715,19 @@ export async function mountUniversalCheckout({
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
       return;
     }
-    const dollarVal = formatUsd(Math.floor((state.pointsBalance * 100) / 2000));
+    const dollarVal = formatUsd(Math.floor(state.pointsBalance / 2000) * 100);
     if (rewardsSubEl) {
-      rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} value · 2,000 pts = $1, up to 100% of stay subtotal; refundable deposit stays separate).`;
+      rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} redeemable · 2,000 pts = $1 in whole dollars, up to 100% of stay subtotal; refundable deposit stays separate).`;
     }
   };
   const fetchGuestRewardsBalance = async () => {
     try {
       const token = await window.OilgateAccount?.getToken?.();
-      if (!token) { state.pointsBalance = 0; syncRewardsBox(); return; }
+      if (!token) { state.pointsBalance = 0; state.serverQuote = null; syncRewardsBox(); return; }
       const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
       if (!res.ok) return;
       const data = await res.json().catch(() => ({}));
-      state.pointsBalance = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
+      state.pointsBalance = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0))); state.serverQuote = null;
       syncRewardsBox();
       renderQuote();
     } catch (_) {}
@@ -1767,7 +1766,7 @@ export async function mountUniversalCheckout({
       if (ogidSigninBtn) ogidSigninBtn.hidden = false;
       if (saveCardWrap) saveCardWrap.hidden = true;
       state.saveCard = false;
-      state.pointsBalance = 0;
+      state.pointsBalance = 0; state.serverQuote = null;
       state.redeemRewards = false;
       if (rewardsBoxEl) rewardsBoxEl.hidden = true;
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
@@ -1790,7 +1789,7 @@ export async function mountUniversalCheckout({
   }
   if (rewardsToggleInput) {
     rewardsToggleInput.addEventListener('change', () => {
-      state.redeemRewards = Boolean(rewardsToggleInput.checked);
+      state.redeemRewards = Boolean(rewardsToggleInput.checked); state.serverQuote = null;
       renderQuote();
       if (validation.readyForStripe && lastOgSignedIn) {
         initializeStripeElements();
@@ -1829,7 +1828,7 @@ export async function mountUniversalCheckout({
 
   // Event wiring for live stay & deposit updates
   staySelect.addEventListener('change', () => {
-    state.propertyId = staySelect.value;
+    state.propertyId = staySelect.value; state.serverQuote = null;
     renderQuote();
     scheduleStripeRefresh(300);
   });
@@ -1847,7 +1846,7 @@ export async function mountUniversalCheckout({
           }
         }
       }
-      renderQuote();
+      state.serverQuote = null; renderQuote();
       scheduleStripeRefresh(300);
     });
   }
@@ -1855,7 +1854,7 @@ export async function mountUniversalCheckout({
   if (departureInput) {
     departureInput.addEventListener('change', () => {
       if (departureInput.value) state.departure = departureInput.value;
-      renderQuote();
+      state.serverQuote = null; renderQuote();
       scheduleStripeRefresh(300);
     });
   }
@@ -1863,7 +1862,7 @@ export async function mountUniversalCheckout({
   if (guestsSelect) {
     guestsSelect.addEventListener('change', () => {
       state.guests = Number(guestsSelect.value) || 2;
-      renderQuote();
+      state.serverQuote = null; renderQuote();
       scheduleStripeRefresh(300);
     });
   }
@@ -1923,7 +1922,7 @@ export async function mountUniversalCheckout({
     msgEl.className = 'up-form-msg';
     msgEl.textContent = 'Confirming payment\u2026';
 
-    savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
+    savePendingBookingContext(state.activeBookingRef || state.activeDepositRef, buildAuthoritativeQuoteOverride(state, quote));
     try {
       const { error } = await state.stripeInstance.confirmPayment({
         elements: state.elements,
@@ -1993,7 +1992,177 @@ export async function mountUniversalCheckout({
 }
 
 // Auto-mount if page includes [data-universal-checkout]
-const autoRoot = document.querySelector('[data-universal-checkout]');
+const autoRoot = typeof document !== 'undefined' ? document.querySelector('[data-universal-checkout]') : null;
 if (autoRoot) {
   mountUniversalCheckout({ root: autoRoot });
+}
+
+const POINTS_PER_DOLLAR_REDEEM = 2000;
+const MIN_CHARGE_CENTS = 50;
+
+export function computeLoyaltyRedemption({
+  pointsBalance = 0,
+  staySubtotalCents = 0,
+  depositAmountCents = 0,
+  redeemRewards = false,
+  isDepositOnly = false
+} = {}) {
+  const safeBalance = Number.isFinite(Number(pointsBalance)) && Number(pointsBalance) > 0
+    ? Math.floor(Number(pointsBalance))
+    : 0;
+  const safeStayCents = Number.isFinite(Number(staySubtotalCents)) && Number(staySubtotalCents) > 0
+    ? Math.round(Number(staySubtotalCents))
+    : 0;
+  const safeDepositCents = Number.isFinite(Number(depositAmountCents)) && Number(depositAmountCents) > 0
+    ? Math.round(Number(depositAmountCents))
+    : 0;
+  let pointsDiscountCents = 0;
+  let pointsRedeemed = 0;
+  if (!isDepositOnly && redeemRewards && safeBalance >= POINTS_PER_DOLLAR_REDEEM) {
+    const availableDollars = Math.floor(safeBalance / POINTS_PER_DOLLAR_REDEEM);
+    const maxAllowableDiscountCents = safeDepositCents >= MIN_CHARGE_CENTS
+      ? safeStayCents
+      : Math.max(0, safeStayCents - MIN_CHARGE_CENTS);
+    const effectiveDollars = Math.min(availableDollars, Math.floor(maxAllowableDiscountCents / 100));
+    if (effectiveDollars > 0) {
+      pointsDiscountCents = effectiveDollars * 100;
+      pointsRedeemed = effectiveDollars * POINTS_PER_DOLLAR_REDEEM;
+    }
+  }
+  const baseTotalCents = isDepositOnly ? safeDepositCents : (safeStayCents + safeDepositCents);
+  const totalCents = pointsDiscountCents > 0
+    ? Math.max(MIN_CHARGE_CENTS, safeStayCents - pointsDiscountCents + safeDepositCents)
+    : baseTotalCents;
+  return { pointsRedeemed, pointsDiscountCents, totalCents };
+}
+
+export function applyDisplayedTotalsToDom(root, btnTotal, state, { pointsRedeemed = 0, pointsDiscountCents = 0, totalCents = 0, depositAmountCents } = {}) {
+  const safeDiscount = Math.max(0, Math.round(Number(pointsDiscountCents) || 0));
+  const safePoints = Math.max(0, Math.floor(Number(pointsRedeemed) || 0));
+  const safeTotal = Math.max(0, Math.round(Number(totalCents) || 0));
+  const totalStr = formatUsd(safeTotal);
+  state.pointsDiscountCents = safeDiscount;
+  state.redeemPoints = safePoints;
+  state.activeTotalCents = safeTotal;
+  state.activeTotalDisplay = totalStr;
+  if (depositAmountCents !== undefined && Number.isFinite(Number(depositAmountCents))) {
+    state.activeDepositCents = Math.max(0, Math.round(Number(depositAmountCents)));
+  }
+  const pointsRow = root?.querySelector?.('[data-up-points-row]');
+  const pointsLabel = root?.querySelector?.('[data-up-points-label]');
+  const pointsDiscountEl = root?.querySelector?.('[data-up-points-discount]');
+  if (pointsRow) pointsRow.hidden = safeDiscount <= 0;
+  if (pointsLabel) {
+    pointsLabel.textContent = safePoints > 0
+      ? `Oilgate ID Rewards (${safePoints.toLocaleString('en-US')} pts)`
+      : 'Oilgate ID Rewards';
+  }
+  if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(safeDiscount)}`;
+  const totalEl = root?.querySelector?.('[data-up-total]');
+  if (totalEl) totalEl.textContent = totalStr;
+  if (btnTotal) btnTotal.textContent = totalStr;
+  return totalStr;
+}
+
+export function extractServerQuoteHydration(data, fallbackQuote) {
+  if (!data || typeof data !== 'object') return null;
+  const serverQuote = data.quote && typeof data.quote === 'object' ? data.quote : null;
+  const hasServerPointsRedeemed = data.pointsRedeemed !== undefined || serverQuote?.pointsRedeemed !== undefined;
+  const hasServerPointsDiscount = data.pointsDiscountCents !== undefined || serverQuote?.pointsDiscountCents !== undefined;
+  const rawServerTotal = Number(serverQuote?.totalCents);
+  const hasServerTotal = Number.isFinite(rawServerTotal) && rawServerTotal > 0;
+  if (!hasServerTotal && !hasServerPointsDiscount && !hasServerPointsRedeemed) return null;
+  const pointsRedeemed = hasServerPointsRedeemed
+    ? Math.max(0, Math.floor(Number(data.pointsRedeemed ?? serverQuote?.pointsRedeemed) || 0))
+    : Number(fallbackQuote?.pointsRedeemed || 0);
+  const pointsDiscountCents = hasServerPointsDiscount
+    ? Math.max(0, Math.round(Number(data.pointsDiscountCents ?? serverQuote?.pointsDiscountCents) || 0))
+    : Number(fallbackQuote?.pointsDiscountCents || 0);
+  const totalCents = hasServerTotal
+    ? Math.round(rawServerTotal)
+    : Number(fallbackQuote?.totalCents || 0);
+  const depositAmountCents = Number.isFinite(Number(serverQuote?.depositAmountCents))
+    ? Math.max(0, Math.round(Number(serverQuote.depositAmountCents)))
+    : Number(fallbackQuote?.depositAmountCents || 0);
+  return { pointsRedeemed, pointsDiscountCents, totalCents, depositAmountCents };
+}
+
+export function buildAuthoritativeQuoteOverride(state, quote = null) {
+  const srv = state?.serverQuote;
+  const totalCents = srv?.totalCents ?? quote?.totalCents ?? state?.activeTotalCents ?? 0;
+  return {
+    totalCents,
+    totalDisplay: totalCents > 0 ? formatUsd(totalCents) : (quote?.formatted?.total || state?.activeTotalDisplay || ''),
+    pointsDiscountCents: srv?.pointsDiscountCents ?? quote?.pointsDiscountCents ?? state?.pointsDiscountCents ?? 0,
+    pointsRedeemed: srv?.pointsRedeemed ?? quote?.pointsRedeemed ?? state?.redeemPoints ?? 0,
+    depositAmountCents: srv?.depositAmountCents ?? quote?.depositAmountCents ?? state?.activeDepositCents ?? 0
+  };
+}
+
+export function resolveConfirmedPayPalTotals(captureData, latestQuote) {
+  const totalCents = Number.isFinite(Number(captureData?.totalCents)) && Number(captureData.totalCents) > 0
+    ? Math.round(Number(captureData.totalCents))
+    : Number(latestQuote?.totalCents || 0);
+  const depositAmountCents = Number.isFinite(Number(captureData?.depositAmountCents))
+    ? Math.max(0, Math.round(Number(captureData.depositAmountCents)))
+    : Number(latestQuote?.depositAmountCents || 0);
+  const pointsDiscountCents = Number.isFinite(Number(captureData?.pointsDiscountCents))
+    ? Math.max(0, Math.round(Number(captureData.pointsDiscountCents)))
+    : Number(latestQuote?.pointsDiscountCents || 0);
+  const pointsRedeemed = Number.isFinite(Number(captureData?.pointsRedeemed))
+    ? Math.max(0, Math.floor(Number(captureData.pointsRedeemed)))
+    : Number(latestQuote?.pointsRedeemed || 0);
+  return {
+    totalCents,
+    totalDisplay: totalCents > 0 ? formatUsd(totalCents) : (latestQuote?.formatted?.total || ''),
+    depositAmountCents,
+    pointsDiscountCents,
+    pointsRedeemed
+  };
+}
+
+export function resolvePendingQuoteTotals(state, baseQuote, quoteOverride = null) {
+  const srv = state?.serverQuote;
+  const rawDiscount = Number(quoteOverride?.pointsDiscountCents ?? srv?.pointsDiscountCents ?? state?.pointsDiscountCents ?? 0);
+  const pointsDiscountCents = Number.isFinite(rawDiscount) ? Math.max(0, Math.round(rawDiscount)) : 0;
+  const rawPoints = Number(quoteOverride?.pointsRedeemed ?? srv?.pointsRedeemed ?? state?.redeemPoints ?? 0);
+  const pointsRedeemed = Number.isFinite(rawPoints) ? Math.max(0, Math.floor(rawPoints)) : 0;
+  const rawDeposit = Number(quoteOverride?.depositAmountCents ?? quoteOverride?.depositCents ?? srv?.depositAmountCents ?? state?.activeDepositCents ?? baseQuote?.depositAmountCents ?? 0);
+  const depositCents = Number.isFinite(rawDeposit) ? Math.max(0, Math.round(rawDeposit)) : 0;
+  const fallbackTotal = Number.isFinite(state?.activeTotalCents) && state.activeTotalCents > 0
+    ? state.activeTotalCents
+    : Math.max(0, Number(baseQuote?.totalCents || 0) - pointsDiscountCents);
+  const rawTotal = Number(quoteOverride?.totalCents ?? srv?.totalCents ?? fallbackTotal);
+  const totalCents = Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.round(rawTotal) : 0;
+  const totalDisplay = String(
+    quoteOverride?.totalDisplay
+    || quoteOverride?.formatted?.total
+    || (totalCents > 0 ? formatUsd(totalCents) : (baseQuote?.formatted?.total || ''))
+  );
+  return { totalCents, totalDisplay, pointsDiscountCents, pointsRedeemed, depositCents };
+}
+
+export function resolveConfirmationTotals({ bookingCtx = {}, saved = {}, state = {}, liveQuote = null } = {}) {
+  const liveDepositCents = Number(liveQuote?.depositAmountCents || 0);
+  const liveDiscount = Number(state?.serverQuote?.pointsDiscountCents ?? state?.pointsDiscountCents ?? 0);
+  const fallbackTotalCents = Number(
+    state?.serverQuote?.totalCents
+    ?? (Number.isFinite(state?.activeTotalCents) && state.activeTotalCents > 0
+      ? state.activeTotalCents
+      : Math.max(0, Number(liveQuote?.totalCents || 0) - liveDiscount))
+  );
+  const fallbackTotalDisplay = fallbackTotalCents > 0 ? formatUsd(fallbackTotalCents) : (liveQuote?.formatted?.total || '');
+  const explicitTotalCents = Number(bookingCtx.totalCents ?? saved.totalCents);
+  const totalCents = Number.isFinite(explicitTotalCents) && explicitTotalCents > 0
+    ? Math.round(explicitTotalCents)
+    : fallbackTotalCents;
+  const totalDisplay = String(
+    bookingCtx.totalDisplay
+    || (Number.isFinite(Number(bookingCtx.totalCents)) && Number(bookingCtx.totalCents) > 0 ? formatUsd(Number(bookingCtx.totalCents)) : '')
+    || saved.totalDisplay
+    || (Number.isFinite(Number(saved.totalCents)) && Number(saved.totalCents) > 0 ? formatUsd(Number(saved.totalCents)) : '')
+    || fallbackTotalDisplay
+  ).trim();
+  const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
+  return { totalCents, totalDisplay, depositCents };
 }

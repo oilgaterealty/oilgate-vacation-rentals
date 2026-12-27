@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
@@ -81,4 +81,211 @@ test('properties.json uses 3-tier deposit matrix without stale 25% copy', () => 
   assert.match(props, /\$100/);
   assert.match(props, /\$500/);
   assert.match(props, /\$1,000/);
+});
+
+test('paypal-capture-order validates currency and amount BEFORE capture and supports verified whole-dollar loyalty redemptions', async () => {
+  const src = read('supabase/functions/paypal-capture-order/index.ts');
+  assert.ok(
+    src.indexOf('validatePreCapturePayPalOrder(') < src.indexOf('/capture'),
+    'paypal-capture-order must validate order currency and amount BEFORE calling POST /capture'
+  );
+  assert.match(src, /ovr_loyalty_accounts/);
+  assert.match(src, /ovr_loyalty_ledger/);
+  assert.match(src, /points_redeemed/);
+  assert.match(src, /points_discount_cents/);
+
+  const { handlePayPalCaptureRequest } = await import('../supabase/functions/paypal-capture-order/index.ts');
+
+  const prevDeno = globalThis.Deno;
+  const prevFetch = globalThis.fetch;
+  const envMap = {
+    SUPABASE_URL: 'https://fake.supabase.local',
+    SUPABASE_SERVICE_ROLE_KEY: 'fake-service-role-key',
+    LODGIFY_API_KEY: 'fake-lodgify-key',
+    PAYPAL_CLIENT_ID: 'fake-pp-client',
+    PAYPAL_CLIENT_SECRET: 'fake-pp-secret',
+    PAYPAL_API_BASE: 'https://api-m.sandbox.paypal.local',
+    OVR_TAX_RATE: '0.1225'
+  };
+  globalThis.Deno = { env: { get: (k) => envMap[k] || '' } };
+
+  const jsonRes = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
+
+  try {
+    // 1. Tampered / mismatched PayPal order amount must be rejected BEFORE POST /capture
+    let captureCalls = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/rest/v1/ovr_bookings?paypal_order_id=')) return jsonRes([]);
+      if (u.includes('api.lodgify.com/v2/availability/')) return jsonRes([{ periods: [{ start: '2027-03-10', end: '2027-03-12', available: 1 }] }]);
+      if (u.includes('/v1/oauth2/token')) return jsonRes({ access_token: 'fake-pp-token' });
+      if (u.includes('/v2/checkout/orders/ORDER-TAMPERED/capture')) {
+        captureCalls += 1;
+        return jsonRes({ status: 'COMPLETED' });
+      }
+      if (u.includes('/v2/checkout/orders/ORDER-TAMPERED')) {
+        return jsonRes({
+          id: 'ORDER-TAMPERED',
+          status: 'APPROVED',
+          purchase_units: [{ amount: { currency_code: 'USD', value: '100.00' } }]
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${u}`);
+    };
+
+    const mismatchRes = await handlePayPalCaptureRequest(new Request('https://fake.supabase.local/functions/v1/paypal-capture-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://vacationrentals.oilgaterealty.com' },
+      body: JSON.stringify({
+        orderId: 'ORDER-TAMPERED',
+        propertyId: '603326',
+        mode: 'stay_with_deposit',
+        arrival: '2027-03-10',
+        departure: '2027-03-13',
+        guests: 2,
+        guestName: 'Alex Jordan',
+        guestEmail: 'alex@example.com',
+        guestPhone: '3305550142'
+      })
+    }));
+    const mismatchBody = await mismatchRes.json();
+    assert.equal(mismatchRes.status, 400);
+    assert.equal(mismatchBody.code, 'amount_mismatch');
+    assert.equal(captureCalls, 0, 'POST /capture must NEVER be called when order amount mismatches server total');
+
+    // 2. Non-USD PayPal order must be rejected BEFORE POST /capture
+    captureCalls = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/rest/v1/ovr_bookings?paypal_order_id=')) return jsonRes([]);
+      if (u.includes('api.lodgify.com/v2/availability/')) return jsonRes([{ periods: [{ start: '2027-03-10', end: '2027-03-12', available: 1 }] }]);
+      if (u.includes('/v1/oauth2/token')) return jsonRes({ access_token: 'fake-pp-token' });
+      if (u.includes('/v2/checkout/orders/ORDER-EUR/capture')) {
+        captureCalls += 1;
+        return jsonRes({ status: 'COMPLETED' });
+      }
+      if (u.includes('/v2/checkout/orders/ORDER-EUR')) {
+        return jsonRes({
+          id: 'ORDER-EUR',
+          status: 'APPROVED',
+          purchase_units: [{ amount: { currency_code: 'EUR', value: '480.60' } }]
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${u}`);
+    };
+
+    const eurRes = await handlePayPalCaptureRequest(new Request('https://fake.supabase.local/functions/v1/paypal-capture-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderId: 'ORDER-EUR',
+        propertyId: '603326',
+        mode: 'stay_with_deposit',
+        arrival: '2027-03-10',
+        departure: '2027-03-13',
+        guests: 2
+      })
+    }));
+    const eurBody = await eurRes.json();
+    assert.equal(eurRes.status, 400);
+    assert.equal(eurBody.code, 'currency_mismatch');
+    assert.equal(captureCalls, 0, 'POST /capture must NEVER be called for non-USD orders');
+
+    // 3. Verified Oilgate ID guest with 34,500 pts gets exact $17.00 whole-dollar discount across all 3 homes
+    const homeRates = { '603326': 11302, '603323': 11674, '728474': 11738 };
+    for (const [propertyId, nightlyCents] of Object.entries(homeRates)) {
+      const subtotal = nightlyCents * 3;
+      const tax = Math.round(subtotal * 0.1225);
+      const deposit = 10000;
+      const expectedDiscount = 1700; // 34,500 pts -> floor(34500/2000) = $17.00
+      const expectedTotal = subtotal + tax - expectedDiscount + deposit;
+      const orderId = `ORDER-LOY-${propertyId}`;
+      let homeCaptureCalls = 0;
+      let insertedBooking = null;
+      let insertedLedger = null;
+      let patchedBalance = null;
+
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.includes('/auth/v1/user')) return jsonRes({ id: 'og-user-123', email: 'guest@example.com' });
+        if (u.includes('/rest/v1/ovr_loyalty_accounts?oilgate_user_id=') && method === 'GET') {
+          return jsonRes([{ id: 'acct-1', points_balance: 34500, guest_email: 'guest@example.com' }]);
+        }
+        if (u.includes('/rest/v1/ovr_bookings?paypal_order_id=') && method === 'GET') return jsonRes([]);
+        if (u.includes('api.lodgify.com/v2/availability/')) return jsonRes([{ periods: [{ start: '2027-03-10', end: '2027-03-12', available: 1 }] }]);
+        if (u.includes('/v1/oauth2/token')) return jsonRes({ access_token: 'fake-pp-token' });
+        if (u.includes(`/v2/checkout/orders/${orderId}/capture`) && method === 'POST') {
+          homeCaptureCalls += 1;
+          return jsonRes({
+            id: orderId,
+            status: 'COMPLETED',
+            payer: { name: { given_name: 'Alex', surname: 'Jordan' }, email_address: 'guest@example.com' },
+            purchase_units: [{
+              amount: { currency_code: 'USD', value: (expectedTotal / 100).toFixed(2) },
+              payments: { captures: [{ amount: { currency_code: 'USD', value: (expectedTotal / 100).toFixed(2) } }] }
+            }]
+          });
+        }
+        if (u.includes(`/v2/checkout/orders/${orderId}`) && method === 'GET') {
+          return jsonRes({
+            id: orderId,
+            status: 'APPROVED',
+            purchase_units: [{ amount: { currency_code: 'USD', value: (expectedTotal / 100).toFixed(2) } }]
+          });
+        }
+        if (u.endsWith('/rest/v1/ovr_bookings') && method === 'POST') {
+          insertedBooking = JSON.parse(init.body);
+          return jsonRes([{ id: 'bk-1', ...insertedBooking }]);
+        }
+        if (u.includes('/rest/v1/ovr_loyalty_ledger?booking_ref=') && method === 'GET') return jsonRes([]);
+        if (u.endsWith('/rest/v1/ovr_loyalty_ledger') && method === 'POST') {
+          insertedLedger = JSON.parse(init.body);
+          return new Response(null, { status: 201 });
+        }
+        if (u.includes('/rest/v1/ovr_loyalty_accounts?id=eq.acct-1') && method === 'PATCH') {
+          patchedBalance = JSON.parse(init.body);
+          return new Response(null, { status: 204 });
+        }
+        if (u.endsWith('/rest/v1/ovr_security_deposits') && method === 'POST') return new Response(null, { status: 201 });
+        if (u.includes('api.lodgify.com/v1/reservation/booking')) return jsonRes({ id: 99999 });
+        if (u.includes('/rest/v1/ovr_bookings?') && method === 'PATCH') return new Response(null, { status: 204 });
+        throw new Error(`Unexpected fetch URL [${method}]: ${u}`);
+      };
+
+      const okRes = await handlePayPalCaptureRequest(new Request('https://fake.supabase.local/functions/v1/paypal-capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fake-og-jwt' },
+        body: JSON.stringify({
+          orderId,
+          propertyId,
+          mode: 'stay_with_deposit',
+          arrival: '2027-03-10',
+          departure: '2027-03-13',
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'guest@example.com',
+          guestPhone: '3305550142',
+          oilgateUserId: 'og-user-123',
+          redeemPoints: 34000
+        })
+      }));
+      const okBody = await okRes.json();
+      assert.equal(okRes.status, 200, `${propertyId} verified loyalty PayPal capture must succeed`);
+      assert.equal(okBody.ok, true);
+      assert.equal(homeCaptureCalls, 1);
+      assert.equal(okBody.totalCents, expectedTotal);
+      assert.equal(okBody.pointsRedeemed, 34000);
+      assert.equal(okBody.pointsDiscountCents, 1700);
+      assert.equal(insertedBooking.total_cents, expectedTotal);
+      assert.equal(insertedBooking.points_redeemed, 34000);
+      assert.equal(insertedBooking.points_discount_cents, 1700);
+      assert.equal(insertedLedger.points_delta, -34000);
+      assert.equal(insertedLedger.reason, 'redemption');
+      assert.equal(patchedBalance.points_balance, 500);
+    }
+  } finally {
+    globalThis.Deno = prevDeno;
+    globalThis.fetch = prevFetch;
+  }
 });
