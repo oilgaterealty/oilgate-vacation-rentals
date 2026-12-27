@@ -587,10 +587,13 @@
         };
         const targetId = unitMap[rawUnit];
         if (targetId) {
-          const opt = form.querySelector(`[data-stay-picker] [role="option"][data-id="${targetId}"]`);
-          if (opt) opt.click();
-          const stayInput = form.querySelector('input[name="stay"]');
-          if (stayInput) stayInput.value = targetId;
+          const picker = form.querySelector('[data-stay-picker]');
+          const opt = picker?.querySelector(`[role="option"][data-id="${targetId}"]`);
+          if (opt) {
+            opt.click();
+            const stayInput = form.querySelector('input[name="stay"]');
+            if (stayInput) stayInput.value = targetId;
+          }
         }
       }
 
