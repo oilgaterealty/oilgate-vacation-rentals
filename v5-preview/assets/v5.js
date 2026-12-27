@@ -736,7 +736,7 @@
       const qs = new URLSearchParams(location.search);
       const rawIn = (qs.get('checkin') || qs.get('arrival') || '').trim();
       const rawOut = (qs.get('checkout') || qs.get('departure') || '').trim();
-      const rawGuests = qs.get('guests') || qs.get('adults') || '';
+      const rawGuests = (qs.get('guests') || qs.get('adults') || '').trim();
       const rawUnit = (qs.get('unit') || qs.get('stay') || qs.get('property') || '').trim().toLowerCase();
 
       if (rawUnit) {
@@ -758,12 +758,32 @@
       }
 
       const guestsEl = form.querySelector('[name="guests"]');
+      let guestsClampedNotice = '';
       if (guestsEl && /^\d+$/.test(rawGuests)) {
-        const clamped = String(Math.max(1, Math.min(6, Number(rawGuests))));
+        const requestedGuests = Number(rawGuests);
+        const clampedNum = Math.max(1, Math.min(6, requestedGuests));
+        const clamped = String(clampedNum);
         if ([...guestsEl.options].some(o => o.value === clamped)) guestsEl.value = clamped;
+        if (requestedGuests !== clampedNum) {
+          guestsClampedNotice = `Guest count was adjusted from ${requestedGuests} to ${clampedNum} (homes accommodate 1–6 guests).`;
+        }
       }
 
-      if (!rawIn && !rawOut) return;
+      const setQueryNotice = (dateMessage = '') => {
+        if (!msg) return;
+        if (dateMessage && guestsClampedNotice) {
+          msg.textContent = `${dateMessage} ${guestsClampedNotice}`;
+        } else if (dateMessage) {
+          msg.textContent = dateMessage;
+        } else if (guestsClampedNotice) {
+          msg.textContent = guestsClampedNotice;
+        }
+      };
+
+      if (!rawIn && !rawOut) {
+        if (guestsClampedNotice) setQueryNotice();
+        return;
+      }
 
       const todayIso = iso(new Date());
       const tomorrowIso = addDaysIso(todayIso, 1);
@@ -776,7 +796,7 @@
             outEl.value = '';
             outEl.min = tomorrowIso;
           }
-          if (msg) msg.textContent = 'The dates in this link are not valid. Please choose your check-in and check-out dates.';
+          setQueryNotice('The dates in this link are not valid. Please choose your check-in and check-out dates.');
           return;
         }
         if (rawIn < todayIso) {
@@ -785,7 +805,7 @@
             outEl.value = '';
             outEl.min = tomorrowIso;
           }
-          if (msg) msg.textContent = 'The check-in date in this link is in the past. Please choose your check-in and check-out dates.';
+          setQueryNotice('The check-in date in this link is in the past. Please choose your check-in and check-out dates.');
           return;
         }
 
@@ -795,40 +815,41 @@
 
         if (!rawOut) {
           if (outEl) outEl.value = nextIso;
-          if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
+          setQueryNotice('Your stay dates are pre-filled — click Reserve to continue.');
           return;
         }
 
         const parsedOut = parseIsoDate(rawOut);
         if (!parsedOut) {
           if (outEl) outEl.value = '';
-          if (msg) msg.textContent = 'The check-out date in this link is not valid. Please choose a valid check-out date.';
+          setQueryNotice('The check-out date in this link is not valid. Please choose a valid check-out date.');
           return;
         }
 
         const nights = diffNights(parsedIn, parsedOut);
         if (nights < 1) {
           if (outEl) outEl.value = '';
-          if (msg) msg.textContent = 'Check-out must be after check-in. Please choose a valid check-out date.';
+          setQueryNotice('Check-out must be after check-in. Please choose a valid check-out date.');
           return;
         }
         if (nights > MAX_NIGHTS) {
           if (outEl) outEl.value = '';
-          if (msg) msg.textContent = `Stays over ${MAX_NIGHTS} nights require a direct request. Please choose a check-out date within ${MAX_NIGHTS} nights of check-in.`;
+          setQueryNotice(`Stays over ${MAX_NIGHTS} nights require a direct request. Please choose a check-out date within ${MAX_NIGHTS} nights of check-in.`);
           return;
         }
 
         if (outEl) outEl.value = rawOut;
-        if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
+        setQueryNotice('Your stay dates are pre-filled — click Reserve to continue.');
         return;
       }
 
       const parsedOutOnly = parseIsoDate(rawOut);
       if (!parsedOutOnly || rawOut < tomorrowIso) {
         if (outEl) outEl.value = '';
-        if (msg) msg.textContent = 'The dates in this link are not valid. Please choose your check-in and check-out dates.';
+        setQueryNotice('The dates in this link are not valid. Please choose your check-in and check-out dates.');
       } else if (outEl) {
         outEl.value = rawOut;
+        if (guestsClampedNotice) setQueryNotice();
       }
     };
     applyBookingQueryParams();
@@ -902,9 +923,12 @@
         priceRoot.querySelectorAll('[data-price-val]').forEach(el => {
           const propId = el.getAttribute('data-prop');
           const ch = el.getAttribute('data-channel');
-          const unitVal = propId && propId !== 'all' ? data.properties?.[propId]?.channels?.[ch]?.averageNightly : null;
-          const avgVal = data.averages?.[ch]?.averageNightly;
-          const formatted = fmt(unitVal) || fmt(avgVal);
+          const rawVal = propId === 'all'
+            ? data.averages?.[ch]?.averageNightly
+            : propId
+              ? data.properties?.[propId]?.channels?.[ch]?.averageNightly
+              : null;
+          const formatted = fmt(rawVal);
           if (formatted) el.textContent = formatted;
         });
       })
