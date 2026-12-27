@@ -27,14 +27,22 @@ if (root) {
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
     const gatewayBase = (knowledge.gatewayBase || 'https://pepper-chat.oilgaterealty.workers.dev').replace(/\/$/, '');
-    let livePricing = null;
+    const FALLBACK_PRICING = {
+      directAvg: '115.41',
+      baseAvg: '129.33',
+      byProperty: { '603326': 113.02, '603323': 116.74, '728474': 117.38 },
+      baseByProperty: { '603326': 125, '603323': 130, '728474': 133 },
+      allowedAmounts: ['$113.02', '$116.74', '$117.38', '$115.41', '$125.00', '$130.00', '$133.00', '$129.33'],
+    };
+    let livePricing = FALLBACK_PRICING;
     (async () => {
       try {
         const pr = await fetch(new URL('../../data/prices.json', import.meta.url));
         if (pr.ok) {
           const pd = await pr.json();
           const avg = pd?.averages?.direct?.averageNightly;
-          const byProperty = {};
+          const byProperty = { ...FALLBACK_PRICING.byProperty };
+          const baseByProperty = { ...FALLBACK_PRICING.baseByProperty };
           const allowed = [];
           if (pd?.properties && typeof pd.properties === 'object') {
             for (const [id, prop] of Object.entries(pd.properties)) {
@@ -43,12 +51,22 @@ if (root) {
                 byProperty[id] = pAvg;
                 allowed.push(`$${pAvg.toFixed(2)}`);
               }
+              const pBase = prop?.channels?.direct?.nightlyPrices?.[0]?.baseRate;
+              if (typeof pBase === 'number' && Number.isFinite(pBase) && pBase > 0) {
+                baseByProperty[id] = pBase;
+                allowed.push(`$${pBase.toFixed(2)}`);
+              }
             }
           }
+          const baseVals = Object.values(baseByProperty).filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+          const baseAvg = baseVals.length
+            ? (baseVals.reduce((sum, v) => sum + v, 0) / baseVals.length).toFixed(2)
+            : FALLBACK_PRICING.baseAvg;
+          allowed.push(`$${baseAvg}`);
           if (typeof avg === 'number' && Number.isFinite(avg)) {
             const formatted = avg.toFixed(2);
             allowed.push(`$${formatted}`);
-            livePricing = { directAvg: formatted, byProperty, allowedAmounts: [...new Set(allowed)] };
+            livePricing = { directAvg: formatted, baseAvg, byProperty, baseByProperty, allowedAmounts: [...new Set(allowed)] };
           }
         }
       } catch {}
@@ -440,7 +458,14 @@ if (root) {
             cta.className = 'pepper-reserve-cta';
             cta.href = String(item.cta.href || '').replace(/^(?:\.\/)?(?:direct\/)?index\.html(?=\?|#|$)/, '/');
             cta.textContent = item.cta.label;
-            cta.addEventListener('click', () => setOpen(false, { restoreFocus: false }));
+            cta.addEventListener('click', (ev) => {
+              if (item.cta.action === 'host') {
+                ev.preventDefault();
+                setHostOpen(true, item.cta.prefill || '');
+                return;
+              }
+              setOpen(false, { restoreFocus: false });
+            });
             div.appendChild(cta);
           }
         }

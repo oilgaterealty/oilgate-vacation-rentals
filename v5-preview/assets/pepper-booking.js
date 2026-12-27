@@ -1,8 +1,27 @@
-﻿export const UNIT_CATALOG = {
+export const UNIT_CATALOG = {
   '603326': { id: '603326', slug: 'unit-1-at-oilgate-at-oakdale', name: 'Oakdale Unit 1', maxGuests: 6 },
   '603323': { id: '603323', slug: 'unit-2-at-oilgate-at-oakdale', name: 'Oakdale Unit 2', maxGuests: 7 },
   '728474': { id: '728474', slug: 'oilgate-at-parkgate', name: 'Parkgate', maxGuests: 5 },
 };
+
+export const MAX_NIGHTS = 90;
+export const MAX_WEEKS = 12;
+export const DEFAULT_TAX_RATE = 0.1225;
+
+const DEFAULT_BASE_BY_PROPERTY = {
+  '603326': 125,
+  '603323': 130,
+  '728474': 133,
+};
+
+const DEFAULT_WEEKLY_BY_PROPERTY = {
+  '603326': 113.02,
+  '603323': 116.74,
+  '728474': 117.38,
+};
+
+const DEFAULT_BASE_AVG = 129.33;
+const DEFAULT_WEEKLY_AVG = 115.41;
 
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 const WORD_NUMS = {
@@ -41,6 +60,15 @@ export function formatShortDate(isoStr) {
   return dt ? dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) : isoStr;
 }
 
+function roundUsd(num) {
+  return Math.round((Number(num) + Number.EPSILON) * 100) / 100;
+}
+
+function formatUsd(num) {
+  const safe = Number.isFinite(Number(num)) ? roundUsd(num) : 0;
+  return safe.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
 function parseNumberToken(tok) {
   if (!tok) return null;
   const low = String(tok).toLowerCase().trim();
@@ -49,18 +77,42 @@ function parseNumberToken(tok) {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
-function parseDurationNights(m) {
-  const weekMatch = m.match(/\b(a|an|one|\d{1,2})\s+weeks?\b/i);
+const DURATION_NUM_PAT = 'a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|\\d{1,3}';
+const MONTH_DURATION_RE = new RegExp(`(?:\\b(?:just|only|for)\\s+)?\\b(${DURATION_NUM_PAT})[\\s-]+months?\\b`, 'i');
+const WEEK_DURATION_RE = new RegExp(`(?:\\b(?:just|only|for)\\s+)?\\b(${DURATION_NUM_PAT})[\\s-]+weeks?\\b`, 'i');
+const NIGHT_DURATION_RE = new RegExp(`(?:\\b(?:just|only|for)\\s+)?\\b(${DURATION_NUM_PAT})[\\s-]+(?:nights?|days?)\\b`, 'i');
+
+function parseDurationDetail(m) {
+  const monthMatch = m.match(MONTH_DURATION_RE);
+  if (monthMatch) {
+    const months = parseNumberToken(monthMatch[1]);
+    if (months && months >= 1) {
+      const nights = months * 30;
+      return { nights, exceedsMax: nights > MAX_NIGHTS };
+    }
+  }
+  const weekMatch = m.match(WEEK_DURATION_RE);
   if (weekMatch) {
     const w = parseNumberToken(weekMatch[1]);
-    if (w && w >= 1 && w <= 4) return w * 7;
+    if (w && w >= 1) {
+      const nights = w * 7;
+      return { nights, exceedsMax: w > MAX_WEEKS || nights > MAX_NIGHTS };
+    }
   }
-  const nightMatch = m.match(/(?:\b(?:just|only|for)\s+)?\b(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|\d{1,2})\s+(?:nights?|days?)\b/i);
+  const nightMatch = m.match(NIGHT_DURATION_RE);
   if (nightMatch) {
     const n = parseNumberToken(nightMatch[1]);
-    if (n && n >= 1 && n <= 30) return n;
+    if (n && n >= 1) {
+      return { nights: n, exceedsMax: n > MAX_NIGHTS };
+    }
   }
   return null;
+}
+
+function parseDurationNights(m) {
+  const detail = parseDurationDetail(m);
+  if (!detail || detail.exceedsMax) return null;
+  return detail.nights;
 }
 
 function parseGuestsCount(m) {
@@ -86,7 +138,8 @@ function parseExplicitDates(m, baseToday) {
     const d2 = parseIsoDate(isoRange[2]);
     if (d1 && d2 && d2 > d1) {
       const nights = Math.round((d2 - d1) / 86400000);
-      if (nights >= 1 && nights <= 30) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights };
+      if (nights >= 1 && nights <= MAX_NIGHTS) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights };
+      if (nights > MAX_NIGHTS) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights, exceedsMax: true };
     }
   }
   const isoSingle = m.match(/\b(\d{4}-\d{2}-\d{2})\b/);
@@ -108,7 +161,8 @@ function parseExplicitDates(m, baseToday) {
       let d2 = new Date(d1.getFullYear(), m2, day2);
       if (d2 <= d1) d2 = new Date(d1.getFullYear() + 1, m2, day2);
       const nights = Math.round((d2 - d1) / 86400000);
-      if (nights >= 1 && nights <= 30) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights };
+      if (nights >= 1 && nights <= MAX_NIGHTS) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights };
+      if (nights > MAX_NIGHTS) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights, exceedsMax: true };
     }
   }
 
@@ -126,12 +180,16 @@ function parseExplicitDates(m, baseToday) {
     const y1 = slashRange[3] ? (slashRange[3].length === 2 ? 2000 + Number(slashRange[3]) : Number(slashRange[3])) : yr;
     const m2 = slashRange[4] ? Number(slashRange[4]) - 1 : m1;
     const day2 = Number(slashRange[5]);
+    const y2 = slashRange[6] ? (slashRange[6].length === 2 ? 2000 + Number(slashRange[6]) : Number(slashRange[6])) : null;
     const d1 = slashRange[3] ? new Date(y1, m1, day1) : makeFutureDate(yr, m1, day1, baseToday);
-    if (d1 && m1 >= 0 && m1 <= 11) {
-      let d2 = new Date(d1.getFullYear(), m2, day2);
-      if (d2 <= d1) d2 = new Date(d1.getFullYear() + 1, m2, day2);
-      const nights = Math.round((d2 - d1) / 86400000);
-      if (nights >= 1 && nights <= 30) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights };
+    if (d1 && m1 >= 0 && m1 <= 11 && m2 >= 0 && m2 <= 11) {
+      let d2 = y2 !== null ? new Date(y2, m2, day2) : new Date(d1.getFullYear(), m2, day2);
+      if (y2 === null && d2 <= d1) d2 = new Date(d1.getFullYear() + 1, m2, day2);
+      if (d2 > d1) {
+        const nights = Math.round((d2 - d1) / 86400000);
+        if (nights >= 1 && nights <= MAX_NIGHTS) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights };
+        if (nights > MAX_NIGHTS) return { checkin: toIsoDate(d1), checkout: toIsoDate(d2), nights, exceedsMax: true };
+      }
     }
   }
 
@@ -191,13 +249,39 @@ export function parseStayIntent(message = '', pendingStay = null, now = new Date
 
   const baseToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const dateInfo = parseExplicitDates(m, baseToday);
+  const durationDetail = parseDurationDetail(m);
   const durationNights = parseDurationNights(m);
   const guests = parseGuestsCount(m);
   const unitId = detectUnitMention(m);
   const hasBookingVerb = /\b(stay|book|booking|reserve|reservation|room|unit|home|house|available|availability|open|getaway|trip|visit|weekend|tonight|tomorrow)\b/i.test(m);
 
+  if (dateInfo?.exceedsMax || durationDetail?.exceedsMax) {
+    const requestedNights = durationDetail?.exceedsMax ? durationDetail.nights : dateInfo.nights;
+    const checkin = dateInfo?.checkin || pendingStay?.checkin || null;
+    const checkout = dateInfo?.exceedsMax
+      ? dateInfo.checkout
+      : (checkin ? addDaysIso(checkin, requestedNights) : null);
+    const finalUnitId = unitId || pendingStay?.unitId || null;
+    const finalUnit = finalUnitId ? UNIT_CATALOG[finalUnitId] : null;
+    return {
+      matched: true,
+      exceedsMaxNights: true,
+      stay: {
+        checkin,
+        checkout,
+        nights: requestedNights,
+        guests: guests || pendingStay?.guests || 2,
+        unitId: finalUnit ? finalUnit.id : null,
+        unitSlug: finalUnit ? finalUnit.slug : null,
+        explicitDuration: true,
+        exceedsMaxNights: true,
+      },
+    };
+  }
+
   if (dateInfo && (hasBookingVerb || dateInfo.checkout || durationNights || guests || unitId || pendingStay?.checkin || /\b(next|this|coming|tonight|tomorrow)\b/i.test(m))) {
-    const nights = durationNights || dateInfo.nights || pendingStay?.nights || 1;
+    const priorNights = pendingStay?.nights && pendingStay.nights <= MAX_NIGHTS ? pendingStay.nights : null;
+    const nights = durationNights || dateInfo.nights || priorNights || 1;
     const checkout = durationNights
       ? addDaysIso(dateInfo.checkin, nights)
       : (dateInfo.checkout || addDaysIso(dateInfo.checkin, nights));
@@ -223,6 +307,22 @@ export function parseStayIntent(message = '', pendingStay = null, now = new Date
       const nights = durationNights || pendingStay.nights || 1;
       const finalUnitId = unitId || pendingStay.unitId || null;
       const finalUnit = finalUnitId ? UNIT_CATALOG[finalUnitId] : null;
+      if (nights > MAX_NIGHTS) {
+        return {
+          matched: true,
+          exceedsMaxNights: true,
+          stay: {
+            checkin: pendingStay.checkin,
+            checkout: addDaysIso(pendingStay.checkin, nights),
+            nights,
+            guests: guests || pendingStay.guests || 2,
+            unitId: finalUnit ? finalUnit.id : null,
+            unitSlug: finalUnit ? finalUnit.slug : null,
+            explicitDuration: true,
+            exceedsMaxNights: true,
+          },
+        };
+      }
       return {
         matched: true,
         stay: {
@@ -266,34 +366,107 @@ export function buildDirectBookingUrl(stay, basePath = '/') {
   return qs ? `${basePath}?${qs}#availability` : `${basePath}#availability`;
 }
 
+function resolveStayRates(unit, pricing) {
+  const weeklyFallback = unit ? DEFAULT_WEEKLY_BY_PROPERTY[unit.id] : DEFAULT_WEEKLY_AVG;
+  const weeklyNum = Number((unit && pricing?.byProperty?.[unit.id]) || pricing?.directAvg || weeklyFallback);
+  const safeWeekly = Number.isFinite(weeklyNum) && weeklyNum > 0 ? weeklyNum : DEFAULT_WEEKLY_AVG;
+
+  let baseNum;
+  if (unit) {
+    baseNum = Number(pricing?.baseByProperty?.[unit.id] || DEFAULT_BASE_BY_PROPERTY[unit.id]);
+  } else if (pricing?.baseAvg !== undefined && pricing?.baseAvg !== null) {
+    baseNum = Number(pricing.baseAvg);
+  } else if (pricing?.directAvg !== undefined && pricing?.directAvg !== null) {
+    baseNum = Number(pricing.directAvg);
+  } else {
+    baseNum = DEFAULT_BASE_AVG;
+  }
+  const safeBase = Number.isFinite(baseNum) && baseNum > 0 ? baseNum : DEFAULT_BASE_AVG;
+
+  return { baseNightly: safeBase, weeklyNightly: safeWeekly };
+}
+
 export function buildStayReply(stay, pricing = null, options = {}) {
   const basePath = options.basePath || '/';
   const unit = stay?.unitId ? UNIT_CATALOG[stay.unitId] : null;
-  const nightlyNum = Number((unit && pricing?.byProperty?.[unit.id]) || pricing?.directAvg || 115.41);
-  const nightlyStr = Number.isFinite(nightlyNum) ? nightlyNum.toFixed(2) : '115.41';
+  const { baseNightly, weeklyNightly } = resolveStayRates(unit, pricing);
+  const nights = Number(stay?.nights) || 1;
+  const nightWord = nights === 1 ? '1 night' : `${nights} nights`;
 
-  if (!stay?.checkin || !stay?.checkout) {
-    const n = stay?.nights || 1;
-    const nightWord = n === 1 ? '1 night' : `${n} nights`;
+  if (stay?.exceedsMaxNights || nights > MAX_NIGHTS) {
+    const unitLabel = unit ? ` at ${unit.name}` : '';
+    const dateRangeLabel = stay?.checkin && stay?.checkout
+      ? ` (${formatShortDate(stay.checkin)} \u2013 ${formatShortDate(stay.checkout)}, ${nightWord})`
+      : ` (${nightWord})`;
+    const subject = `Custom extended stay request${unit ? ` - ${unit.name}` : ''} (${nightWord})`;
+    const prefill = `Hi! I'm interested in a custom extended stay${unitLabel}${dateRangeLabel}.`;
     return {
-      text: `Got it \u2014 ${nightWord}! Tell me which check-in date you'd like (like "next Friday" or "Jan 2"), or tap below to pick your dates directly. Direct stays average $${nightlyStr}/night with no cleaning fees, ever.`,
-      cta: { label: 'Pick dates & Reserve \u2192', href: buildDirectBookingUrl(stay, basePath) },
-      allowedAmounts: [`$${nightlyStr}`],
+      text: `Direct online checkout supports stays up to ${MAX_NIGHTS} nights. For a custom extended stay${unitLabel}${dateRangeLabel}, message our host below or email oilgaterealty@gmail.com and we will put together a custom quote with no cleaning fees, ever.`,
+      cta: {
+        label: 'Message host for custom stay \u2192',
+        href: `mailto:oilgaterealty@gmail.com?subject=${encodeURIComponent(subject)}`,
+        action: 'host',
+        prefill,
+      },
+      allowedAmounts: [],
     };
   }
 
-  const nights = stay.nights || 1;
-  const nightWord = nights === 1 ? '1 night' : `${nights} nights`;
+  if (!stay?.checkin || !stay?.checkout) {
+    let rateNote;
+    let allowedAmounts;
+    if (nights >= 28) {
+      const weeklyStr = formatUsd(weeklyNightly);
+      rateNote = `For ${nightWord}, monthly discounts apply at live checkout (weekly-discounted reference ~$${weeklyStr}/night with 12.25% lodging tax included) with no cleaning fees, ever.`;
+      allowedAmounts = [`$${weeklyStr}`];
+    } else if (nights >= 7) {
+      const weeklyStr = formatUsd(weeklyNightly);
+      rateNote = `Estimated weekly-discounted direct rate is ~$${weeklyStr}/night (12.25% lodging tax and weekly savings included; live rates finalize at checkout) with no cleaning fees, ever.`;
+      allowedAmounts = [`$${weeklyStr}`];
+    } else {
+      const baseStr = formatUsd(baseNightly);
+      rateNote = `Base rates start around $${baseStr}/night before 12.25% estimated lodging tax (live rates finalize at checkout) with no cleaning fees, ever.`;
+      allowedAmounts = [`$${baseStr}`];
+    }
+    return {
+      text: `Got it \u2014 ${nightWord}! Tell me which check-in date you'd like (like "next Friday" or "Jan 2"), or tap below to pick your dates directly. ${rateNote}`,
+      cta: { label: 'Pick dates & Reserve \u2192', href: buildDirectBookingUrl(stay, basePath) },
+      allowedAmounts,
+    };
+  }
+
   const inLabel = formatShortDate(stay.checkin);
   const outLabel = formatShortDate(stay.checkout);
-  const estTotal = (nightlyNum * nights).toFixed(2);
   const guestsLabel = stay.guests ? ` for ${stay.guests} ${stay.guests === 1 ? 'guest' : 'guests'}` : '';
   const unitLine = unit
     ? `${unit.name} (up to ${unit.maxGuests} guests)`
     : 'our three private 3-bedroom Akron homes \u2014 Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests)';
-  const rateLine = nights === 1
-    ? `Direct stays average $${nightlyStr}/night (est. ~$${estTotal} before tax) with no cleaning fees, ever.`
-    : `Direct stays average $${nightlyStr}/night (est. ~$${estTotal} for ${nightWord} before tax) with no cleaning fees, ever.`;
+
+  let rateLine;
+  let allowedAmounts;
+  if (nights >= 28) {
+    const weeklyStr = formatUsd(weeklyNightly);
+    const estRefTotalStr = formatUsd(weeklyNightly * nights);
+    rateLine = `For ${nightWord}, monthly discounts apply at live checkout (estimated reference before monthly savings: ~$${weeklyStr}/night, ~$${estRefTotalStr} with 12.25% lodging tax included; final monthly rate calculates at live checkout) with no cleaning fees, ever.`;
+    allowedAmounts = [`$${weeklyStr}`, `$${estRefTotalStr}`];
+  } else if (nights >= 7) {
+    const weeklyStr = formatUsd(weeklyNightly);
+    const estWeeklyTotalStr = formatUsd(weeklyNightly * nights);
+    rateLine = `Estimated weekly-discounted rate: ~$${weeklyStr}/night (est. ~$${estWeeklyTotalStr} for ${nightWord}, 12.25% lodging tax and weekly savings included; live rates finalize at checkout) with no cleaning fees, ever.`;
+    allowedAmounts = [`$${weeklyStr}`, `$${estWeeklyTotalStr}`];
+  } else {
+    const baseStr = formatUsd(baseNightly);
+    const subtotalNum = roundUsd(baseNightly * nights);
+    const subtotalStr = formatUsd(subtotalNum);
+    const estTaxNum = roundUsd(subtotalNum * DEFAULT_TAX_RATE);
+    const estTaxStr = formatUsd(estTaxNum);
+    const estWithTaxStr = formatUsd(subtotalNum + estTaxNum);
+    rateLine = nights === 1
+      ? `Estimated base rate: $${baseStr}/night ($${subtotalStr} lodging subtotal before tax + est. $${estTaxStr} at 12.25% lodging tax \u2248 $${estWithTaxStr} est. total; live rates finalize at checkout) with no cleaning fees, ever.`
+      : `Estimated base rate: $${baseStr}/night ($${subtotalStr} lodging subtotal for ${nightWord} before tax + est. $${estTaxStr} at 12.25% lodging tax \u2248 $${estWithTaxStr} est. total; live rates finalize at checkout) with no cleaning fees, ever.`;
+    allowedAmounts = [`$${baseStr}`, `$${subtotalStr}`, `$${estTaxStr}`, `$${estWithTaxStr}`];
+  }
+
   const hint = stay.explicitDuration ? '' : ' Need a different length or guest count? Just reply (like "2 nights" or "4 guests") and I will update your link.';
 
   return {
@@ -302,7 +475,7 @@ export function buildStayReply(stay, pricing = null, options = {}) {
       label: `Reserve ${inLabel} \u2013 ${outLabel} (${nightWord}) \u2192`,
       href: buildDirectBookingUrl(stay, basePath),
     },
-    allowedAmounts: [`$${nightlyStr}`, `$${estTotal}`],
+    allowedAmounts: [...new Set(allowedAmounts)],
   };
 }
 
