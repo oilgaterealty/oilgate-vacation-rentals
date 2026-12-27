@@ -492,6 +492,60 @@ function createFakeCheckoutEnv({ search = '', stripe = null, paypal = null, oilg
   };
 }
 
+test('R7-B12 refresh checks the stored payment before quoting and releases an unpaid points attempt', async () => {
+  const mount = await loadMountUniversalCheckout();
+  for (const status of ['succeeded', 'requires_payment_method']) {
+    const calls = [];
+    let created;
+    const env = createFakeCheckoutEnv({
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+      oilgateAccount: { getState: () => ({ signedIn: true }), getToken: async () => 'test' },
+      stripe: () => ({
+        retrievePaymentIntent: async secret => {
+          calls.push(secret);
+          return { paymentIntent: { id: 'pi_saved', status, amount: 51894 } };
+        },
+        elements: () => ({ create: () => ({ mount() {}, on() {}, unmount() {}, destroy() {} }) })
+      }),
+      fetchImpl: async (url, init) => {
+        if (url.includes('create-payment-intent')) {
+          created = JSON.parse(init.body);
+          return Response.json({ paymentIntentId: 'pi_new', clientSecret: 'pi_new_secret_test' });
+        }
+        return Response.json({});
+      }
+    });
+    const saved = { cartSig: 'stay_with_deposit|603326|2027-02-01|2027-02-04|2|', attemptKey: 'att-refresh',
+      paymentIntentId: 'pi_saved', bookingRef: 'BR7', pointsRedeemed: 4000 };
+    env.storage.set('ovr_checkout_attempt_v1', JSON.stringify(saved));
+    env.session.set('ovr_checkout_attempt_v1', JSON.stringify({ ...saved, clientSecret: 'pi_saved_secret_test' }));
+    try {
+      await mount({ root: env.root, pricesData: {}, config: {
+        enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+        paymentIntentEndpoint: 'https://fake.local/create-payment-intent', stayQuoteEndpoint: 'https://fake.local/stay-quote',
+        securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] }, wallets: { cards: true }
+      }, quoteFetcher: async () => {
+        calls.push('quote');
+        return Response.json({ ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01',
+          departure: '2027-02-04', guests: 2, nights: 3, roomRateCents: 37500, nightlyRateCents: 12500,
+          currency: 'USD', feesCents: 0, taxCents: 4594, discountCents: 0, lodgingSubtotalCents: 37500,
+          stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 });
+      } });
+      assert.equal(calls[0], 'pi_saved_secret_test');
+      if (status === 'succeeded') {
+        assert.equal(calls.length, 1);
+        assert.equal(created, undefined);
+        assert.equal(env.bySelector.get('[data-up-didit-card]').hidden, false);
+        assert.equal(env.session.has('ovr_checkout_attempt_v1'), false);
+      } else {
+        assert.equal(created.previousPaymentIntentId, 'pi_saved');
+        assert.equal(JSON.parse(env.session.get('ovr_checkout_attempt_v1')).clientSecret, 'pi_new_secret_test');
+        assert.doesNotMatch(env.storage.get('ovr_checkout_attempt_v1'), /secret/);
+      }
+    } finally { env.restore(); }
+  }
+});
+
 let cachedMountFn = null;
 async function loadMountUniversalCheckout() {
   if (cachedMountFn) return cachedMountFn;
