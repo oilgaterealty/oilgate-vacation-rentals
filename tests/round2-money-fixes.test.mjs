@@ -326,8 +326,8 @@ function createFakeCheckoutDom(search = '') {
     ['#up-guest-email', 'input'],
     ['#up-guest-phone', 'input'],
     ['#up-terms', 'input'],
-    ['#up-lodgify-res', 'input'],
-    ['#up-channel', 'select'],
+    ['#up-reservation-id', 'input'],
+    ['#up-channel-source', 'select'],
     ['#up-redeem-rewards', 'input'],
     ['#up-referral-code', 'input'],
     ['[data-up-rewards-box]', 'div'],
@@ -837,7 +837,15 @@ test('FIX 5: Page reward points use whole dollars (3500 pts -> $1 off, 2000 pts 
   const fetchImpl = async (url) => {
     const u = String(url);
     if (u.includes('/stay-quote')) {
-      return createJsonResponse({ ok: true, available: true, source: 'lodgify', ...stay, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 });
+      return createJsonResponse({
+        ok: true, available: true, source: 'lodgify', currency: 'USD',
+        propertyId: stay.propertyId, arrival: stay.arrival, departure: stay.departure,
+        nights: stay.nights, guests: 2,
+        roomRateCents: stay.roomRateCents, discountCents: 0, feesCents: 0,
+        taxCents: stay.taxCents, estimatedTaxCents: stay.taxCents,
+        lodgingSubtotalCents: stay.roomRateCents,
+        stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+      });
     }
     if (u.includes('/guest-account')) {
       return createJsonResponse({ loyalty: { points_balance: 3500 } });
@@ -1150,7 +1158,15 @@ test('FIX 10: Price change during card checkout shows new total, keeps pay butto
   const fetchImpl = async (url, init = {}) => {
     const u = String(url);
     if (u.includes('/stay-quote')) {
-      return createJsonResponse({ ok: true, available: true, source: 'lodgify', ...stay, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 });
+      return createJsonResponse({
+        ok: true, available: true, source: 'lodgify', currency: 'USD',
+        propertyId: stay.propertyId, arrival: stay.arrival, departure: stay.departure,
+        nights: stay.nights, guests: 2,
+        roomRateCents: stay.roomRateCents, discountCents: 0, feesCents: 0,
+        taxCents: stay.taxCents, estimatedTaxCents: stay.taxCents,
+        lodgingSubtotalCents: stay.roomRateCents,
+        stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+      });
     }
     if (u.includes('/create-payment-intent')) {
       const body = JSON.parse(String(init.body || '{}'));
@@ -1159,7 +1175,15 @@ test('FIX 10: Price change during card checkout shows new total, keeps pay butto
         return createJsonResponse({
           error: 'Your stay price just updated. Please review the new total and confirm again.',
           code: 'price_changed',
-          quote: { ...stay, stayTotalCents: 45000, depositAmountCents: 10000, totalCents: 55000 }
+          quote: {
+            source: 'lodgify', currency: 'USD',
+            propertyId: stay.propertyId, arrival: stay.arrival, departure: stay.departure,
+            nights: stay.nights, guests: 2,
+            roomRateCents: 40000, discountCents: 0, feesCents: 0,
+            taxCents: 5000, estimatedTaxCents: 5000,
+            lodgingSubtotalCents: 40000,
+            stayTotalCents: 45000, depositAmountCents: 10000, totalCents: 55000
+          }
         }, 409);
       }
       return createJsonResponse({ clientSecret: 'pi_new_secret', bookingRef: 'OVR-NEW-1', depositRef: 'OVR-DEP-NEW-1' }, 200);
@@ -1186,6 +1210,8 @@ test('FIX 10: Price change during card checkout shows new total, keeps pay butto
     assert.equal(ensure('[data-up-total]').textContent, '$550.00', 'new total must be displayed');
     assert.equal(ensure('[data-up-pay-btn]').disabled, false, 'pay button must NOT stay permanently disabled after price change');
 
+    ensure('#up-arrival').value = '2027-02-01';
+    ensure('#up-departure').value = '2027-02-04';
     ensure('#up-guest-name').value = 'Pat Guest';
     ensure('#up-guest-email').value = 'pat@example.com';
     ensure('#up-guest-phone').value = '330-555-0199';
@@ -1213,7 +1239,15 @@ test('FIX 11: PayPal and Venmo mount and remain enabled even when Stripe.js fail
   await withFakeGlobals({
     search: '?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2',
     fetchImpl: async (url) => String(url).includes('/stay-quote')
-      ? createJsonResponse({ ok: true, available: true, source: 'lodgify', ...stay, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 })
+      ? createJsonResponse({
+          ok: true, available: true, source: 'lodgify', currency: 'USD',
+          propertyId: stay.propertyId, arrival: stay.arrival, departure: stay.departure,
+          nights: stay.nights, guests: 2,
+          roomRateCents: stay.roomRateCents, discountCents: 0, feesCents: 0,
+          taxCents: stay.taxCents, estimatedTaxCents: stay.taxCents,
+          lodgingSubtotalCents: stay.roomRateCents,
+          stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+        })
       : createJsonResponse({ ok: true }),
     stripeScriptError: true,
     paypalObj: fakePaypal
@@ -1338,7 +1372,15 @@ test('FIX 14a: Live checkout hides "Test checkout mode" box when Stripe setup fa
   await withFakeGlobals({
     search: '?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2',
     fetchImpl: async (url) => String(url).includes('/stay-quote')
-      ? createJsonResponse({ ok: true, available: true, source: 'lodgify', ...stay, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094 })
+      ? createJsonResponse({
+          ok: true, available: true, source: 'lodgify', currency: 'USD',
+          propertyId: stay.propertyId, arrival: stay.arrival, departure: stay.departure,
+          nights: stay.nights, guests: 2,
+          roomRateCents: stay.roomRateCents, discountCents: 0, feesCents: 0,
+          taxCents: stay.taxCents, estimatedTaxCents: stay.taxCents,
+          lodgingSubtotalCents: stay.roomRateCents,
+          stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+        })
       : createJsonResponse({ ok: true }),
     stripeScriptError: true
   }, async () => {
@@ -1384,8 +1426,8 @@ test('FIX 14b: Deposit-only checkout unlocks automatically after typing a reserv
     assert.equal(inst.state.stripeReady, false);
 
     // Guest types reservation ID
-    ensure('#up-lodgify-res').value = 'ABNB-98765';
-    ensure('#up-lodgify-res').dispatchEvent('input');
+    ensure('#up-reservation-id').value = 'ABNB-98765';
+    ensure('#up-reservation-id').dispatchEvent('input');
     await new Promise((r) => setTimeout(r, 420));
 
     assert.equal(cpiCalls.length, 1, 'typing reservation ID must unlock and initialize Stripe PI');

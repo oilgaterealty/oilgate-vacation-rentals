@@ -350,6 +350,7 @@ export async function mountUniversalCheckout({
     pointsDiscountCents: 0,
     submitting: false,
     stripeReady: false,
+    pendingPriceConfirmation: false,
     selectedMethod: 'card',
     expressAvailable: false,
     expressMethods: null,
@@ -612,7 +613,7 @@ export async function mountUniversalCheckout({
                 </div>
               </div>
 
-              <div class="up-preview-box" data-up-preview-box>
+              <div class="up-preview-box" data-up-preview-box ${resolvedConfig.mode === 'live' ? 'hidden' : ''}>
                 <p class="up-preview-title">Test checkout mode</p>
                 <p class="up-preview-copy">
                   ${
@@ -1254,13 +1255,34 @@ export async function mountUniversalCheckout({
     const pointsRow = root.querySelector('[data-up-points-row]');
     const pointsLabel = root.querySelector('[data-up-points-label]');
     const pointsDiscountEl = root.querySelector('[data-up-points-discount]');
+    const staySubtotalCents = Number(quote.stayTotalCents || 0);
+    const depositCents = Number(quote.depositAmountCents || 0);
+    const baseTotalCents = Number(quote.totalCents || (staySubtotalCents + depositCents));
     let appliedDiscountCents = 0;
     let appliedPoints = 0;
-    if (!isDepositOnly && state.redeemRewards && state.pointsBalance >= 2000) {
-      const maxCentsFromPts = Math.floor((state.pointsBalance * 100) / 2000);
-      const staySubtotalCents = Number(quote.stayTotalCents || 0);
-      appliedDiscountCents = Math.min(staySubtotalCents, maxCentsFromPts);
-      appliedPoints = Math.min(state.pointsBalance, Math.ceil((appliedDiscountCents * 2000) / 100));
+    let effectiveTotalCents = baseTotalCents;
+    if (!isDepositOnly && state.redeemRewards) {
+      if (
+        state.serverQuote &&
+        Number.isInteger(state.serverQuote.pointsDiscountCents) &&
+        Number.isInteger(state.serverQuote.pointsRedeemed) &&
+        state.serverQuote.pointsDiscountCents > 0
+      ) {
+        appliedDiscountCents = state.serverQuote.pointsDiscountCents;
+        appliedPoints = state.serverQuote.pointsRedeemed;
+        effectiveTotalCents = Number.isInteger(state.serverQuote.totalCents)
+          ? state.serverQuote.totalCents
+          : Math.max(50, staySubtotalCents - appliedDiscountCents + depositCents);
+      } else if (state.pointsBalance >= 2000) {
+        const availableDollars = Math.floor(state.pointsBalance / 2000);
+        const maxAllowableDiscountCents = depositCents >= 50 ? staySubtotalCents : Math.max(0, staySubtotalCents - 50);
+        const effectiveDollars = Math.min(availableDollars, Math.floor(maxAllowableDiscountCents / 100));
+        if (effectiveDollars > 0) {
+          appliedDiscountCents = effectiveDollars * 100;
+          appliedPoints = effectiveDollars * 2000;
+          effectiveTotalCents = Math.max(50, staySubtotalCents - appliedDiscountCents + depositCents);
+        }
+      }
     }
     state.pointsDiscountCents = appliedDiscountCents;
     state.redeemPoints = appliedPoints;
@@ -1268,7 +1290,6 @@ export async function mountUniversalCheckout({
     if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
     if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
 
-    const effectiveTotalCents = Math.max(0, Number(quote.totalCents || 0) - appliedDiscountCents);
     const effectiveTotalStr = formatUsd(effectiveTotalCents);
     root.querySelector('[data-up-total]').textContent = effectiveTotalStr;
     if (btnTotal) btnTotal.textContent = effectiveTotalStr;
@@ -1347,7 +1368,7 @@ export async function mountUniversalCheckout({
   let stripeInitGen = 0;
   let stayRefreshTimer = null;
 
-  const setPaymentControlsDisabled = (disabled) => {
+  const setStripeControlsDisabled = (disabled) => {
     const isOff = Boolean(disabled);
     if (payBtn) payBtn.disabled = isOff;
     if (expressWrapEl) {
@@ -1355,11 +1376,20 @@ export async function mountUniversalCheckout({
       expressWrapEl.style.opacity = isOff ? '0.55' : '';
       expressWrapEl.setAttribute('aria-busy', isOff ? 'true' : 'false');
     }
+  };
+
+  const setPaypalControlsDisabled = (disabled) => {
+    const isOff = Boolean(disabled);
     if (paypalSlotEl) {
       paypalSlotEl.style.pointerEvents = isOff ? 'none' : '';
       paypalSlotEl.style.opacity = isOff ? '0.55' : '';
       paypalSlotEl.setAttribute('aria-disabled', isOff ? 'true' : 'false');
     }
+  };
+
+  const setPaymentControlsDisabled = (disabled) => {
+    setStripeControlsDisabled(disabled);
+    setPaypalControlsDisabled(disabled);
   };
 
   const fetchStayQuote = async () => {
@@ -1476,6 +1506,10 @@ export async function mountUniversalCheckout({
         const q = await fetchStayQuote();
         if (!q?.ok) return;
       }
+      if (validation.capabilities.paypalSdkReady) {
+        setPaypalControlsDisabled(false);
+        mountPaypalVenmoButtons(renderQuote());
+      }
       if (validation.readyForStripe) {
         initializeStripeElements();
       }
@@ -1492,9 +1526,23 @@ export async function mountUniversalCheckout({
       return;
     }
 
+    if (isDepositOnly && !state.lodgifyReservationId) {
+      state.stripeReady = false;
+      state.pendingPriceConfirmation = false;
+      setStripeControlsDisabled(true);
+      stripeArea.hidden = false;
+      if (stripeSubmitRow) stripeSubmitRow.hidden = false;
+      if (resolvedConfig.mode === 'live') previewBox.hidden = true;
+      msgEl.className = 'up-form-msg';
+      msgEl.textContent = 'Enter your reservation ID above to unlock payment.';
+      return;
+    }
+
     state.stripeReady = false;
-    setPaymentControlsDisabled(true);
+    state.pendingPriceConfirmation = false;
+    setStripeControlsDisabled(true);
     stripeArea.hidden = false;
+    if (paymentMountEl) paymentMountEl.hidden = false;
     stripeSubmitRow.hidden = false;
     previewBox.hidden = true;
     msgEl.className = 'up-form-msg';
@@ -1571,8 +1619,14 @@ export async function mountUniversalCheckout({
         state.quoteStatus = 'ready';
         state.quoteError = '';
         state.priceChangeNotice = data.error || 'Your stay price just updated. Please review the new total and confirm again.';
+        state.pendingPriceConfirmation = true;
+        state.stripeReady = false;
         renderQuote();
-        setPaymentControlsDisabled(true);
+        if (payBtn) payBtn.disabled = false;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = false;
+        setPaypalControlsDisabled(false);
+        msgEl.className = 'up-form-msg is-error';
+        msgEl.textContent = state.priceChangeNotice;
         return;
       }
       if (!response.ok || !data.clientSecret) {
@@ -1709,16 +1763,31 @@ export async function mountUniversalCheckout({
     } catch (err) {
       if (myGen !== stripeInitGen) return;
       state.stripeReady = false;
-      setPaymentControlsDisabled(true);
-      stripeArea.hidden = true;
-      stripeSubmitRow.hidden = true;
-      previewBox.hidden = false;
+      setStripeControlsDisabled(true);
+      const paypalAvailable = Boolean(state.paypalMounted || validation.capabilities.paypalSdkReady);
+      if (paypalAvailable) {
+        if (paymentMountEl) paymentMountEl.hidden = true;
+        if (expressWrapEl) expressWrapEl.hidden = true;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+        stripeArea.hidden = false;
+        setPaypalControlsDisabled(false);
+        if (paypalSlotEl) paypalSlotEl.hidden = false;
+      } else {
+        stripeArea.hidden = true;
+        stripeSubmitRow.hidden = true;
+      }
+      if (resolvedConfig.mode === 'live') {
+        previewBox.hidden = true;
+      } else {
+        previewBox.hidden = false;
+      }
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = sanitizeUserError(err, 'Online checkout is temporarily unavailable. Use partner checkout below.');
     }
   };
 
   const mountPaypalVenmoButtons = async (quote) => {
+    if (state.paypalMounted) return;
     const slot = root.querySelector('#up-paypal-venmo-slot');
     if (!slot || !resolvedConfig?.paypalVenmo?.clientId) return;
     try {
@@ -1912,7 +1981,7 @@ export async function mountUniversalCheckout({
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
       return;
     }
-    const dollarVal = formatUsd(Math.floor((state.pointsBalance * 100) / 2000));
+    const dollarVal = formatUsd(Math.floor(state.pointsBalance / 2000) * 100);
     if (rewardsSubEl) {
       rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} value · 2,000 pts = $1, up to 100% of stay subtotal; refundable deposit stays separate).`;
     }
@@ -2071,16 +2140,20 @@ export async function mountUniversalCheckout({
   }
 
   if (reservationInput) {
-    reservationInput.addEventListener('input', () => {
+    const onReservationChange = () => {
       state.lodgifyReservationId = reservationInput.value.trim();
       renderQuote();
-    });
+      if (isDepositOnly) scheduleStripeRefresh(300);
+    };
+    reservationInput.addEventListener('input', onReservationChange);
+    reservationInput.addEventListener('change', onReservationChange);
   }
 
   if (channelSelect) {
     channelSelect.addEventListener('change', () => {
       state.channelSource = channelSelect.value;
       renderQuote();
+      if (isDepositOnly) scheduleStripeRefresh(300);
     });
   }
 
@@ -2113,8 +2186,14 @@ export async function mountUniversalCheckout({
     if (!validateGuestInputs()) return;
     const quote = renderQuote();
     if (!quote.ok) return;
+    if (state.pendingPriceConfirmation) {
+      state.pendingPriceConfirmation = false;
+      state.priceChangeNotice = '';
+      await initializeStripeElements();
+      return;
+    }
     if (!state.stripeReady || !state.stripeInstance || !state.elements) {
-      setPaymentControlsDisabled(true);
+      setStripeControlsDisabled(true);
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = 'Secure card payment is currently unavailable or refreshing. Please wait a moment or try another payment method.';
       return;
@@ -2189,9 +2268,14 @@ export async function mountUniversalCheckout({
     pollDiditStatus(returnRef, { autoPoll: true, sessionId: returnSessionId, urlStatus: returnStatus });
   } else {
     let initialQuoteOk = true;
+    let initialQuote = null;
     if (!isDepositOnly && typeof quoteResolver !== 'function') {
-      const q = await fetchStayQuote();
-      initialQuoteOk = Boolean(q?.ok);
+      initialQuote = await fetchStayQuote();
+      initialQuoteOk = Boolean(initialQuote?.ok);
+    }
+    if (validation.capabilities.paypalSdkReady && initialQuoteOk) {
+      setPaypalControlsDisabled(false);
+      await mountPaypalVenmoButtons(initialQuote || renderQuote());
     }
     if (validation.readyForStripe && initialQuoteOk) {
       await initializeStripeElements();
