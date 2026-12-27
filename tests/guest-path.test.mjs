@@ -398,7 +398,79 @@ test('5. Stay picker without a matching option leaves hidden input[name="stay"] 
   assert.equal(state.departureInput.value, '2026-06-12', 'Check-out pre-fill must still work when target option is absent');
 });
 
-test('6. v5.css defines #7a4900 light-surface labels, desktop text shadows, and mobile contrast scrims inside @media (max-width: 768px)', () => {
+test('6. Mobile header scales below 768px and 480px to clear og-account margin without overlap on 360px/375px/390px phones', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+  const ogCss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.css'), 'utf8');
+
+  // Protected og-account.css reserves 38px right margin on .top-location for the 27px account button
+  assert.match(ogCss, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.top-location\s*\{[^}]*margin-right:\s*38px/);
+
+  // Extract @media (max-width: 768px) and @media (max-width: 480px) blocks
+  const media768Idx = v5css.indexOf('@media (max-width: 768px)');
+  const media480Idx = v5css.indexOf('@media (max-width: 480px)');
+  const reducedMotionIdx = v5css.indexOf('@media (prefers-reduced-motion: reduce)');
+  assert.ok(media768Idx > -1, 'v5.css must contain @media (max-width: 768px)');
+  assert.ok(media480Idx > media768Idx, 'v5.css must contain @media (max-width: 480px) after 768px block');
+
+  const block768 = v5css.slice(media768Idx, media480Idx);
+  const block480 = v5css.slice(media480Idx, reducedMotionIdx > media480Idx ? reducedMotionIdx : undefined);
+
+  assert.match(block768, /\.plate\s*\{[^}]*padding:\s*5px\s+8px/, '768px block must tighten .plate padding');
+  assert.match(block768, /\.plate img\s*\{[^}]*height:\s*clamp\(/, '768px block must scale .plate img height with clamp()');
+  assert.match(block768, /\.top-location\s*\{[^}]*font-size:\s*clamp\(/, '768px block must scale .top-location font-size');
+  assert.match(block768, /\.top-location\s*\{[^}]*letter-spacing:\s*0\.1em/, '768px block must tighten .top-location letter-spacing');
+
+  assert.match(block480, /\.plate\s*\{[^}]*padding:\s*4px\s+7px/, '480px block must tighten .plate padding for phones');
+  assert.match(block480, /\.plate img\s*\{[^}]*height:\s*clamp\(/, '480px block must scale .plate img height for phones');
+  assert.match(block480, /\.top-location\s*\{[^}]*font-size:\s*clamp\(/, '480px block must scale .top-location font-size for phones');
+  assert.match(block480, /\.top-location\s*\{[^}]*letter-spacing:\s*0\.08em/, '480px block must tighten .top-location letter-spacing for phones');
+});
+
+test('7. Modal close and lightbox navigation buttons preserve full widths without flex compression', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const kineticBtn = v5css.match(/\.kinetic-btn\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(kineticBtn.includes('width: 36px') && kineticBtn.includes('height: 36px'), '.kinetic-btn must keep 36x36px size');
+  assert.ok(kineticBtn.includes('flex-shrink: 0'), '.kinetic-btn must include flex-shrink: 0');
+
+  const modalBarH2 = v5css.match(/\.modal-bar h2\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(modalBarH2.includes('min-width: 0'), '.modal-bar h2 must include min-width: 0 so titles wrap beside close button');
+
+  const modalClose = v5css.match(/\.modal-close\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(modalClose.includes('width: 40px') && modalClose.includes('height: 40px'), '.modal-close must keep 40x40px size');
+  assert.ok(modalClose.includes('flex-shrink: 0'), '.modal-close must include flex-shrink: 0');
+
+  const media768Idx = v5css.indexOf('@media (max-width: 768px)');
+  const media480Idx = v5css.indexOf('@media (max-width: 480px)');
+  const block768 = v5css.slice(media768Idx, media480Idx);
+  assert.match(block768, /\.lightbox-stage\s*\{[^}]*gap:\s*8px/, '768px block must tighten .lightbox-stage gap');
+  assert.match(block768, /\.lightbox-stage img\s*\{[^}]*max-width:\s*calc\(100vw\s*-\s*124px\)/, '768px block must leave room for both 36px lightbox arrows and modal padding');
+});
+
+test('8. Booking inputs prevent iOS auto-zoom (16px), labels are 12px, and .price-domain wraps cleanly at dots', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const bfieldLabel = v5css.match(/\.bfield label,\s*\.bfield \.bfield-label\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(bfieldLabel.includes('font-size: 12px'), '.bfield label must use 12px font size');
+
+  const bfieldInput = v5css.match(/\.bfield input,\s*\.bfield select\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(bfieldInput.includes('16px'), '.bfield input and select must use 16px font size to prevent iOS Safari zoom');
+
+  const priceDomain = v5css.match(/\.price-domain\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(priceDomain.includes('font-size: 12px'), '.price-domain must use 12px font size');
+  assert.ok(priceDomain.includes('overflow-wrap: break-word'), '.price-domain must use overflow-wrap: break-word');
+  assert.equal(priceDomain.includes('overflow-wrap: anywhere'), false, '.price-domain must not use overflow-wrap: anywhere');
+
+  for (const page of PROPERTY_PAGES) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    assert.ok(
+      html.includes('<span class="price-domain">vacationrentals.<wbr>oilgaterealty.<wbr>com</span>'),
+      `${page.file} must include <wbr> break opportunities after dots in .price-domain`
+    );
+  }
+});
+
+test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and mobile contrast scrims inside @media (max-width: 768px)', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
 
   // Requirement 1: Darkened #7a4900 labels on light surfaces
@@ -414,8 +486,10 @@ test('6. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
   // Requirements 2 & 3: Mobile contrast scrims and solid white 12px .promise-exception inside @media (max-width: 768px)
   const mobileStart = v5css.indexOf('@media (max-width: 768px)');
   assert.ok(mobileStart !== -1, 'v5.css must define @media (max-width: 768px)');
+  const media480Start = v5css.indexOf('@media (max-width: 480px)', mobileStart);
   const reducedMotionStart = v5css.indexOf('@media (prefers-reduced-motion: reduce)', mobileStart);
-  const mobileBlock = reducedMotionStart !== -1 ? v5css.slice(mobileStart, reducedMotionStart) : v5css.slice(mobileStart);
+  const mobileEnd = media480Start !== -1 ? media480Start : reducedMotionStart;
+  const mobileBlock = mobileEnd !== -1 ? v5css.slice(mobileStart, mobileEnd) : v5css.slice(mobileStart);
 
   assert.match(
     mobileBlock,
