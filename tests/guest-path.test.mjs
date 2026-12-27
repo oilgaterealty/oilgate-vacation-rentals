@@ -2587,3 +2587,111 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
   );
 
 });
+
+test('10. Editable HTML pages use production og:image, canonical/noindex metadata, and valid VacationRental JSON-LD', () => {
+  const PRODUCTION_ORIGIN = 'https://vacationrentals.oilgaterealty.com';
+  const editablePages = [
+    {
+      file: 'unit-1-at-oilgate-at-oakdale.html',
+      name: 'Oakdale / Unit 1',
+      imagePath: 'v4-preview/photos/u1/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: 'unit-2-at-oilgate-at-oakdale.html',
+      name: 'Oakdale / Unit 2',
+      imagePath: 'v4-preview/photos/u2/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: 'oilgate-at-parkgate.html',
+      name: 'Oilgate at Parkgate',
+      imagePath: 'v4-preview/photos/pg/hero.webp',
+      isProperty: true,
+    },
+    {
+      file: '404.html',
+      name: null,
+      imagePath: 'v5-preview/img/experience-oakdale-exterior.webp',
+      isProperty: false,
+    },
+  ];
+
+  for (const page of editablePages) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+    assert.ok(headMatch, `${page.file} must have a <head> block`);
+    const head = headMatch[1];
+
+    // Reject legacy GitHub Pages domain anywhere in the editable page
+    assert.equal(
+      html.includes('oilgaterealty.github.io'),
+      false,
+      `${page.file} must not reference oilgaterealty.github.io`
+    );
+
+    // Verify og:image uses custom production domain and points to an existing local asset
+    const ogImageMatch = head.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+    assert.ok(ogImageMatch, `${page.file} must declare og:image`);
+    const expectedImageUrl = `${PRODUCTION_ORIGIN}/${page.imagePath}`;
+    assert.equal(
+      ogImageMatch[1],
+      expectedImageUrl,
+      `${page.file} og:image must point to ${expectedImageUrl}`
+    );
+    assert.equal(
+      fs.existsSync(path.join(ROOT, page.imagePath)),
+      true,
+      `${page.file} og:image asset ${page.imagePath} must exist in repository`
+    );
+
+    if (page.isProperty) {
+      const expectedCanonical = `${PRODUCTION_ORIGIN}/${page.file}`;
+      const canonicalMatch = head.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i);
+      assert.ok(canonicalMatch, `${page.file} must declare a canonical link`);
+      assert.equal(
+        canonicalMatch[1],
+        expectedCanonical,
+        `${page.file} canonical link must self-reference ${expectedCanonical}`
+      );
+
+      // Parse and validate VacationRental JSON-LD structured data
+      const ldMatches = [...head.matchAll(/<script\s+type="application\/ld\+json">([\s\S]*?)<\/script>/gi)];
+      assert.equal(ldMatches.length, 1, `${page.file} must contain exactly one JSON-LD script block`);
+      const ld = JSON.parse(ldMatches[0][1]);
+      assert.equal(ld['@context'], 'https://schema.org');
+      assert.equal(ld['@type'], 'VacationRental');
+      assert.equal(ld.name, page.name);
+      assert.ok(typeof ld.description === 'string' && ld.description.includes(page.name));
+      assert.equal(ld.url, expectedCanonical);
+      assert.equal(ld.image, expectedImageUrl);
+      assert.deepEqual(ld.address, {
+        '@type': 'PostalAddress',
+        addressLocality: 'Akron',
+        addressRegion: 'OH',
+        addressCountry: 'US',
+      });
+      assert.equal(ld.email, 'oilgaterealty@gmail.com');
+      assert.equal(ld.checkinTime, '15:00');
+      assert.equal(ld.checkoutTime, '11:00');
+      assert.equal(ld.petsAllowed, false);
+      assert.equal(ld.numberOfRooms, 3);
+      assert.equal(ld.numberOfBathroomsTotal, 1);
+      assert.deepEqual(ld.occupancy, {
+        '@type': 'QuantitativeValue',
+        maxValue: 6,
+      });
+    } else {
+      assert.match(
+        head,
+        /<meta\s+name="robots"\s+content="noindex"\s*\/?>/i,
+        '404.html must declare <meta name="robots" content="noindex">'
+      );
+      assert.equal(
+        /<link\s+rel="canonical"/i.test(head),
+        false,
+        '404.html must not declare a canonical link'
+      );
+    }
+  }
+});
