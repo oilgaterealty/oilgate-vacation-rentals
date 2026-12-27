@@ -397,3 +397,94 @@ test('5. Stay picker without a matching option leaves hidden input[name="stay"] 
   assert.equal(state.arrivalInput.value, '2026-06-10', 'Date pre-fill must still work when target option is absent');
   assert.equal(state.departureInput.value, '2026-06-12', 'Check-out pre-fill must still work when target option is absent');
 });
+
+test('6. Property page tour photos use descriptive alt text and captions without generic "view N" labels', () => {
+  const genericViewRe = /\bview\s+\d+\s*$/i;
+
+  for (const page of PROPERTY_PAGES) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+
+    // Every non-placeholder <img> must have non-empty alt text and must not end with "view N".
+    const imgTags = [...html.matchAll(/<img\b[^>]*>/gi)].map(m => m[0]);
+    assert.ok(imgTags.length > 0, `${page.file} must contain <img> elements`);
+
+    let placeholderCount = 0;
+    for (const tag of imgTags) {
+      const altMatch = tag.match(/\balt="([^"]*)"/i);
+      assert.ok(altMatch, `${page.file} <img> must have an alt attribute: ${tag}`);
+      const alt = altMatch[1].trim();
+
+      if (/\bdata-lb-img\b/i.test(tag)) {
+        placeholderCount += 1;
+        assert.equal(alt, '', `${page.file} lightbox placeholder img[data-lb-img] must keep empty alt=""`);
+        continue;
+      }
+
+      assert.ok(alt.length > 0, `${page.file} non-placeholder <img> must have non-empty alt text: ${tag}`);
+      assert.equal(
+        genericViewRe.test(alt),
+        false,
+        `${page.file} <img> alt must not use generic "view N" label: "${alt}"`
+      );
+    }
+    assert.equal(placeholderCount, 1, `${page.file} must have exactly one img[data-lb-img] placeholder`);
+
+    // Every .kinetic-card tour item must keep data-lightbox-alt, img[alt], figcaption, and aria-label aligned.
+    const kineticRe = /<figure class="kinetic-card"><button\b([^>]*)><img\b([^>]*)><figcaption>([\s\S]*?)<\/figcaption><\/button><\/figure>/gi;
+    const kineticLabelsBySrc = new Map();
+    for (const m of html.matchAll(kineticRe)) {
+      const btnAttrs = m[1];
+      const imgAttrs = m[2];
+      const figcaption = m[3].trim();
+      const src = btnAttrs.match(/\bdata-lightbox-src="([^"]*)"/i)?.[1];
+      const lbAlt = btnAttrs.match(/\bdata-lightbox-alt="([^"]*)"/i)?.[1]?.trim() ?? '';
+      const ariaLabel = btnAttrs.match(/\baria-label="([^"]*)"/i)?.[1]?.trim() ?? '';
+      const imgAlt = imgAttrs.match(/\balt="([^"]*)"/i)?.[1]?.trim() ?? '';
+
+      assert.ok(src, `${page.file} kinetic card must have data-lightbox-src`);
+      assert.ok(lbAlt.length > 0, `${page.file} ${src} must have non-empty data-lightbox-alt`);
+      assert.equal(genericViewRe.test(lbAlt), false, `${page.file} ${src} must not use generic "view N" label: "${lbAlt}"`);
+      assert.equal(lbAlt, imgAlt, `${page.file} ${src} data-lightbox-alt must match img[alt]`);
+      assert.equal(lbAlt, figcaption, `${page.file} ${src} data-lightbox-alt must match figcaption`);
+      assert.equal(ariaLabel, `View ${lbAlt}`, `${page.file} ${src} aria-label must match "View <data-lightbox-alt>"`);
+
+      kineticLabelsBySrc.set(src, lbAlt);
+    }
+    assert.ok(kineticLabelsBySrc.size > 0, `${page.file} must have .kinetic-card tour photos`);
+
+    // Every #all-photos-modal figure must keep data-lightbox-alt, img[alt], and figcaption aligned with the gallery.
+    const modalMatch = html.match(/<div id="all-photos-modal"[\s\S]*?<div class="all-photos-grid">([\s\S]*?)<\/div>\s*<\/div>/i);
+    assert.ok(modalMatch, `${page.file} must contain #all-photos-modal`);
+    const modalRe = /<figure\b([^>]*)><img\b([^>]*)><figcaption><strong>([^<]*)<\/strong>\s*·\s*([\s\S]*?)<\/figcaption><\/figure>/gi;
+    let modalCount = 0;
+    for (const m of modalMatch[1].matchAll(modalRe)) {
+      modalCount += 1;
+      const figAttrs = m[1];
+      const imgAttrs = m[2];
+      const strongCat = m[3].trim();
+      const figcaption = m[4].trim();
+      const src = figAttrs.match(/\bdata-lightbox-src="([^"]*)"/i)?.[1];
+      const lbAlt = figAttrs.match(/\bdata-lightbox-alt="([^"]*)"/i)?.[1]?.trim() ?? '';
+      const lbCat = figAttrs.match(/\bdata-lightbox-cat="([^"]*)"/i)?.[1]?.trim() ?? '';
+      const imgAlt = imgAttrs.match(/\balt="([^"]*)"/i)?.[1]?.trim() ?? '';
+
+      assert.ok(src, `${page.file} modal figure must have data-lightbox-src`);
+      assert.ok(lbAlt.length > 0, `${page.file} modal ${src} must have non-empty data-lightbox-alt`);
+      assert.equal(genericViewRe.test(lbAlt), false, `${page.file} modal ${src} must not use generic "view N" label: "${lbAlt}"`);
+      assert.equal(lbAlt, imgAlt, `${page.file} modal ${src} data-lightbox-alt must match img[alt]`);
+      assert.equal(lbAlt, figcaption, `${page.file} modal ${src} data-lightbox-alt must match figcaption`);
+      assert.equal(lbCat, strongCat, `${page.file} modal ${src} data-lightbox-cat must match <strong> category`);
+      assert.equal(
+        lbAlt,
+        kineticLabelsBySrc.get(src),
+        `${page.file} modal ${src} label must mirror the kinetic gallery label`
+      );
+    }
+    assert.equal(
+      modalCount,
+      kineticLabelsBySrc.size,
+      `${page.file} #all-photos-modal photo count must match .kinetic-card photo count`
+    );
+  }
+});
+
