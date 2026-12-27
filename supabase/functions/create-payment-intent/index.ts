@@ -1,5 +1,6 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -727,10 +728,11 @@ export async function handleCreatePaymentIntent(
     body: formParams.toString()
   });
 
-  const stripeJson = await stripeRes.json();
-  if (!stripeRes.ok || !stripeJson.client_secret) {
+  const stripeJson = await stripeRes.json().catch(() => null);
+  if (!stripeRes.ok || !stripeJson?.client_secret) {
+    safeLog('error', { op: 'stripe_pi_create', status: stripeRes.status, code: 'stripe_pi_create_failed' });
     return jsonResponse(
-      { error: stripeJson?.error?.message || 'Unable to initialize Stripe PaymentIntent.' },
+      safeErrorPayload('stripe_pi_create_failed', 'Unable to initialize payment. Please try again.'),
       stripeRes.status >= 400 ? stripeRes.status : 502,
       origin
     );
@@ -795,7 +797,7 @@ export async function handleCreatePaymentIntent(
       }
 
       if (pointsRedeemed > 0 && ogUser) {
-        console.log(`[create-payment-intent] reserved ${pointsRedeemed} pts ($${(pointsDiscountCents / 100).toFixed(2)}) for ${bookingRef}; awaiting payment_intent.succeeded`);
+        safeLog('log', { op: 'points_pending', code: 'points_awaiting_webhook', id: bookingRef });
       }
     }
 

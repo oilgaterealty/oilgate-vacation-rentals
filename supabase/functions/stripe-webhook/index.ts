@@ -1,4 +1,5 @@
 import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone, type OvrBookingRow } from '../_shared/lodgify.ts';
+import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
 // Supabase Edge Function: stripe-webhook
 // Verifies Stripe-Signature HMAC-SHA256, checks completed stripe_event_id first
 // (recording ovr_payment_events ONLY after all work succeeds so retries finish half-finished events),
@@ -58,10 +59,7 @@ function cleanStr(val: unknown, maxLen: number): string | null {
 }
 
 async function assertDbOk(res: Response, label: string): Promise<Response> {
-  if (!res.ok) {
-    const bodyTxt = await res.text().catch(() => '');
-    throw new Error(`DB write failed [${label}] HTTP ${res.status}: ${bodyTxt.slice(0, 200)}`);
-  }
+  assertDbOkSafe(res, label);
   return res;
 }
 
@@ -97,7 +95,7 @@ async function fetchStripeBillingDetails(
           apply(ch?.billing_details?.name, ch?.billing_details?.email, ch?.billing_details?.phone);
           apply(ch?.shipping?.name, ch?.receipt_email, ch?.shipping?.phone);
         }
-      } catch (e) { console.warn('[stripe-webhook] Charge billing lookup failed:', e instanceof Error ? e.message : String(e)); }
+      } catch { safeLog('warn', { op: 'stripe_charge_billing_lookup', status: 503, code: 'lookup_exception', id: chargeId }); }
     }
     if (paymentIntentId && (!out.name || !out.email || !out.phone)) {
       try {
@@ -109,7 +107,7 @@ async function fetchStripeBillingDetails(
           apply(pi?.shipping?.name, pi?.receipt_email, pi?.shipping?.phone);
           apply(pi?.latest_charge?.shipping?.name, pi?.latest_charge?.receipt_email, pi?.latest_charge?.shipping?.phone);
         }
-      } catch (e) { console.warn('[stripe-webhook] PI billing lookup failed:', e instanceof Error ? e.message : String(e)); }
+      } catch { safeLog('warn', { op: 'stripe_pi_billing_lookup', status: 503, code: 'lookup_exception', id: paymentIntentId }); }
     }
   }
   return out;
@@ -631,9 +629,12 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
       headers: { 'Content-Type': 'application/json' },
     });
   } catch (err) {
-    console.error('[stripe-webhook] Processing failed:', err instanceof Error ? err.message : String(err));
-    return new Response(JSON.stringify({ error: err instanceof Error ? err.message : 'Internal webhook error' }), {
-      status: 500,
+    const status = err instanceof SafeOperationError ? err.status : 500;
+    const code = err instanceof SafeOperationError ? err.code : 'webhook_internal_error';
+    const id = err instanceof SafeOperationError ? err.correlationId : undefined;
+    safeLog('error', { op: 'stripe_webhook', status, code, id });
+    return new Response(JSON.stringify(safeErrorPayload(code, 'Internal webhook error', id)), {
+      status,
       headers: { 'Content-Type': 'application/json' },
     });
   }

@@ -1,3 +1,5 @@
+import { safeDbErrorCode, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
+
 // Supabase Edge Function: auto-refund-deposits
 // Scheduled automatic refund runner for stay-tied refundable security deposits.
 // Clean stays require ZERO host action: every collected deposit where
@@ -310,17 +312,19 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       continue;
     }
 
-    const recordError = async (errMsg: string) => {
+    const recordError = async (errCode: string, status?: number) => {
+      const safeCode = safeDbErrorCode(errCode, status);
+      safeLog('error', { op: 'auto_refund_deposit', status: status || 500, code: safeCode, id: row.id });
       await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
         headers: dbHeaders,
         body: JSON.stringify({
           auto_refund_attempted_at: nowIso,
-          auto_refund_error: errMsg.slice(0, 500),
+          auto_refund_error: safeCode,
           updated_at: nowIso
         })
       }), 'ovr_security_deposits');
-      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: errMsg.slice(0, 500) });
+      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: safeCode });
     };
 
     try {
@@ -463,7 +467,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
 
         const stripeRefund = await stripeRes.json().catch(() => ({}));
         if (!stripeRes.ok || !stripeRefund?.id) {
-          await recordError(String(stripeRefund?.error?.message || `Stripe refund failed (HTTP ${stripeRes.status}).`));
+          await recordError('stripe_refund_failed', stripeRes.status);
           continue;
         }
         refundId = String(stripeRefund.id);
@@ -514,7 +518,9 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         ...(recordedExisting ? { recordedExisting: true } : {})
       });
     } catch (err) {
-      await recordError(String(err instanceof Error ? err.message : err || 'Unexpected auto-refund error.'));
+      const errCode = err instanceof SafeOperationError ? err.code : 'auto_refund_exception';
+      const errStatus = err instanceof SafeOperationError ? err.status : 500;
+      await recordError(errCode, errStatus);
     }
   }
 

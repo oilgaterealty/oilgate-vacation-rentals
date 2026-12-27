@@ -6,6 +6,7 @@
 
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { signOrderBinding } from '../_shared/paypal-binding.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -411,8 +412,8 @@ export async function handlePaypalCreateOrder(
   });
 
   if (!orderRes.ok) {
-    const errText = await orderRes.text().catch(() => '');
-    return jsonResponse({ error: `Unable to create PayPal order: ${errText.slice(0, 200)}` }, 502, origin);
+    safeLog('error', { op: 'paypal_create_order', status: orderRes.status, code: 'paypal_order_create_failed' });
+    return jsonResponse(safeErrorPayload('paypal_order_create_failed', 'Unable to create PayPal order. Please try again.'), 502, origin);
   }
   const orderData = await orderRes.json().catch(() => null);
   const orderId = orderData?.id ? String(orderData.id) : '';

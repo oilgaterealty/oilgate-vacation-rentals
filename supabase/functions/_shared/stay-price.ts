@@ -3,6 +3,7 @@
 // Never falls back to averaged or hardcoded nightly rates.
 
 import { LODGIFY_ROOM_TYPES } from './lodgify.ts';
+import { safeDbErrorCode, safeLog } from './safe-error.ts';
 
 export const QUOTE_TIMEOUT_MS = 8000;
 export const MIN_NIGHTS = 1;
@@ -141,13 +142,14 @@ export interface LodgifyStayPriceErr {
 }
 
 function unavailable(detail: string): LodgifyStayPriceErr {
-  console.error(`[stay-price] failing CLOSED (${detail})`);
+  const safeCode = safeDbErrorCode(detail);
+  safeLog('error', { op: 'stay_price', status: 503, code: safeCode });
   return {
     ok: false,
     status: 503,
     code: 'price_unavailable',
     error: PRICE_UNAVAILABLE_MESSAGE,
-    detail
+    detail: safeCode
   };
 }
 
@@ -196,12 +198,11 @@ export async function fetchLodgifyStayPrice(params: {
       signal: controller.signal
     });
     if (!res.ok) {
-      return unavailable(`Lodgify quote HTTP ${res.status}`);
+      return unavailable(safeDbErrorCode('lodgify_quote', res.status));
     }
     raw = await res.json().catch(() => null);
-  } catch (err) {
-    const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-    return unavailable(`Lodgify quote fetch failed: ${msg}`);
+  } catch {
+    return unavailable('lodgify_quote_exception');
   } finally {
     clearTimeout(timeoutId);
   }

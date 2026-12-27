@@ -1,4 +1,5 @@
 ﻿// Shared Lodgify v1/v2 availability guard & idempotent booking push-back helper
+import { safeDbErrorCode, safeLog } from './safe-error.ts';
 export interface LodgifyRoomMapping {
   propertyId: number;
   roomTypeId: number;
@@ -75,11 +76,11 @@ export async function checkLodgifyAvailability(
     return { available: false, reason: 'Invalid check-in or check-out date range.' };
   }
   if (!apiKey) {
-    console.error('[lodgify] LODGIFY_API_KEY missing; failing CLOSED on live availability check');
+    safeLog('error', { op: 'lodgify_availability', code: 'lodgify_api_key_missing' });
     return {
       available: false,
       degraded: true,
-      error: 'LODGIFY_API_KEY is missing',
+      error: 'lodgify_api_key_missing',
       reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.',
       checkedRange: { start: arrival, end: lastNight }
     };
@@ -94,12 +95,11 @@ export async function checkLodgifyAvailability(
       signal: controller.signal
     });
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      console.error(`[lodgify] availability HTTP ${res.status} for ${propertyId}: ${errText.slice(0, 200)}`);
+      safeLog('error', { op: 'lodgify_availability', status: res.status, code: 'lodgify_availability_http_error', id: String(propertyId) });
       return {
         available: false,
         degraded: true,
-        error: `Lodgify availability HTTP ${res.status}`,
+        error: safeDbErrorCode('lodgify_availability', res.status),
         reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.',
         checkedRange: { start: arrival, end: lastNight }
       };
@@ -124,13 +124,12 @@ export async function checkLodgifyAvailability(
       }
     }
     return { available: true, degraded: false, checkedRange: { start: arrival, end: lastNight } };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('[lodgify] availability check exception (failing CLOSED):', msg);
+  } catch {
+    safeLog('error', { op: 'lodgify_availability', status: 503, code: 'lodgify_availability_exception', id: String(propertyId) });
     return {
       available: false,
       degraded: true,
-      error: `Lodgify availability error: ${msg}`,
+      error: 'lodgify_availability_exception',
       reason: 'Live calendar verification is temporarily unavailable. Please try again shortly.',
       checkedRange: { start: arrival, end: lastNight }
     };
@@ -184,12 +183,12 @@ export async function createLodgifyBooking(
   fetchImpl: typeof fetch = fetch
 ): Promise<CreateLodgifyBookingResult> {
   const mapping = LODGIFY_ROOM_TYPES[String(params.propertyId)];
-  if (!mapping) return { ok: false, error: `Unknown property_id ${params.propertyId}` };
-  if (!params.apiKey) return { ok: false, error: 'LODGIFY_API_KEY is not configured in Supabase secrets.' };
+  if (!mapping) return { ok: false, error: 'lodgify_unknown_property' };
+  if (!params.apiKey) return { ok: false, error: 'lodgify_api_key_missing' };
 
   const cleanEmail = normalizeGuestEmail(params.guestEmail);
   if (!isValidGuestEmail(cleanEmail)) {
-    return { ok: false, error: `Refused Lodgify sync: invalid or placeholder guest email "${cleanEmail || '(empty)'}".` };
+    return { ok: false, error: 'lodgify_invalid_guest_email' };
   }
 
   const normalizedName = normalizeGuestName(params.guestName) || 'Direct Booking Guest';
@@ -244,11 +243,15 @@ export async function createLodgifyBooking(
     });
     const rawText = await createRes.text().catch(() => '');
     if (!createRes.ok) {
-      return { ok: false, error: `Lodgify create booking HTTP ${createRes.status}: ${rawText.slice(0, 350)}` };
+      const code = safeDbErrorCode('lodgify_create', createRes.status);
+      safeLog('error', { op: 'lodgify_create', status: createRes.status, code, id: params.bookingRef });
+      return { ok: false, error: code };
     }
     const lodgifyBookingId = extractLodgifyId(rawText);
     if (!lodgifyBookingId) {
-      return { ok: false, error: `Lodgify create booking HTTP ${createRes.status} without booking ID: ${rawText.slice(0, 200)}` };
+      const code = safeDbErrorCode('lodgify_create_no_id', createRes.status);
+      safeLog('error', { op: 'lodgify_create', status: createRes.status, code, id: params.bookingRef });
+      return { ok: false, error: code };
     }
     let bookedConfirmed = false;
     let bookError: string | undefined;
@@ -260,17 +263,17 @@ export async function createLodgifyBooking(
       if (bookRes.ok || bookRes.status === 204) {
         bookedConfirmed = true;
       } else {
-        const bookBody = await bookRes.text().catch(() => '');
-        bookError = `PUT /book HTTP ${bookRes.status}: ${bookBody.slice(0, 300)}`;
-        console.error(`[lodgify] /book confirm failed for ${lodgifyBookingId}: ${bookError}`);
+        bookError = safeDbErrorCode('lodgify_confirm', bookRes.status);
+        safeLog('error', { op: 'lodgify_confirm', status: bookRes.status, code: bookError, id: lodgifyBookingId });
       }
-    } catch (bookEx) {
-      bookError = `PUT /book exception: ${bookEx instanceof Error ? bookEx.message : String(bookEx)}`;
-      console.error(`[lodgify] /book confirm exception for ${lodgifyBookingId}: ${bookError}`);
+    } catch {
+      bookError = 'lodgify_confirm_exception';
+      safeLog('error', { op: 'lodgify_confirm', status: 503, code: bookError, id: lodgifyBookingId });
     }
     return { ok: true, lodgifyBookingId, bookedConfirmed, ...(bookError ? { bookError } : {}) };
-  } catch (err) {
-    return { ok: false, error: `Lodgify request failed: ${err instanceof Error ? err.message : String(err)}` };
+  } catch {
+    safeLog('error', { op: 'lodgify_create', status: 503, code: 'lodgify_create_exception', id: params.bookingRef });
+    return { ok: false, error: 'lodgify_create_exception' };
   }
 }
 
@@ -335,7 +338,7 @@ export async function syncPaidBookingToLodgify(
   }, fetchImpl);
   if (result.ok && result.lodgifyBookingId) {
     const syncStatus = result.bookedConfirmed ? 'synced' : 'partial';
-    const syncError = result.bookedConfirmed ? null : (result.bookError || 'PUT /book did not confirm booking status').slice(0, 500);
+    const syncError = result.bookedConfirmed ? null : safeDbErrorCode(result.bookError || 'lodgify_confirm_failed');
     const patchRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
@@ -347,12 +350,12 @@ export async function syncPaidBookingToLodgify(
         lodgify_synced_at: result.bookedConfirmed ? nowIso : null,
         updated_at: nowIso
       })
-    }).catch((e) => {
-      console.error('[lodgify] failed to persist sync status:', e);
+    }).catch(() => {
+      safeLog('error', { op: 'lodgify_persist_status', status: 503, code: 'db_exception', id: booking.booking_ref || booking.id });
       return null;
     });
     if (!patchRes || !patchRes.ok) {
-      console.error(`[lodgify] failed to persist ${syncStatus} status HTTP ${patchRes?.status}`);
+      safeLog('error', { op: 'lodgify_persist_status', status: patchRes?.status || 503, code: 'db_unavailable', id: booking.booking_ref || booking.id });
     }
     return {
       action: syncStatus,
@@ -360,12 +363,12 @@ export async function syncPaidBookingToLodgify(
       ...(syncError ? { error: syncError } : {})
     };
   }
-  const errMsg = (result.error || 'Unknown Lodgify booking sync error').slice(0, 500);
-  console.error(`[lodgify] sync failed for booking ${booking.id}: ${errMsg}`);
+  const errCode = safeDbErrorCode(result.error || 'lodgify_sync_failed');
+  safeLog('error', { op: 'lodgify_sync', code: errCode, id: booking.booking_ref || booking.id });
   await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
     method: 'PATCH',
     headers: dbHeaders,
-    body: JSON.stringify({ lodgify_sync_status: 'failed', lodgify_sync_error: errMsg, updated_at: nowIso })
-  }).catch((e) => console.error('[lodgify] failed to persist failed status:', e));
-  return { action: 'failed', error: errMsg };
+    body: JSON.stringify({ lodgify_sync_status: 'failed', lodgify_sync_error: errCode, updated_at: nowIso })
+  }).catch(() => safeLog('error', { op: 'lodgify_persist_failed', status: 503, code: 'db_exception', id: booking.booking_ref || booking.id }));
+  return { action: 'failed', error: errCode };
 }

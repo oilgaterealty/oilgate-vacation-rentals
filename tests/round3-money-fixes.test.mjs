@@ -166,3 +166,385 @@ test('Finding 17e: create-payment-intent explicitly passes on_conflict target on
   assert.match(src, /\/rest\/v1\/ovr_bookings\?on_conflict=stripe_payment_intent_id/);
   assert.match(src, /\/rest\/v1\/ovr_security_deposits\?on_conflict=deposit_payment_intent_id/);
 });
+
+// ============================================================
+// Finding 18: No raw provider/DB/exception text or PII in logs, responses, DB errors
+// ============================================================
+
+const MARKER_LODGIFY = 'MARKER_LODGIFY_BODY_771';
+const MARKER_DB = 'MARKER_DB_BODY_772';
+const MARKER_STRIPE = 'MARKER_STRIPE_BODY_773';
+const MARKER_PAYPAL = 'MARKER_PAYPAL_BODY_774';
+const MARKER_EMAIL = 'marker-leak-test@example.invalid';
+const MARKER_NAME = 'MarkerLeakName';
+const MARKER_PHONE = '330-555-7799';
+
+function makeMarkerEnv(overrides = {}) {
+  const vars = {
+    SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: 'fake-service-role-key',
+    LODGIFY_API_KEY: 'fake-lodgify-key',
+    STRIPE_SECRET_KEY: 'sk_test_fake',
+    STRIPE_MODE: 'test',
+    STRIPE_WEBHOOK_SECRET: 'whsec_fake_r3',
+    PAYPAL_CLIENT_ID: 'pp_fake_id',
+    PAYPAL_CLIENT_SECRET: 'pp_fake_secret',
+    PAYPAL_API_BASE: 'https://api-m.sandbox.paypal.com',
+    OVR_ORDER_SIGNING_SECRET: 'fake-signing-secret',
+    OVR_CRON_SECRET: 'fake-cron-secret',
+    OVR_ADMIN_CLAIM_TOKEN: 'fake-admin-token',
+    ...overrides
+  };
+  return (k) => vars[k];
+}
+
+async function captureConsole(fn) {
+  const logs = [];
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const origErr = console.error;
+  console.log = (...args) => logs.push(args.map(String).join(' '));
+  console.warn = (...args) => logs.push(args.map(String).join(' '));
+  console.error = (...args) => logs.push(args.map(String).join(' '));
+  try {
+    const result = await fn();
+    return { result, logText: logs.join('\n') };
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
+    console.error = origErr;
+  }
+}
+
+function assertNoMarkers(text, label) {
+  for (const m of [MARKER_LODGIFY, MARKER_DB, MARKER_STRIPE, MARKER_PAYPAL, MARKER_EMAIL, MARKER_NAME, MARKER_PHONE]) {
+    assert.ok(!text.includes(m), `${label} leaked marker "${m}" in: ${text.slice(0, 300)}`);
+  }
+}
+
+test('Finding 18a: Lodgify create error & invalid email never leak markers or email', async () => {
+  const { createLodgifyBooking, syncPaidBookingToLodgify } = await import('../supabase/functions/_shared/lodgify.ts');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [
+        {
+          id: 'bk-m18',
+          booking_ref: 'OVR-M18',
+          property_id: '603326',
+          arrival: '2027-02-01',
+          departure: '2027-02-04',
+          nights: 3,
+          guests: 2,
+          guest_name: MARKER_NAME,
+          guest_email: MARKER_EMAIL,
+          guest_phone: MARKER_PHONE,
+          nightly_rate_cents: 12500,
+          lodging_subtotal_cents: 37500,
+          estimated_tax_cents: 4594,
+          total_cents: 42094,
+          payment_status: 'paid'
+        }
+      ]
+    }
+  });
+
+  const invalidEmailRes = await createLodgifyBooking({
+    propertyId: '603326',
+    arrival: '2027-02-01',
+    departure: '2027-02-04',
+    guests: 2,
+    guestName: MARKER_NAME,
+    guestEmail: MARKER_EMAIL,
+    bookingRef: 'OVR-M18',
+    apiKey: 'fake'
+  }, async () => new Response('ok'));
+  assertNoMarkers(JSON.stringify(invalidEmailRes), 'invalid email result');
+
+  const { result, logText } = await captureConsole(() =>
+    syncPaidBookingToLodgify(
+      SUPABASE_URL,
+      { apikey: 'fake-service-role-key', Authorization: 'Bearer fake-service-role-key', 'Content-Type': 'application/json' },
+      db.tables.ovr_bookings[0],
+      'Stripe',
+      'fake',
+      async (url, init) => {
+        const u = String(url);
+        if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+        if (u.includes('/v2/availability/')) {
+          return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: `${MARKER_LODGIFY} ${MARKER_EMAIL}` }), { status: 503 });
+      }
+    )
+  );
+  assertNoMarkers(JSON.stringify(result), 'lodgify sync result');
+  assertNoMarkers(logText, 'lodgify sync logs');
+  assertNoMarkers(JSON.stringify(db.tables.ovr_bookings[0].lodgify_sync_error || ''), 'lodgify_sync_error');
+});
+
+test('Finding 18b: create-payment-intent, paypal-create-order, paypal-capture-order, stripe-webhook, refund & auto-refund never leak provider/DB/exception markers', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const { handleRefundSecurityDeposit } = await import('../supabase/functions/refund-security-deposit/index.ts');
+  const cryptoMod = await import('node:crypto');
+
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const okAvail = () => new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+  const okQuote = () => new Response(JSON.stringify([{
+    property_id: 603326,
+    currency_code: 'USD',
+    amount_gross: 420.94,
+    room_types: [{
+      room_type_id: 670117,
+      people: 2,
+      price_types: [
+        { type: 0, subtotal: 375.00, prices: [{ uid: 'r', description: 'Room Rate', amount: 375.00 }] },
+        { type: 1, subtotal: 45.94, prices: [{ uid: 't', description: 'Tax', amount: 45.94 }] }
+      ]
+    }]
+  }]), { status: 200 });
+
+  // Stripe create-payment-intent error leak check
+  {
+    const { result, logText } = await captureConsole(() =>
+      handleCreatePaymentIntent(new Request('https://fake.local/cpi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2027-02-01',
+          departure: '2027-02-04',
+          guests: 2,
+          expectedTotalCents: 52094,
+          guestName: MARKER_NAME,
+          guestEmail: MARKER_EMAIL,
+          guestPhone: MARKER_PHONE
+        })
+      }), {
+        env, now,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/v2/availability/')) return okAvail();
+          if (u.includes('/v2/quote/')) return okQuote();
+          if (u.includes('/rest/v1/ovr_deposit_policy_tiers')) return new Response(JSON.stringify([]), { status: 200 });
+          if (u.includes('api.stripe.com')) {
+            return new Response(JSON.stringify({ error: { message: `${MARKER_STRIPE} ${MARKER_EMAIL}` } }), { status: 400 });
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+      })
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'create-payment-intent response');
+    assertNoMarkers(logText, 'create-payment-intent logs');
+  }
+
+  // PayPal create-order error leak check
+  {
+    const { result, logText } = await captureConsole(() =>
+      handlePaypalCreateOrder(new Request('https://fake.local/pp-create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2027-02-01',
+          departure: '2027-02-04',
+          guests: 2,
+          expectedTotalCents: 52094
+        })
+      }), {
+        env, now,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/v2/availability/')) return okAvail();
+          if (u.includes('/v2/quote/')) return okQuote();
+          if (u.includes('/rest/v1/ovr_deposit_policy_tiers')) return new Response(JSON.stringify([]), { status: 200 });
+          if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+          if (u.includes('/v2/checkout/orders')) return new Response(`${MARKER_PAYPAL} ${MARKER_EMAIL}`, { status: 500 });
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+      })
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'paypal-create-order response');
+    assertNoMarkers(logText, 'paypal-create-order logs');
+  }
+
+  // Stripe webhook DB error leak check
+  {
+    const eventBody = JSON.stringify({
+      id: 'evt_m18_leak',
+      type: 'payment_intent.succeeded',
+      data: { object: { id: 'pi_m18', amount: 52094, currency: 'usd', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-M18W' } } }
+    });
+    const ts = Math.floor(now().getTime() / 1000);
+    const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${eventBody}`).digest('hex');
+    const { result, logText } = await captureConsole(() =>
+      handleStripeWebhook(new Request('https://fake.local/sw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` },
+        body: eventBody
+      }), {
+        env, now,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/rest/v1/ovr_payment_events')) return new Response(JSON.stringify([]), { status: 200 });
+          return new Response(JSON.stringify({ message: `${MARKER_DB} ${MARKER_EMAIL}` }), { status: 500 });
+        }
+      })
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'stripe-webhook response');
+    assertNoMarkers(logText, 'stripe-webhook logs');
+  }
+
+  // Auto-refund error leak check
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [
+          {
+            id: 'dep-m18-auto',
+            deposit_ref: 'OVR-DEP-M18',
+            property_id: '603326',
+            guest_name: MARKER_NAME,
+            guest_email: MARKER_EMAIL,
+            deposit_amount_cents: 10000,
+            deposit_status: 'collected',
+            deposit_payment_intent_id: 'pi_m18_auto',
+            auto_refund_at: '2026-12-01T00:00:00Z'
+          }
+        ]
+      }
+    });
+    const { result, logText } = await captureConsole(() =>
+      handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer fake-cron-secret', 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      }), {
+        env, now,
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+          if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+            return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+          }
+          if (u.includes('/v1/refunds') && init?.method === 'POST') {
+            return new Response(JSON.stringify({ error: { message: `${MARKER_STRIPE} ${MARKER_EMAIL}` } }), { status: 500 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+      })
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'auto-refund-deposits response');
+    assertNoMarkers(logText, 'auto-refund-deposits logs');
+    assertNoMarkers(JSON.stringify(db.tables.ovr_security_deposits[0].auto_refund_error || ''), 'auto_refund_error');
+  }
+
+  // Manual refund error leak check
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [
+          {
+            id: 'dep-m18-man',
+            deposit_ref: 'OVR-DEP-M18-MAN',
+            property_id: '603326',
+            guest_name: MARKER_NAME,
+            guest_email: MARKER_EMAIL,
+            deposit_amount_cents: 10000,
+            deposit_status: 'collected',
+            deposit_payment_intent_id: 'pi_m18_man',
+            claim_hold: true
+          }
+        ]
+      }
+    });
+    const { result, logText } = await captureConsole(() =>
+      handleRefundSecurityDeposit(new Request('https://fake.local/ref', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer fake-admin-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ depositId: 'dep-m18-man', action: 'partial_refund', refundAmountCents: 3000 })
+      }), {
+        env, now,
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+          if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+            return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+          }
+          if (u.includes('/v1/refunds') && init?.method === 'POST') {
+            return new Response(JSON.stringify({ error: { message: `${MARKER_STRIPE} ${MARKER_EMAIL}` } }), { status: 400 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+      })
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'refund-security-deposit response');
+    assertNoMarkers(logText, 'refund-security-deposit logs');
+  }
+
+  // stay-quote error leak check
+  {
+    const { handleStayQuote } = await import('../supabase/functions/stay-quote/index.ts');
+    const { result, logText } = await captureConsole(() =>
+      handleStayQuote(
+        new Request('https://fake.local/stay-quote?propertyId=603326&arrival=2027-02-01&departure=2027-02-04&guests=2'),
+        {
+          env, now,
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.includes('/v2/quote/') || u.includes('/v2/availability/')) {
+              return new Response(`${MARKER_LODGIFY} ${MARKER_EMAIL}`, { status: 503 });
+            }
+            return new Response(JSON.stringify([]), { status: 200 });
+          }
+        }
+      )
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'stay-quote response');
+    assertNoMarkers(logText, 'stay-quote logs');
+  }
+
+  // paypal-capture-order error leak check
+  {
+    const { result, logText } = await captureConsole(() =>
+      handlePaypalCaptureOrder(new Request('https://fake.local/pp-cap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: 'PP-M18-ORD',
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2027-02-01',
+          departure: '2027-02-04',
+          guests: 2,
+          guestName: MARKER_NAME,
+          guestEmail: MARKER_EMAIL,
+          guestPhone: MARKER_PHONE
+        })
+      }), {
+        env, now,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/rest/v1/')) return new Response(JSON.stringify({ message: `${MARKER_DB} ${MARKER_EMAIL}` }), { status: 500 });
+          if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+          return new Response(`${MARKER_PAYPAL} ${MARKER_EMAIL}`, { status: 500 });
+        }
+      })
+    );
+    const body = await result.text();
+    assertNoMarkers(body, 'paypal-capture-order response');
+    assertNoMarkers(logText, 'paypal-capture-order logs');
+  }
+});

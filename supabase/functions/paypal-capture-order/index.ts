@@ -68,16 +68,15 @@ function jsonResponse(payload: unknown, status: number, origin: string | null): 
   });
 }
 
+import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
+
 function normalizeReferralCode(raw: unknown): string | null {
   const clean = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
   return clean.length >= 3 ? clean : null;
 }
 
 async function assertDbOk(res: Response, label: string): Promise<Response> {
-  if (!res.ok) {
-    const t = await res.text().catch(() => '');
-    throw new Error(`DB write failed [${label}] HTTP ${res.status}: ${t.slice(0, 200)}`);
-  }
+  assertDbOkSafe(res, label);
   return res;
 }
 
@@ -724,7 +723,8 @@ export async function handlePaypalCaptureOrder(
           }
         }
         if (orderStatus !== 'COMPLETED') {
-          return jsonResponse({ error: `PayPal capture failed: ${capErrText.slice(0, 200)}` }, 400, origin);
+          safeLog('error', { op: 'paypal_capture', status: capRes.status, code: 'paypal_capture_failed', id: orderId });
+          return jsonResponse(safeErrorPayload('paypal_capture_failed', 'PayPal capture failed. Please try again or contact us before paying again.'), 400, origin);
         }
       } else {
         orderData = await capRes.json().catch(() => orderData);
@@ -804,7 +804,11 @@ export async function handlePaypalCaptureOrder(
         lodgifySync: { action: 'skipped_deposit_only' }
       }, 200, origin);
     } catch (err) {
-      return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to save security deposit.' }, 500, origin);
+      const code = err instanceof SafeOperationError ? err.code : 'deposit_save_failed';
+      const status = err instanceof SafeOperationError ? err.status : 500;
+      const cid = err instanceof SafeOperationError ? err.correlationId : undefined;
+      safeLog('error', { op: 'paypal_capture_save_deposit', status, code, id: cid || orderId });
+      return jsonResponse(safeErrorPayload(code, 'Failed to save security deposit.', cid), status, origin);
     }
   }
 
@@ -919,7 +923,11 @@ export async function handlePaypalCaptureOrder(
       });
     }
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to finalize booking side effects.' }, 500, origin);
+    const code = err instanceof SafeOperationError ? err.code : 'booking_finalize_failed';
+    const status = err instanceof SafeOperationError ? err.status : 500;
+    const cid = err instanceof SafeOperationError ? err.correlationId : undefined;
+    safeLog('error', { op: 'paypal_capture_finalize', status, code, id: cid || orderId });
+    return jsonResponse(safeErrorPayload(code, 'Failed to finalize booking side effects.', cid), status, origin);
   }
 
   let lodgifySync: unknown = { action: 'skipped_no_booking_row' };

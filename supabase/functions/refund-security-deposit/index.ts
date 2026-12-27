@@ -1,3 +1,5 @@
+import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
+
 // Supabase Edge Function: refund-security-deposit
 // 1-Click Damage Claim Hold & Claim Resolution endpoint for Oilgate Vacation Rentals.
 //
@@ -726,10 +728,11 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
     body: formParams.toString()
   });
 
-  const stripeRefund = await stripeRes.json();
+  const stripeRefund = await stripeRes.json().catch(() => null);
   if (!stripeRes.ok || !stripeRefund?.id) {
+    safeLog('error', { op: 'stripe_deposit_refund', status: stripeRes.status, code: 'stripe_refund_failed', id: row.id });
     return jsonResponse(
-      { error: stripeRefund?.error?.message || 'Stripe refund execution failed.' },
+      safeErrorPayload('stripe_refund_failed', 'Stripe refund execution failed.'),
       stripeRes.status >= 400 ? stripeRes.status : 502,
       origin
     );
