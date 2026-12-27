@@ -72,7 +72,16 @@ async function assertPatchOk(res: Response, label: string): Promise<void> {
   }
 }
 
-Deno.serve(async (req: Request) => {
+export interface AutoRefundDeps {
+  fetchImpl?: typeof fetch;
+  env?: (key: string) => string | undefined;
+  now?: () => Date;
+}
+
+export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDeps = {}): Promise<Response> {
+  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
+  const fetchImpl = deps.fetchImpl || fetch;
+  const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -81,9 +90,9 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Method not allowed' }, 405, origin);
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const expectedCronSecret = Deno.env.get('OVR_CRON_SECRET') || serviceRoleKey;
+  const supabaseUrl = getEnv('SUPABASE_URL') || '';
+  const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const expectedCronSecret = getEnv('OVR_CRON_SECRET') || serviceRoleKey;
 
   if (!expectedCronSecret) {
     return jsonResponse({ error: 'Cron authorization secret is not configured on the server.' }, 503, origin);
@@ -104,8 +113,8 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Unauthorized: valid cron bearer token is required.' }, 401, origin);
   }
 
-  const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
-  const stripeMode = Deno.env.get('STRIPE_MODE') === 'live' ? 'live' : 'test';
+  const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
+  const stripeMode = getEnv('STRIPE_MODE') === 'live' ? 'live' : 'test';
   if (!stripeSecret) {
     return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
   }
@@ -133,7 +142,7 @@ Deno.serve(async (req: Request) => {
     ? Math.min(100, Math.max(1, requestedLimit))
     : 50;
 
-  const nowMs = Date.now();
+  const nowMs = now.getTime();
   const nowIso = new Date(nowMs).toISOString();
 
   const dbHeaders = {
@@ -152,7 +161,7 @@ Deno.serve(async (req: Request) => {
     `&order=auto_refund_at.asc` +
     `&limit=${limit}`;
 
-  const lookupRes = await fetch(queryUrl, { headers: dbHeaders });
+  const lookupRes = await fetchImpl(queryUrl, { headers: dbHeaders });
   if (!lookupRes.ok) {
     return jsonResponse({ error: 'Unable to query scheduled security deposits.' }, 502, origin);
   }
@@ -211,7 +220,7 @@ Deno.serve(async (req: Request) => {
 
     if (!row.deposit_payment_intent_id && !row.deposit_charge_id) {
       const missingErr = 'Deposit record is missing a Stripe PaymentIntent or Charge ID.';
-      await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
         headers: dbHeaders,
         body: JSON.stringify({
@@ -245,7 +254,7 @@ Deno.serve(async (req: Request) => {
     }
 
     try {
-      const stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
+      const stripeRes = await fetchImpl('https://api.stripe.com/v1/refunds', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${stripeSecret}`,
@@ -258,7 +267,7 @@ Deno.serve(async (req: Request) => {
       const stripeRefund = await stripeRes.json().catch(() => ({}));
       if (!stripeRes.ok || !stripeRefund?.id) {
         const stripeErr = String(stripeRefund?.error?.message || `Stripe refund failed (HTTP ${stripeRes.status}).`).slice(0, 500);
-        await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
           headers: dbHeaders,
           body: JSON.stringify({
@@ -274,7 +283,7 @@ Deno.serve(async (req: Request) => {
       const resolvedChargeId =
         typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
 
-      await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
         headers: dbHeaders,
         body: JSON.stringify({
@@ -292,7 +301,7 @@ Deno.serve(async (req: Request) => {
       }), 'ovr_security_deposits');
 
       if (row.deposit_payment_intent_id) {
-        await fetch(
+        await fetchImpl(
           `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
           {
             method: 'PATCH',
@@ -321,7 +330,7 @@ Deno.serve(async (req: Request) => {
       });
     } catch (err) {
       const errMsg = String(err instanceof Error ? err.message : err || 'Unexpected auto-refund error.').slice(0, 500);
-      await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
         headers: dbHeaders,
         body: JSON.stringify({
@@ -348,4 +357,8 @@ Deno.serve(async (req: Request) => {
     errors.length > 0 ? 500 : 200,
     origin
   );
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve((req: Request) => handleAutoRefundDeposits(req));
+}

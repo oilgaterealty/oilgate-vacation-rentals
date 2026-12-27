@@ -102,7 +102,16 @@ async function assertPatchOk(res: Response, label: string): Promise<void> {
   }
 }
 
-Deno.serve(async (req: Request) => {
+export interface RefundDepositDeps {
+  fetchImpl?: typeof fetch;
+  env?: (key: string) => string | undefined;
+  now?: () => Date;
+}
+
+export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepositDeps = {}): Promise<Response> {
+  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
+  const fetchImpl = deps.fetchImpl || fetch;
+  const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -111,11 +120,11 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Method not allowed' }, 405, origin);
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const supabaseUrl = getEnv('SUPABASE_URL') || '';
+  const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
   const expectedAdminToken =
-    Deno.env.get('OVR_ADMIN_CLAIM_TOKEN') ||
-    Deno.env.get('OVR_ADMIN_REFUND_TOKEN') ||
+    getEnv('OVR_ADMIN_CLAIM_TOKEN') ||
+    getEnv('OVR_ADMIN_REFUND_TOKEN') ||
     serviceRoleKey;
 
   if (!expectedAdminToken) {
@@ -129,8 +138,8 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Unauthorized: valid admin bearer token is required.' }, 401, origin);
   }
 
-  const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
-  const stripeMode = Deno.env.get('STRIPE_MODE') === 'live' ? 'live' : 'test';
+  const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
+  const stripeMode = getEnv('STRIPE_MODE') === 'live' ? 'live' : 'test';
   if (!stripeSecret) {
     return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
   }
@@ -173,7 +182,7 @@ Deno.serve(async (req: Request) => {
     'Content-Type': 'application/json'
   };
 
-  const lookupRes = await fetch(
+  const lookupRes = await fetchImpl(
     `${supabaseUrl}/rest/v1/ovr_security_deposits?${filterQuery}&order=created_at.desc&limit=1`,
     { headers: dbHeaders }
   );
@@ -192,7 +201,7 @@ Deno.serve(async (req: Request) => {
     .trim()
     .slice(0, 1000);
   const claimHoldBy = String(body.claimHoldBy || body.actor || 'host').trim().slice(0, 120) || 'host';
-  const nowIso = new Date().toISOString();
+  const nowIso = now.toISOString();
 
   if (action === 'refund') {
     return jsonResponse(
@@ -214,7 +223,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+    await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -227,7 +236,7 @@ Deno.serve(async (req: Request) => {
     }), 'ovr_security_deposits');
 
     if (row.deposit_payment_intent_id) {
-      await fetch(
+      await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
         {
           method: 'PATCH',
@@ -272,7 +281,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+    await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -284,7 +293,7 @@ Deno.serve(async (req: Request) => {
     }), 'ovr_security_deposits');
 
     if (row.deposit_payment_intent_id) {
-      await fetch(
+      await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
         {
           method: 'PATCH',
@@ -329,7 +338,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Damage claim notes are required when retaining a security deposit.' }, 400, origin);
     }
 
-    await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+    await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -341,7 +350,7 @@ Deno.serve(async (req: Request) => {
     }), 'ovr_security_deposits');
 
     if (row.deposit_payment_intent_id) {
-      await fetch(
+      await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
         {
           method: 'PATCH',
@@ -457,7 +466,7 @@ Deno.serve(async (req: Request) => {
   const idempotencyKey =
     customIdemp || `ovr-claim-resolve-${row.id}-${alreadyRefunded + refundAmountCents}`.slice(0, 120);
 
-  const stripeRes = await fetch('https://api.stripe.com/v1/refunds', {
+  const stripeRes = await fetchImpl('https://api.stripe.com/v1/refunds', {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${stripeSecret}`,
@@ -483,7 +492,7 @@ Deno.serve(async (req: Request) => {
   const resolvedChargeId =
     typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
 
-  await assertPatchOk(await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+  await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
     method: 'PATCH',
     headers: dbHeaders,
     body: JSON.stringify({
@@ -502,7 +511,7 @@ Deno.serve(async (req: Request) => {
   }), 'ovr_security_deposits');
 
   if (row.deposit_payment_intent_id) {
-    await fetch(
+    await fetchImpl(
       `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
       {
         method: 'PATCH',
@@ -544,4 +553,8 @@ Deno.serve(async (req: Request) => {
     idempotencyKey,
     mode: stripeMode
   }, 200, origin);
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve((req: Request) => handleRefundSecurityDeposit(req));
+}

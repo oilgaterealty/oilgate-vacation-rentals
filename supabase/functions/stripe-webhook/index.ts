@@ -64,7 +64,8 @@ async function fetchStripeBillingDetails(
   stripeSecret: string,
   paymentIntentId: string | null,
   chargeId: string | null,
-  eventObj: Record<string, unknown>
+  eventObj: Record<string, unknown>,
+  fetchImpl: typeof fetch = fetch
 ): Promise<StripeBillingDetails> {
   const out: StripeBillingDetails = { name: null, email: null, phone: null };
   const apply = (name: unknown, email: unknown, phone: unknown) => {
@@ -83,7 +84,7 @@ async function fetchStripeBillingDetails(
     const authHeaders = { 'Authorization': `Bearer ${stripeSecret}` };
     if (chargeId) {
       try {
-        const chRes = await fetch(`https://api.stripe.com/v1/charges/${encodeURIComponent(chargeId)}`, { headers: authHeaders });
+        const chRes = await fetchImpl(`https://api.stripe.com/v1/charges/${encodeURIComponent(chargeId)}`, { headers: authHeaders });
         if (chRes.ok) {
           const ch = await chRes.json().catch(() => null);
           apply(ch?.billing_details?.name, ch?.billing_details?.email, ch?.billing_details?.phone);
@@ -93,7 +94,7 @@ async function fetchStripeBillingDetails(
     }
     if (paymentIntentId && (!out.name || !out.email || !out.phone)) {
       try {
-        const piRes = await fetch(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=latest_charge&expand[]=payment_method`, { headers: authHeaders });
+        const piRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=latest_charge&expand[]=payment_method`, { headers: authHeaders });
         if (piRes.ok) {
           const pi = await piRes.json().catch(() => null);
           apply(pi?.latest_charge?.billing_details?.name, pi?.latest_charge?.billing_details?.email, pi?.latest_charge?.billing_details?.phone);
@@ -115,7 +116,8 @@ interface DepositRecord {
 async function findDepositRecord(
   supabaseUrl: string,
   dbHeaders: Record<string, string>,
-  { paymentIntentId, chargeId, refundId }: { paymentIntentId: string | null; chargeId: string | null; refundId: string | null }
+  { paymentIntentId, chargeId, refundId }: { paymentIntentId: string | null; chargeId: string | null; refundId: string | null },
+  fetchImpl: typeof fetch = fetch
 ): Promise<DepositRecord | null> {
   const filters: string[] = [];
   if (paymentIntentId) filters.push(`deposit_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}`);
@@ -125,7 +127,7 @@ async function findDepositRecord(
     filters.push(`deposit_refund_id=eq.${encodeURIComponent(refundId)}`);
   }
   for (const filter of filters) {
-    const res = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?${filter}&limit=1`, { headers: dbHeaders });
+    const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${filter}&limit=1`, { headers: dbHeaders });
     if (res.ok) {
       const rows = (await res.json().catch(() => [])) as DepositRecord[];
       if (Array.isArray(rows) && rows[0]) return rows[0];
@@ -139,14 +141,15 @@ async function commitDeferredLoyaltyAndReferral(
   dbHeaders: Record<string, string>,
   booking: Record<string, unknown>,
   meta: Record<string, unknown>,
-  guestEmail: string | null
+  guestEmail: string | null,
+  fetchImpl: typeof fetch = fetch
 ): Promise<void> {
   const bookingRef = String(booking.booking_ref || meta.booking_ref || '').trim();
   const pendingPts = Math.max(0, Math.floor(Number(meta.points_pending_deduction || 0)));
   const oilgateUserId = String(meta.oilgate_user_id || booking.oilgate_user_id || '').trim() || null;
 
   if (pendingPts > 0 && bookingRef) {
-    const existingRes = await fetch(
+    const existingRes = await fetchImpl(
       `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&reason=eq.redemption&limit=1`,
       { headers: dbHeaders }
     );
@@ -157,7 +160,7 @@ async function commitDeferredLoyaltyAndReferral(
         ? `oilgate_user_id=eq.${encodeURIComponent(oilgateUserId)}`
         : (guestEmail ? `guest_email=eq.${encodeURIComponent(guestEmail)}` : '');
       if (acctFilter) {
-        const acctRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?${acctFilter}&limit=1`, { headers: dbHeaders });
+        const acctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?${acctFilter}&limit=1`, { headers: dbHeaders });
         await assertDbOk(acctRes, 'fetch_loyalty_account');
         const accts = (await acctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
         const acct = accts[0];
@@ -166,7 +169,7 @@ async function commitDeferredLoyaltyAndReferral(
           const actualDeduct = Math.min(curBal, pendingPts);
           if (actualDeduct > 0) {
             const dollarVal = (actualDeduct / 2000).toFixed(2);
-            const ledgerRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
+            const ledgerRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
               method: 'POST',
               headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
               body: JSON.stringify({
@@ -182,7 +185,7 @@ async function commitDeferredLoyaltyAndReferral(
             await assertDbOk(ledgerRes, 'insert_loyalty_redemption_ledger');
 
             const newBal = Math.max(0, curBal - actualDeduct);
-            const patchAcctRes = await fetch(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
+            const patchAcctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
               method: 'PATCH',
               headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
               body: JSON.stringify({ points_balance: newBal, updated_at: new Date().toISOString() }),
@@ -196,14 +199,14 @@ async function commitDeferredLoyaltyAndReferral(
 
   const referralCode = String(meta.referral_code || booking.referral_code || '').trim().toUpperCase();
   if (referralCode && bookingRef) {
-    const refCheckRes = await fetch(
+    const refCheckRes = await fetchImpl(
       `${supabaseUrl}/rest/v1/ovr_referrals?booking_ref=eq.${encodeURIComponent(bookingRef)}&limit=1`,
       { headers: dbHeaders }
     );
     await assertDbOk(refCheckRes, 'check_existing_referral');
     const refRows = (await refCheckRes.json().catch(() => [])) as Array<Record<string, unknown>>;
     if (refRows.length > 0) {
-      const patchRefRes = await fetch(
+      const patchRefRes = await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_referrals?id=eq.${encodeURIComponent(String(refRows[0].id))}`,
         {
           method: 'PATCH',
@@ -213,7 +216,7 @@ async function commitDeferredLoyaltyAndReferral(
       );
       await assertDbOk(patchRefRes, 'confirm_referral_booked');
     } else {
-      const ownerAcctRes = await fetch(
+      const ownerAcctRes = await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(referralCode)}&limit=1`,
         { headers: dbHeaders }
       );
@@ -221,7 +224,7 @@ async function commitDeferredLoyaltyAndReferral(
         const owners = (await ownerAcctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
         const owner = owners[0];
         if (owner) {
-          const insRefRes = await fetch(`${supabaseUrl}/rest/v1/ovr_referrals`, {
+          const insRefRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_referrals`, {
             method: 'POST',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
             body: JSON.stringify({
@@ -241,12 +244,21 @@ async function commitDeferredLoyaltyAndReferral(
   }
 }
 
-Deno.serve(async (req: Request) => {
+export interface StripeWebhookDeps {
+  fetchImpl?: typeof fetch;
+  env?: (key: string) => string | undefined;
+  now?: () => Date;
+}
+
+export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps = {}): Promise<Response> {
+  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
+  const fetchImpl = deps.fetchImpl || fetch;
+  const now = deps.now ? deps.now() : new Date();
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
-  const webhookSecret = Deno.env.get('STRIPE_WEBHOOK_SECRET') || '';
-  const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const webhookSecret = getEnv('STRIPE_WEBHOOK_SECRET') || '';
+  const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
+  const supabaseUrl = getEnv('SUPABASE_URL') || '';
+  const serviceKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
   if (!webhookSecret || !supabaseUrl || !serviceKey) {
     console.error('[stripe-webhook] Missing required secrets');
     return new Response(JSON.stringify({ error: 'Webhook not configured' }), { status: 500 });
@@ -276,7 +288,7 @@ Deno.serve(async (req: Request) => {
 
   try {
     if (eventId) {
-      const evRes = await fetch(`${supabaseUrl}/rest/v1/ovr_payment_events?on_conflict=stripe_event_id`, {
+      const evRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_payment_events?on_conflict=stripe_event_id`, {
         method: 'POST',
         headers: { ...dbHeaders, 'Prefer': 'return=representation,resolution=ignore-duplicates' },
         body: JSON.stringify({
@@ -285,7 +297,7 @@ Deno.serve(async (req: Request) => {
           booking_ref: cleanStr(meta.booking_ref, 80),
           payment_intent_id: eventType.startsWith('payment_intent.') ? cleanStr(obj.id, 120) : cleanStr(obj.payment_intent, 120),
           payload: event,
-          processed_at: new Date().toISOString(),
+          processed_at: now.toISOString(),
         }),
       });
       await assertDbOk(evRes, 'insert_ovr_payment_events');
@@ -298,7 +310,7 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = now.toISOString();
 
     if (eventType === 'payment_intent.succeeded') {
       const piId = String(obj.id || '');
@@ -308,13 +320,13 @@ Deno.serve(async (req: Request) => {
 
       let booking: (OvrBookingRow & Record<string, unknown>) | null = null;
       if (piId) {
-        const bRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}&limit=1`, { headers: dbHeaders });
+        const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}&limit=1`, { headers: dbHeaders });
         await assertDbOk(bRes, 'lookup_booking_by_pi');
         const rows = (await bRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
         if (rows[0]) booking = rows[0];
       }
       if (!booking && bookingRefMeta) {
-        const bRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRefMeta)}&limit=1`, { headers: dbHeaders });
+        const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRefMeta)}&limit=1`, { headers: dbHeaders });
         await assertDbOk(bRes, 'lookup_booking_by_ref');
         const rows = (await bRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
         if (rows[0]) booking = rows[0];
@@ -331,7 +343,7 @@ Deno.serve(async (req: Request) => {
         }
 
         const chargeId = cleanStr(obj.latest_charge, 120);
-        const billing = await fetchStripeBillingDetails(stripeSecret, piId, chargeId, obj);
+        const billing = await fetchStripeBillingDetails(stripeSecret, piId, chargeId, obj, fetchImpl);
         const hydratedName = !isPlaceholderGuestName(booking.guest_name)
           ? normalizeGuestName(String(booking.guest_name))
           : (billing.name || normalizeGuestName(String(meta.guest_name || '')) || String(booking.guest_name || 'Guest Checkout'));
@@ -350,7 +362,7 @@ Deno.serve(async (req: Request) => {
           stripe_charge_id: chargeId || booking.stripe_charge_id || null,
           updated_at: nowIso,
         };
-        const patchBookingRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`, {
+        const patchBookingRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`, {
           method: 'PATCH',
           headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
           body: JSON.stringify(bookingPatch),
@@ -368,22 +380,22 @@ Deno.serve(async (req: Request) => {
         const depFilter = booking.booking_ref
           ? `booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`
           : `deposit_payment_intent_id=eq.${encodeURIComponent(piId)}`;
-        const patchDepRes = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?${depFilter}`, {
+        const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${depFilter}`, {
           method: 'PATCH',
           headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
           body: JSON.stringify(depPatch),
         });
         await assertDbOk(patchDepRes, 'patch_ovr_security_deposits_hydrate');
 
-        await commitDeferredLoyaltyAndReferral(supabaseUrl, dbHeaders, booking, meta, hydratedEmail || null);
+        await commitDeferredLoyaltyAndReferral(supabaseUrl, dbHeaders, booking, meta, hydratedEmail || null, fetchImpl);
 
         const mergedBooking = { ...booking, ...bookingPatch } as OvrBookingRow;
-        await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', Deno.env.get('LODGIFY_API_KEY') || '');
+        await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', getEnv('LODGIFY_API_KEY') || '', fetchImpl);
       }
     } else if (eventType === 'payment_intent.payment_failed') {
       const piId = String(obj.id || '');
       if (piId) {
-        const failRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
+        const failRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
           method: 'PATCH',
           headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
           body: JSON.stringify({ payment_status: 'failed', updated_at: nowIso }),
@@ -395,7 +407,7 @@ Deno.serve(async (req: Request) => {
       const refundId = isRefundObj ? cleanStr(obj.id, 120) : null;
       const chargeId = isRefundObj ? cleanStr(obj.charge, 120) : cleanStr(obj.id, 120);
       const piId = cleanStr(obj.payment_intent, 120);
-      const dep = await findDepositRecord(supabaseUrl, dbHeaders, { paymentIntentId: piId, chargeId, refundId });
+      const dep = await findDepositRecord(supabaseUrl, dbHeaders, { paymentIntentId: piId, chargeId, refundId }, fetchImpl);
       if (dep) {
         const refundedCents = isRefundObj
           ? (String(obj.status || '') === 'succeeded' ? Number(obj.amount || dep.refunded_amount_cents || 0) : Number(dep.refunded_amount_cents || 0))
@@ -410,7 +422,7 @@ Deno.serve(async (req: Request) => {
         if (fullRefund) patchBody.deposit_released_at = nowIso;
         if (refundId) patchBody.stripe_refund_id = refundId;
 
-        const patchDepRes = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(dep.id))}`, {
+        const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(dep.id))}`, {
           method: 'PATCH',
           headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
           body: JSON.stringify(patchBody),
@@ -420,7 +432,7 @@ Deno.serve(async (req: Request) => {
         if (piId) {
           const bkPatch: Record<string, unknown> = { deposit_status: newStatus, updated_at: nowIso };
           if (fullRefund) bkPatch.deposit_released_at = nowIso;
-          const patchBkRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
+          const patchBkRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
             method: 'PATCH',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
             body: JSON.stringify(bkPatch),
@@ -441,4 +453,8 @@ Deno.serve(async (req: Request) => {
       headers: { 'Content-Type': 'application/json' },
     });
   }
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve((req: Request) => handleStripeWebhook(req));
+}
