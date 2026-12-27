@@ -13,7 +13,21 @@ import {
   DEFAULT_TAX_RATE,
   resolveNightlyRateCents,
   parseCheckoutUrlMode,
+  getAkronTodayIso as clientGetAkronTodayIso,
+  isPastAkronDate as clientIsPastAkronDate,
+  normalizeServerStayQuote,
 } from '../payments/payments-core.js';
+import {
+  getAkronTodayIso,
+  isPastAkronDate,
+  addDaysIso,
+  enumerateNightDates,
+  calculateLodgifyStayTotals,
+  fetchLodgifyStayQuote,
+} from '../supabase/functions/_shared/lodgify.ts';
+import { handleGetStayQuote } from '../supabase/functions/get-stay-quote/index.ts';
+import { handleCreatePaymentIntent } from '../supabase/functions/create-payment-intent/index.ts';
+import { handlePayPalCaptureOrder } from '../supabase/functions/paypal-capture-order/index.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -871,6 +885,7 @@ function buildFakePaymentsConfig(origin) {
     },
     lodgifyFallback: true,
     diditSessionEndpoint: '',
+    stayQuoteEndpoint: `${origin}/api/get-stay-quote`,
   };
 }
 
@@ -985,6 +1000,88 @@ function startLocalServer() {
             'Cache-Control': 'no-store',
           });
           res.end(body);
+          return;
+        }
+
+        if (pathname === '/api/get-stay-quote') {
+          const handleQuoteParams = (params) => {
+            const propertyId = String(params.propertyId || '');
+            const arrival = String(params.arrival || '');
+            const departure = String(params.departure || '');
+            const guests = Number(params.guests || 2);
+            const mode = String(params.checkoutMode || params.mode || 'stay_with_deposit');
+            const q = calculateStayQuote({
+              propertyId,
+              arrival,
+              departure,
+              guests,
+              pricesData: FAKE_PRICES_DATA,
+              includeDeposit: mode !== 'stay_only',
+              rejectPastDates: true,
+            });
+            if (!q.ok) {
+              res.writeHead(400, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+              });
+              res.end(JSON.stringify({ ok: false, error: q.error, code: q.code || 'invalid_quote' }));
+              return;
+            }
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+            });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                source: 'lodgify_live',
+                checkoutMode: mode,
+                propertyId: q.propertyId,
+                propertyName: q.propertyName,
+                arrival: q.arrival,
+                departure: q.departure,
+                nights: q.nights,
+                guests: q.guests,
+                currency: 'usd',
+                nightlyRateCents: q.nightlyRateCents,
+                undiscountedSubtotalCents: q.lodgingSubtotalCents,
+                discountPercent: 0,
+                discountCents: 0,
+                lodgingSubtotalCents: q.lodgingSubtotalCents,
+                cleaningFeeCents: 0,
+                taxRate: q.taxRate,
+                estimatedTaxCents: q.estimatedTaxCents,
+                stayTotalCents: q.stayTotalCents,
+                depositAmountCents: q.depositAmountCents,
+                depositRule: q.depositRule,
+                totalCents: q.totalCents,
+              })
+            );
+          };
+
+          if (req.method === 'POST') {
+            let rawBody = '';
+            req.on('data', (chunk) => {
+              rawBody += chunk;
+            });
+            req.on('end', () => {
+              let parsed = {};
+              try {
+                parsed = rawBody ? JSON.parse(rawBody) : {};
+              } catch {
+                parsed = {};
+              }
+              handleQuoteParams(parsed);
+            });
+            return;
+          }
+          handleQuoteParams({
+            propertyId: reqUrl.searchParams.get('propertyId') || '',
+            arrival: reqUrl.searchParams.get('arrival') || '',
+            departure: reqUrl.searchParams.get('departure') || '',
+            guests: reqUrl.searchParams.get('guests') || 2,
+            mode: reqUrl.searchParams.get('mode') || 'stay_with_deposit',
+          });
           return;
         }
 
@@ -1983,15 +2080,23 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
           { departure: depMonthly, expectedDeposit: '$1,000.00' },
         ];
         for (const tier of tiers) {
-          const tierState = await page.evaluate(`(() => {
+          await page.evaluate(`(() => {
             const dep = document.querySelector('#up-departure');
             dep.value = ${JSON.stringify(tier.departure)};
             dep.dispatchEvent(new Event('change', { bubbles: true }));
-            return {
-              deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
-              total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
-            };
           })()`);
+          await page.waitForCondition(
+            `(() => {
+              const depTxt = (document.querySelector('[data-up-deposit]')?.textContent || '').trim();
+              const totTxt = (document.querySelector('[data-up-total]')?.textContent || '').trim();
+              return depTxt === ${JSON.stringify(tier.expectedDeposit)} && /^\\$[\\d,]+\\.\\d{2}$/.test(totTxt);
+            })()`,
+            { description: `server quote hydration for departure ${tier.departure} (${tier.expectedDeposit})` }
+          );
+          const tierState = await page.evaluate(`(() => ({
+            deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
+            total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
+          }))()`);
           const expected = calculateStayQuote({
             propertyId: '603326',
             arrival,
@@ -3216,56 +3321,211 @@ test('10. v5.js preserves baked placeholders when a property OTA quote is null/i
   assert.equal(priceEls[11].textContent, '$131', 'data-prop="all" booking must hydrate from data.averages');
 });
 
-describe('Offline checkout defect diagnostics & owner patch contract', () => {
+describe('Server Lodgify exact-date quotes & checkout payment safety regressions', () => {
   const UNIVERSAL_PAYMENTS_SRC = fs.readFileSync(
     path.join(ROOT, 'payments/universal-payments.js'),
     'utf8'
   );
-  const UNIVERSAL_PAYMENTS_LINES = UNIVERSAL_PAYMENTS_SRC.split(/\r?\n/);
-  const PRICES_JSON_RAW = fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8');
-  const PRICES_JSON = JSON.parse(PRICES_JSON_RAW);
+  const PAYMENTS_CONFIG = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8')
+  );
   const DIRECT_INDEX_HTML = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
   const DIRECT_INDEX_LINES = DIRECT_INDEX_HTML.split(/\r?\n/);
 
-  test('1. renderStaySummaryBlock (L782-L801) throws ReferenceError on undefined model.guestName and crashes renderDiditCard (L838, L849, L862)', () => {
-    // Verify exact source defect locations in payments/universal-payments.js
+  const TEST_ENV = {
+    LODGIFY_API_KEY: 'test-lodgify-key',
+    STRIPE_SECRET_KEY: 'sk_test_1234567890abcdef',
+    PAYPAL_CLIENT_ID: 'test-paypal-client-id',
+    PAYPAL_CLIENT_SECRET: 'test-paypal-secret',
+    PAYPAL_MODE: 'sandbox',
+    SUPABASE_URL: 'https://test.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key',
+  };
+
+  function buildLodgifyCalendarPayload(arrival, nightlyUsdRates) {
+    const nights = enumerateNightDates(arrival, addDaysIso(arrival, nightlyUsdRates.length));
+    return {
+      calendar_items: nights.map((date, idx) => ({
+        date,
+        is_default: false,
+        prices: [{ min_stay: 1, max_stay: 90, price_per_day: nightlyUsdRates[idx] }],
+      })),
+    };
+  }
+
+  function createMockServerFetch({
+    arrival,
+    nightlyUsdRates,
+    available = true,
+    calendarStatus = 200,
+    calendarError = null,
+    paypalOrderCurrency = 'USD',
+    paypalOrderAmountUsd = null,
+    onCapture = null,
+  }) {
+    const calls = [];
+    const calendarPayload = buildLodgifyCalendarPayload(arrival, nightlyUsdRates);
+    const mockFetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      const method = String(init.method || 'GET').toUpperCase();
+      calls.push({ url: urlStr, method, body: init.body || null });
+
+      if (urlStr.includes('api.lodgify.com/v2/availability/')) {
+        const lastNight = addDaysIso(arrival, Math.max(0, nightlyUsdRates.length - 1));
+        return new Response(
+          JSON.stringify([
+            {
+              periods: [
+                {
+                  start: arrival,
+                  end: lastNight,
+                  available: available ? 1 : 0,
+                },
+              ],
+            },
+          ]),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+      if (urlStr.includes('api.lodgify.com/v2/rates/calendar')) {
+        if (calendarError) throw calendarError;
+        if (calendarStatus !== 200) {
+          return new Response(JSON.stringify({ error: 'upstream_failure' }), {
+            status: calendarStatus,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(calendarPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('api.lodgify.com/v1/reservation/booking')) {
+        return new Response(JSON.stringify({ id: 987654 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('api.stripe.com/v1/payment_intents')) {
+        const params = new URLSearchParams(String(init.body || ''));
+        const amount = Number(params.get('amount') || 0);
+        return new Response(
+          JSON.stringify({
+            id: 'pi_test_exact_quote_123',
+            client_secret: 'pi_test_exact_quote_123_secret_abc',
+            amount,
+            currency: 'usd',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/v1/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock-pp-token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('/v2/checkout/orders/') && urlStr.endsWith('/capture')) {
+        if (typeof onCapture === 'function') onCapture();
+        const captureAmt = paypalOrderAmountUsd || '0.00';
+        return new Response(
+          JSON.stringify({
+            id: 'ORDER-TEST-1',
+            status: 'COMPLETED',
+            payer: {
+              name: { given_name: 'Alex', surname: 'Jordan' },
+              email_address: 'alex.jordan@example.com',
+            },
+            purchase_units: [
+              {
+                payments: {
+                  captures: [
+                    {
+                      id: 'CAP-TEST-1',
+                      status: 'COMPLETED',
+                      amount: { currency_code: paypalOrderCurrency, value: captureAmt },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/v2/checkout/orders/')) {
+        return new Response(
+          JSON.stringify({
+            id: 'ORDER-TEST-1',
+            status: 'APPROVED',
+            purchase_units: [
+              {
+                amount: {
+                  currency_code: paypalOrderCurrency,
+                  value: paypalOrderAmountUsd || '0.00',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('test.supabase.co/rest/v1/ovr_deposit_policy_tiers')) {
+        return new Response(
+          JSON.stringify([
+            { tier_key: 'short_1_6', min_nights: 1, max_nights: 6, amount_cents: 10000, label: '1–6 nights' },
+            { tier_key: 'medium_7_27', min_nights: 7, max_nights: 27, amount_cents: 50000, label: '7–27 nights' },
+            { tier_key: 'long_28_plus', min_nights: 28, max_nights: null, amount_cents: 100000, label: '28+ nights' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('test.supabase.co/rest/v1/ovr_bookings') && method === 'GET') {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('test.supabase.co/rest/v1/')) {
+        return new Response(JSON.stringify([{ id: 'row-test-1' }]), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch URL in test: ${method} ${urlStr}`);
+    };
+    return { mockFetch, calls };
+  }
+
+  test('1. renderStaySummaryBlock and formatStaySummaryData safely render stay.guestName without ReferenceError', () => {
     const summaryStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderStaySummaryBlock(');
     const checkinStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderCheckinGrid(');
-    assert.ok(summaryStart > -1 && checkinStart > summaryStart, 'renderStaySummaryBlock block must exist');
+    assert.ok(summaryStart > -1 && checkinStart > summaryStart, 'renderStaySummaryBlock must exist');
     const renderStaySummaryBlockSrc = UNIVERSAL_PAYMENTS_SRC.slice(summaryStart, checkinStart).trim();
 
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[790], // 1-indexed line 791
-      /\bmodel\.guestName\b/,
-      'payments/universal-payments.js:L791 currently reads undeclared model.guestName'
+    assert.equal(
+      /\bmodel\.guestName\b/.test(renderStaySummaryBlockSrc),
+      false,
+      'renderStaySummaryBlock must not reference undeclared model.guestName'
     );
     assert.match(
-      UNIVERSAL_PAYMENTS_LINES[837], // 1-indexed line 838 (verified branch)
-      /renderStaySummaryBlock\(stay,/,
-      'renderDiditCard verified branch at L838 calls renderStaySummaryBlock(stay, ...)'
-    );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[848], // 1-indexed line 849 (in_review branch)
-      /renderStaySummaryBlock\(stay,/,
-      'renderDiditCard in_review branch at L849 calls renderStaySummaryBlock(stay, ...)'
-    );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[861], // 1-indexed line 862 (pending branch)
-      /renderStaySummaryBlock\(stay,/,
-      'renderDiditCard pending branch at L862 calls renderStaySummaryBlock(stay, ...)'
+      renderStaySummaryBlockSrc,
+      /\bstay\.guestName\b/,
+      'renderStaySummaryBlock must read stay.guestName'
     );
 
-    // formatStaySummaryData (L728-L765) also omits guestName from its returned stay object
     const formatStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function formatStaySummaryData(');
     const enterStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function enterConfirmedView(');
     const formatStaySummarySrc = UNIVERSAL_PAYMENTS_SRC.slice(formatStart, enterStart);
-    assert.equal(
-      /\bguestName\b/.test(formatStaySummarySrc),
-      false,
-      'formatStaySummaryData currently omits guestName from the stay summary object'
+    assert.match(
+      formatStaySummarySrc,
+      /\bguestName\b/,
+      'formatStaySummaryData must populate guestName on the returned stay summary object'
     );
 
-    // Offline runtime reproduction of the exact ReferenceError thrown by renderStaySummaryBlock
     const escapeHtml = (value) =>
       String(value ?? '')
         .replace(/&/g, '&amp;')
@@ -3289,266 +3549,548 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
       departure: '2027-02-04',
       nights: 3,
       guests: 2,
-      totalDisplay: '$479.72',
+      totalDisplay: '$520.94',
       depositCents: 10000,
       hasDates: true,
       guestName: 'alex jordan',
     };
 
-    const buggyFn = vm.runInNewContext(
-      `(${renderStaySummaryBlockSrc})`,
-      { escapeHtml, normalizeGuestName, formatUsd }
-    );
-    assert.throws(
-      () => buggyFn(sampleStay, { showTotal: true, showStreetAddress: false }),
-      { name: 'ReferenceError', message: /model is not defined/ },
-      'Current renderStaySummaryBlock crashes with ReferenceError: model is not defined'
-    );
-
-    // Expected post-fix contract: reading stay.guestName renders cleanly for both pending & verified states
-    const patchedSrc = renderStaySummaryBlockSrc.replaceAll('model.guestName', 'stay.guestName');
-    const patchedFn = vm.runInNewContext(
-      `(${patchedSrc})`,
-      { escapeHtml, normalizeGuestName, formatUsd }
-    );
-    const pendingHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: false });
-    assert.match(pendingHtml, /<dt>Guest<\/dt><dd>Alex Jordan<\/dd>/, 'Post-fix confirmation must render normalized guest name');
-    assert.match(pendingHtml, /Oakdale \/ Unit 1/, 'Post-fix confirmation must render property name');
-    assert.match(pendingHtml, /\$479\.72/, 'Post-fix confirmation must render total paid');
+    const fn = vm.runInNewContext(`(${renderStaySummaryBlockSrc})`, {
+      escapeHtml,
+      normalizeGuestName,
+      formatUsd,
+    });
+    const pendingHtml = fn(sampleStay, { showTotal: true, showStreetAddress: false });
+    assert.match(pendingHtml, /<dt>Guest<\/dt><dd>Alex Jordan<\/dd>/, 'Pending confirmation renders normalized guest name');
+    assert.match(pendingHtml, /Oakdale \/ Unit 1/, 'Pending confirmation renders property name');
+    assert.match(pendingHtml, /\$520\.94/, 'Pending confirmation renders total paid');
     assert.equal(
       pendingHtml.includes('data-up-verified-address'),
       false,
       'Pending confirmation must not reveal street address before ID verification'
     );
 
-    const verifiedHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: true });
+    const verifiedHtml = fn(sampleStay, { showTotal: true, showStreetAddress: true });
     assert.match(
       verifiedHtml,
       /data-up-verified-address><strong>205 Oakdale Ave, Unit 1, Akron, OH 44302<\/strong>/,
-      'Verified confirmation must include property street address'
+      'Verified confirmation includes property street address'
     );
   });
 
-  test('2. Pricing math double-taxes tax-inclusive averageNightly from data/prices.json and holds stale fallback/base rates', () => {
-    // Verify data/prices.json freshness metadata (L3, L12)
-    assert.equal(PRICES_JSON.checkedAt, '2026-12-12T15:57:20.910Z', 'data/prices.json:L3 checkedAt');
-    assert.equal(PRICES_JSON.freshnessHours, 48, 'data/prices.json:L12 freshnessHours');
-    const auditRefMs = Date.parse('2026-12-27T00:00:00Z');
-    const snapshotAgeHours = (auditRefMs - Date.parse(PRICES_JSON.checkedAt)) / 3600000;
-    assert.ok(
-      snapshotAgeHours > PRICES_JSON.freshnessHours,
-      `data/prices.json is ${Math.round(snapshotAgeHours)}h old, exceeding ${PRICES_JSON.freshnessHours}h freshnessHours`
-    );
+  test('2. All 18 authoritative 2027 Lodgify stays match benchmark within 1 cent and have exact Card/PayPal/Venmo parity', async () => {
+    const AUTHORITATIVE_18_STAYS = [
+      // Unit 1 (603326)
+      { propertyId: '603326', arrival: '2027-02-01', nights: 3, rates: [125, 125, 125], expectedStayCents: 42094, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '603326', arrival: '2027-02-01', nights: 7, rates: Array(7).fill(125), expectedStayCents: 78575, expectedDiscountPct: 20, expectedDepositCents: 50000 },
+      { propertyId: '603326', arrival: '2027-02-01', nights: 30, rates: [...Array(29).fill(125), 133], expectedStayCents: 219354, expectedDiscountPct: 48, expectedDepositCents: 100000 },
+      { propertyId: '603326', arrival: '2027-06-11', nights: 1, rates: [302], expectedStayCents: 33899, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '603326', arrival: '2027-06-11', nights: 3, rates: [302, 302, 157], expectedStayCents: 85422, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '603326', arrival: '2027-06-11', nights: 7, rates: [302, 302, 157, 154, 154, 154, 153], expectedStayCents: 123565, expectedDiscountPct: 20, expectedDepositCents: 50000 },
+      // Unit 2 (603323)
+      { propertyId: '603323', arrival: '2027-02-01', nights: 3, rates: [130, 130, 130], expectedStayCents: 43777, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '603323', arrival: '2027-02-01', nights: 7, rates: Array(7).fill(130), expectedStayCents: 81718, expectedDiscountPct: 20, expectedDepositCents: 50000 },
+      { propertyId: '603323', arrival: '2027-02-01', nights: 30, rates: Array(30).fill(130), expectedStayCents: 227643, expectedDiscountPct: 48, expectedDepositCents: 100000 },
+      { propertyId: '603323', arrival: '2027-06-11', nights: 1, rates: [292], expectedStayCents: 32777, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '603323', arrival: '2027-06-11', nights: 3, rates: [292, 292, 152], expectedStayCents: 82616, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '603323', arrival: '2027-06-11', nights: 7, rates: [292, 292, 152, 149, 149, 149, 149], expectedStayCents: 119613, expectedDiscountPct: 20, expectedDepositCents: 50000 },
+      // Parkgate (728474)
+      { propertyId: '728474', arrival: '2027-02-01', nights: 3, rates: [130, 130, 130], expectedStayCents: 43777, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '728474', arrival: '2027-02-01', nights: 7, rates: Array(7).fill(130), expectedStayCents: 81718, expectedDiscountPct: 20, expectedDepositCents: 50000 },
+      { propertyId: '728474', arrival: '2027-02-01', nights: 30, rates: Array(30).fill(130), expectedStayCents: 227643, expectedDiscountPct: 48, expectedDepositCents: 100000 },
+      { propertyId: '728474', arrival: '2027-06-11', nights: 1, rates: [267], expectedStayCents: 29971, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '728474', arrival: '2027-06-11', nights: 3, rates: [267, 267, 140], expectedStayCents: 75657, expectedDiscountPct: 0, expectedDepositCents: 10000 },
+      { propertyId: '728474', arrival: '2027-06-11', nights: 7, rates: [267, 267, 140, 137, 137, 137, 137], expectedStayCents: 109735, expectedDiscountPct: 20, expectedDepositCents: 50000 },
+    ];
 
-    // Verify all three properties explicitly mark averageNightly as tax- and weekly-discount-inclusive (L52, L194, L337)
-    for (const id of ['603323', '603326', '728474']) {
-      const direct = PRICES_JSON.properties[id].channels.direct;
-      assert.match(
-        direct.method,
-        /taxes and weekly discount included/i,
-        `data/prices.json property ${id} direct.method states taxes and weekly discount are already included`
+    assert.equal(AUTHORITATIVE_18_STAYS.length, 18, 'Must test all 18 authoritative 2027 stays');
+    const fixedNow = new Date('2026-12-27T15:00:00Z');
+
+    for (const s of AUTHORITATIVE_18_STAYS) {
+      const departure = addDaysIso(s.arrival, s.nights);
+      const label = `${s.propertyId} ${s.arrival} (${s.nights}n)`;
+
+      // 1. Read-only server quote endpoint (get-stay-quote)
+      const quoteMock = createMockServerFetch({ arrival: s.arrival, nightlyUsdRates: s.rates });
+      const quoteReq = new Request(
+        `https://test.local/get-stay-quote?propertyId=${s.propertyId}&arrival=${s.arrival}&departure=${departure}&guests=2&mode=stay_with_deposit`,
+        { method: 'GET', headers: { Origin: 'https://vacationrentals.oilgaterealty.com' } }
+      );
+      const quoteRes = await handleGetStayQuote(quoteReq, {
+        fetchImpl: quoteMock.mockFetch,
+        env: TEST_ENV,
+        now: fixedNow,
+      });
+      assert.equal(quoteRes.status, 200, `${label}: get-stay-quote must return 200`);
+      const quoteJson = await quoteRes.json();
+      assert.equal(quoteJson.ok, true, `${label}: quoteJson.ok`);
+      assert.equal(quoteJson.nights, s.nights, `${label}: nights`);
+      assert.equal(quoteJson.cleaningFeeCents, 0, `${label}: $0 cleaning fee`);
+      assert.equal(quoteJson.discountPercent, s.expectedDiscountPct, `${label}: discountPercent`);
+      assert.equal(quoteJson.depositAmountCents, s.expectedDepositCents, `${label}: depositAmountCents`);
+      assert.ok(
+        Math.abs(quoteJson.stayTotalCents - s.expectedStayCents) <= 1,
+        `${label}: stayTotalCents ${quoteJson.stayTotalCents} must match benchmark ${s.expectedStayCents} within 1 cent`
+      );
+      assert.equal(
+        quoteJson.totalCents,
+        quoteJson.stayTotalCents + quoteJson.depositAmountCents,
+        `${label}: totalCents = stayTotalCents + depositAmountCents`
+      );
+
+      // Client normalization preserves server quote fields cleanly
+      const normalized = normalizeServerStayQuote(quoteJson);
+      assert.equal(normalized.ok, true);
+      assert.equal(normalized.totalCents, quoteJson.totalCents);
+      assert.equal(normalized.discountPercent, s.expectedDiscountPct);
+
+      // 2. Stripe PaymentIntent endpoint (create-payment-intent)
+      const stripeMock = createMockServerFetch({ arrival: s.arrival, nightlyUsdRates: s.rates });
+      const stripeReq = new Request('https://test.local/create-payment-intent', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://vacationrentals.oilgaterealty.com',
+        },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: s.propertyId,
+          arrival: s.arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      });
+      const stripeRes = await handleCreatePaymentIntent(stripeReq, {
+        fetchImpl: stripeMock.mockFetch,
+        env: TEST_ENV,
+        now: fixedNow,
+      });
+      assert.equal(stripeRes.status, 200, `${label}: create-payment-intent must return 200`);
+      const stripeJson = await stripeRes.json();
+      assert.equal(
+        stripeJson.quote.totalCents,
+        quoteJson.totalCents,
+        `${label}: Stripe total must exactly match get-stay-quote`
+      );
+      assert.equal(stripeJson.quote.stayTotalCents, quoteJson.stayTotalCents);
+      assert.equal(stripeJson.quote.depositAmountCents, s.expectedDepositCents);
+      assert.equal(stripeJson.quote.cleaningFeeCents, 0);
+
+      // 3. PayPal / Venmo capture endpoint (paypal-capture-order)
+      const expectedUsdStr = (quoteJson.totalCents / 100).toFixed(2);
+      const paypalMock = createMockServerFetch({
+        arrival: s.arrival,
+        nightlyUsdRates: s.rates,
+        paypalOrderCurrency: 'USD',
+        paypalOrderAmountUsd: expectedUsdStr,
+      });
+      const paypalReq = new Request('https://test.local/paypal-capture-order', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://vacationrentals.oilgaterealty.com',
+        },
+        body: JSON.stringify({
+          orderId: 'ORDER-TEST-1',
+          mode: 'stay_with_deposit',
+          fundingSource: 'venmo',
+          propertyId: s.propertyId,
+          arrival: s.arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      });
+      const paypalRes = await handlePayPalCaptureOrder(paypalReq, {
+        fetchImpl: paypalMock.mockFetch,
+        env: TEST_ENV,
+        now: fixedNow,
+      });
+      assert.equal(paypalRes.status, 200, `${label}: paypal-capture-order must return 200`);
+      const paypalJson = await paypalRes.json();
+      assert.equal(paypalJson.ok, true);
+      assert.equal(
+        paypalJson.totalCents,
+        quoteJson.totalCents,
+        `${label}: PayPal/Venmo total must exactly match Stripe and get-stay-quote`
       );
     }
-
-    // Current defect: resolveNightlyRateCents (L294-L303) reads tax-inclusive averageNightly,
-    // and calculateStayQuote (L348-L354) multiplies by DEFAULT_TAX_RATE (0.1225) a second time.
-    const u1NightlyCents = resolveNightlyRateCents('603326', PRICES_JSON);
-    assert.equal(u1NightlyCents, 11276, 'resolveNightlyRateCents uses Unit 1 averageNightly ($112.76)');
-    assert.equal(DEFAULT_TAX_RATE, 0.1225, 'DEFAULT_TAX_RATE is 12.25%');
-
-    const u1SevenNight = calculateStayQuote({
-      propertyId: '603326',
-      arrival: '2027-02-01',
-      departure: '2027-02-08',
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: false,
-    });
-    assert.equal(u1SevenNight.ok, true);
-    assert.equal(u1SevenNight.lodgingSubtotalCents, 78932, '7 * $112.76 = $789.32 (already matches sevenNightTotal $789.34)');
-    assert.equal(u1SevenNight.estimatedTaxCents, 9669, 'Current code adds $96.69 (12.25%) tax a second time');
-    assert.equal(u1SevenNight.stayTotalCents, 88601, 'Double-taxed 7-night total is $886.01 vs $789.34 sevenNightTotal');
-
-    // Expected post-fix contract: pre-tax baseRate ($125) vs tax-inclusive averageNightly ($112.76) must not be double-taxed
-    const u1Direct = PRICES_JSON.properties['603326'].channels.direct;
-    const u1SevenNightTotalCents = Math.round(u1Direct.sevenNightTotal * 100);
-    assert.equal(u1SevenNightTotalCents, 78934, 'data/prices.json:L195 Unit 1 sevenNightTotal is $789.34');
-    assert.ok(
-      u1SevenNight.stayTotalCents - u1SevenNightTotalCents > 9000,
-      'Double taxation inflates Unit 1 7-night quote by over $90'
-    );
-
-    // Stale fallback/base rates in payments/payments-core.js PROPERTIES (L109-L110, L143-L144) vs data/prices.json (L196, L339, L343)
-    assert.equal(CORE_PROPERTIES['603326'].fallbackNightlyUsd, 113.02, 'Unit 1 fallbackNightlyUsd at L109 is stale (113.02)');
-    assert.equal(u1Direct.averageNightly, 112.76, 'data/prices.json:L196 Unit 1 averageNightly is 112.76');
-    assert.notEqual(
-      CORE_PROPERTIES['603326'].fallbackNightlyUsd,
-      u1Direct.averageNightly,
-      'Unit 1 fallbackNightlyUsd drifts from data/prices.json averageNightly'
-    );
-
-    const pgDirect = PRICES_JSON.properties['728474'].channels.direct;
-    assert.equal(CORE_PROPERTIES['728474'].fallbackNightlyUsd, 117.38, 'Parkgate fallbackNightlyUsd at L143 is stale (117.38)');
-    assert.equal(pgDirect.averageNightly, 116.74, 'data/prices.json:L339 Parkgate averageNightly is 116.74');
-    assert.equal(CORE_PROPERTIES['728474'].baseNightlyUsd, 133, 'Parkgate baseNightlyUsd at L144 is stale (133)');
-    assert.equal(pgDirect.nightlyPrices[0].baseRate, 130, 'data/prices.json:L343 Parkgate baseRate is 130');
-    assert.notEqual(
-      CORE_PROPERTIES['728474'].fallbackNightlyUsd,
-      pgDirect.averageNightly,
-      'Parkgate fallbackNightlyUsd drifts from data/prices.json averageNightly'
-    );
-    assert.notEqual(
-      CORE_PROPERTIES['728474'].baseNightlyUsd,
-      pgDirect.nightlyPrices[0].baseRate,
-      'Parkgate baseNightlyUsd drifts from data/prices.json nightlyPrices[0].baseRate'
-    );
   });
 
-  test('3. Past check-in dates are accepted by calculateStayQuote/validateGuestInputs and todayIso uses UTC instead of local time', () => {
-    // Current defect: calculateStayQuote (payments-core.js:L326-L338) accepts historical check-in dates
-    const pastQuote = calculateStayQuote({
-      propertyId: '603326',
-      arrival: '2020-01-01',
-      departure: '2020-01-03',
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: true,
+  test('3. paypal-capture-order rejects currency or amount mismatch BEFORE calling /capture', async () => {
+    const fixedNow = new Date('2026-12-27T15:00:00Z');
+    const arrival = '2027-02-01';
+    const departure = '2027-02-04';
+    const rates = [125, 125, 125]; // stay $420.94 + $100 deposit = $520.94
+
+    // Case A: Non-USD currency (EUR)
+    let captureCalledEur = false;
+    const eurMock = createMockServerFetch({
+      arrival,
+      nightlyUsdRates: rates,
+      paypalOrderCurrency: 'EUR',
+      paypalOrderAmountUsd: '520.94',
+      onCapture: () => {
+        captureCalledEur = true;
+      },
     });
-    assert.equal(pastQuote.ok, true, 'Current calculateStayQuote accepts past dates 2020-01-01 -> 2020-01-03');
-    assert.equal(pastQuote.nights, 2);
-    assert.equal(pastQuote.totalCents, 35315, 'Current calculateStayQuote quotes $353.15 for a 2020 stay');
-    assert.equal(pastQuote.formatted.total, '$353.15');
+    const eurRes = await handlePayPalCaptureOrder(
+      new Request('https://test.local/paypal-capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://vacationrentals.oilgaterealty.com' },
+        body: JSON.stringify({
+          orderId: 'ORDER-EUR-1',
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: eurMock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(eurRes.status, 400, 'EUR currency must be rejected with HTTP 400');
+    const eurJson = await eurRes.json();
+    assert.equal(eurJson.code, 'currency_mismatch');
+    assert.equal(captureCalledEur, false, 'Must NEVER call /capture when currency is not USD');
 
-    // Current defect: form has novalidate (L513) and validateGuestInputs (L1247-L1255) never checks arrivalInput or past dates
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[512], // 1-indexed line 513
-      /<form class="up-form" data-up-form novalidate>/,
-      'universal-payments.js:L513 disables native browser date min validation with novalidate'
+    // Case B: Underpaid by 1 cent ($520.93 vs $520.94)
+    let captureCalledUnder = false;
+    const underMock = createMockServerFetch({
+      arrival,
+      nightlyUsdRates: rates,
+      paypalOrderCurrency: 'USD',
+      paypalOrderAmountUsd: '520.93',
+      onCapture: () => {
+        captureCalledUnder = true;
+      },
+    });
+    const underRes = await handlePayPalCaptureOrder(
+      new Request('https://test.local/paypal-capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://vacationrentals.oilgaterealty.com' },
+        body: JSON.stringify({
+          orderId: 'ORDER-UNDER-1',
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: underMock.mockFetch, env: TEST_ENV, now: fixedNow }
     );
-    const validateFnBlock = UNIVERSAL_PAYMENTS_LINES.slice(1232, 1300).join('\n');
-    assert.match(validateFnBlock, /if \(departureInput\)/, 'validateGuestInputs checks departureInput at L1247');
-    assert.equal(
-      /\barrivalInput\b/.test(validateFnBlock),
-      false,
-      'validateGuestInputs never validates arrivalInput or rejects past check-in dates'
-    );
+    assert.equal(underRes.status, 400, 'Underpaid PayPal order must be rejected with HTTP 400');
+    const underJson = await underRes.json();
+    assert.equal(underJson.code, 'amount_mismatch');
+    assert.equal(captureCalledUnder, false, 'Must NEVER call /capture when PayPal order is underpaid');
 
-    // Current defect: defaultDates() (L127-L135) uses local calendar date while todayIso (L992-L994) uses UTC
-    const defaultDatesBlock = UNIVERSAL_PAYMENTS_LINES.slice(126, 135).join('\n');
-    assert.match(
-      defaultDatesBlock,
-      /now\.getFullYear\(\),\s*now\.getMonth\(\),\s*now\.getDate\(\)/,
-      'defaultDates() at L127-L135 uses local date components'
+    // Case C: Overpaid by 1 cent ($520.95 vs $520.94)
+    let captureCalledOver = false;
+    const overMock = createMockServerFetch({
+      arrival,
+      nightlyUsdRates: rates,
+      paypalOrderCurrency: 'USD',
+      paypalOrderAmountUsd: '520.95',
+      onCapture: () => {
+        captureCalledOver = true;
+      },
+    });
+    const overRes = await handlePayPalCaptureOrder(
+      new Request('https://test.local/paypal-capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://vacationrentals.oilgaterealty.com' },
+        body: JSON.stringify({
+          orderId: 'ORDER-OVER-1',
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: overMock.mockFetch, env: TEST_ENV, now: fixedNow }
     );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[991], // 1-indexed line 992
-      /const todayIso = new Date\(\)\.toISOString\(\)\.slice\(0, 10\);/,
-      'universal-payments.js:L992 computes todayIso in UTC via toISOString()'
-    );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[992], // 1-indexed line 993
-      /if \(arrivalInput\) arrivalInput\.min = todayIso;/,
-      'universal-payments.js:L993 assigns UTC todayIso to arrivalInput.min'
-    );
+    assert.equal(overRes.status, 400, 'Overpaid PayPal order must be rejected with HTTP 400');
+    const overJson = await overRes.json();
+    assert.equal(overJson.code, 'amount_mismatch');
+    assert.equal(captureCalledOver, false, 'Must NEVER call /capture when PayPal order is overpaid');
+  });
 
-    // Deterministic proof of the 7 PM EST / 8 PM EDT timezone rollover mismatch
+  test('4. Past check-in dates are rejected in Akron local time (America/New_York) across server and client', async () => {
     // 8:30 PM EST on 2026-12-26 is 01:30 UTC on 2026-12-27
-    const akronEvening = new Date('2026-12-26T20:30:00-05:00');
-    const utcTodayIso = akronEvening.toISOString().slice(0, 10);
-    const akronLocalIso = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/New_York',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(akronEvening);
-    assert.equal(utcTodayIso, '2026-12-27', 'UTC ISO rolls over to next day after 7 PM EST');
-    assert.equal(akronLocalIso, '2026-12-26', 'Akron local date is still 2026-12-26');
-    assert.notEqual(utcTodayIso, akronLocalIso, 'UTC todayIso breaks same-day check-in after 7 PM EST / 8 PM EDT');
+    const akronEveningEst = new Date('2026-12-26T20:30:00-05:00');
+    assert.equal(akronEveningEst.toISOString().slice(0, 10), '2026-12-27');
+    assert.equal(getAkronTodayIso(akronEveningEst), '2026-12-26', 'Server Akron EST date must stay 2026-12-26');
+    assert.equal(clientGetAkronTodayIso(akronEveningEst), '2026-12-26', 'Client Akron EST date must stay 2026-12-26');
+    assert.equal(isPastAkronDate('2026-12-26', akronEveningEst), false, 'Same-day Akron EST check-in is allowed');
+    assert.equal(isPastAkronDate('2026-12-25', akronEveningEst), true, 'Yesterday in Akron EST is rejected');
+    assert.equal(clientIsPastAkronDate('2026-12-25', akronEveningEst), true);
+
+    // 9:00 PM EDT on 2026-07-15 is 01:00 UTC on 2026-07-16
+    const akronEveningEdt = new Date('2026-07-15T21:00:00-04:00');
+    assert.equal(akronEveningEdt.toISOString().slice(0, 10), '2026-07-16');
+    assert.equal(getAkronTodayIso(akronEveningEdt), '2026-07-15', 'Server Akron EDT date must stay 2026-07-15');
+    assert.equal(clientGetAkronTodayIso(akronEveningEdt), '2026-07-15', 'Client Akron EDT date must stay 2026-07-15');
+    assert.equal(isPastAkronDate('2026-07-15', akronEveningEdt), false, 'Same-day Akron EDT check-in is allowed');
+    assert.equal(isPastAkronDate('2026-07-14', akronEveningEdt), true, 'Yesterday in Akron EDT is rejected');
+
+    // Client calculateStayQuote rejects past dates when rejectPastDates: true
+    const pastClientQuote = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2026-12-25',
+      departure: '2026-12-28',
+      guests: 2,
+      includeDeposit: true,
+      todayIso: '2026-12-26',
+      rejectPastDates: true,
+    });
+    assert.equal(pastClientQuote.ok, false);
+    assert.equal(pastClientQuote.code, 'past_checkin_date');
+
+    // All three server endpoints reject yesterday (2026-12-25) with HTTP 400 past_checkin_date
+    const { mockFetch } = createMockServerFetch({ arrival: '2026-12-25', nightlyUsdRates: [125, 125] });
+
+    const quoteRes = await handleGetStayQuote(
+      new Request(
+        'https://test.local/get-stay-quote?propertyId=603326&arrival=2026-12-25&departure=2026-12-27&guests=2',
+        { method: 'GET', headers: { Origin: 'https://vacationrentals.oilgaterealty.com' } }
+      ),
+      { fetchImpl: mockFetch, env: TEST_ENV, now: akronEveningEst }
+    );
+    assert.equal(quoteRes.status, 400);
+    assert.equal((await quoteRes.json()).code, 'past_checkin_date');
+
+    const stripeRes = await handleCreatePaymentIntent(
+      new Request('https://test.local/create-payment-intent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://vacationrentals.oilgaterealty.com' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2026-12-25',
+          departure: '2026-12-27',
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: mockFetch, env: TEST_ENV, now: akronEveningEst }
+    );
+    assert.equal(stripeRes.status, 400);
+    assert.equal((await stripeRes.json()).code, 'past_checkin_date');
+
+    const paypalRes = await handlePayPalCaptureOrder(
+      new Request('https://test.local/paypal-capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://vacationrentals.oilgaterealty.com' },
+        body: JSON.stringify({
+          orderId: 'ORDER-PAST-1',
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2026-12-25',
+          departure: '2026-12-27',
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: mockFetch, env: TEST_ENV, now: akronEveningEst }
+    );
+    assert.equal(paypalRes.status, 400);
+    assert.equal((await paypalRes.json()).code, 'past_checkin_date');
+
+    // Same-day Akron check-in (2026-12-26 at 8:30 PM EST) is accepted by get-stay-quote
+    const sameDayMock = createMockServerFetch({ arrival: '2026-12-26', nightlyUsdRates: [125, 125] });
+    const sameDayRes = await handleGetStayQuote(
+      new Request(
+        'https://test.local/get-stay-quote?propertyId=603326&arrival=2026-12-26&departure=2026-12-28&guests=2',
+        { method: 'GET', headers: { Origin: 'https://vacationrentals.oilgaterealty.com' } }
+      ),
+      { fetchImpl: sameDayMock.mockFetch, env: TEST_ENV, now: akronEveningEst }
+    );
+    assert.equal(sameDayRes.status, 200, 'Same-day Akron EST check-in must be accepted');
+
+    // Verify universal-payments.js uses getAkronTodayIso() (not UTC toISOString()) and validates arrivalInput
+    assert.equal(
+      /const todayIso = new Date\(\)\.toISOString\(\)\.slice\(0, 10\)/.test(UNIVERSAL_PAYMENTS_SRC),
+      false,
+      'universal-payments.js must not compute todayIso in UTC'
+    );
+    assert.match(UNIVERSAL_PAYMENTS_SRC, /getAkronTodayIso\(/, 'universal-payments.js must use getAkronTodayIso()');
+    assert.match(UNIVERSAL_PAYMENTS_SRC, /isPastAkronDate\(/, 'universal-payments.js must use isPastAkronDate()');
   });
 
-  test('4. Invalid URL parameters are silently coerced and clearing #up-arrival retains stale total', () => {
-    // Current defect: parseCheckoutUrlMode (payments-core.js:L559-L566) silently drops impossible dates & invalid guests with no warning metadata
+  test('5. Lodgify failures/timeouts fail closed with HTTP 503 and unavailable dates fail closed with HTTP 409', async () => {
+    const fixedNow = new Date('2026-12-27T15:00:00Z');
+    const arrival = '2027-02-01';
+    const departure = '2027-02-04';
+
+    // Case A: Lodgify rates calendar returns HTTP 500 -> all 3 endpoints return 503
+    const err500Mock = createMockServerFetch({ arrival, nightlyUsdRates: [125, 125, 125], calendarStatus: 500 });
+    const q500 = await handleGetStayQuote(
+      new Request(`https://test.local/get-stay-quote?propertyId=603326&arrival=${arrival}&departure=${departure}&guests=2`),
+      { fetchImpl: err500Mock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(q500.status, 503, 'get-stay-quote must fail closed with 503 on Lodgify 500');
+
+    const s500 = await handleCreatePaymentIntent(
+      new Request('https://test.local/create-payment-intent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: err500Mock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(s500.status, 503, 'create-payment-intent must fail closed with 503 on Lodgify 500');
+
+    const p500 = await handlePayPalCaptureOrder(
+      new Request('https://test.local/paypal-capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: 'ORDER-500',
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: err500Mock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(p500.status, 503, 'paypal-capture-order must fail closed with 503 on Lodgify 500');
+
+    // Case B: Lodgify network/timeout error -> 503
+    const timeoutMock = createMockServerFetch({
+      arrival,
+      nightlyUsdRates: [125, 125, 125],
+      calendarError: new Error('Lodgify timeout'),
+    });
+    const qTimeout = await handleGetStayQuote(
+      new Request(`https://test.local/get-stay-quote?propertyId=603326&arrival=${arrival}&departure=${departure}&guests=2`),
+      { fetchImpl: timeoutMock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(qTimeout.status, 503, 'get-stay-quote must fail closed with 503 on Lodgify timeout');
+
+    // Case C: Missing LODGIFY_API_KEY -> 503
+    const qNoKey = await handleGetStayQuote(
+      new Request(`https://test.local/get-stay-quote?propertyId=603326&arrival=${arrival}&departure=${departure}&guests=2`),
+      { fetchImpl: err500Mock.mockFetch, env: { ...TEST_ENV, LODGIFY_API_KEY: '' }, now: fixedNow }
+    );
+    assert.equal(qNoKey.status, 503, 'get-stay-quote must fail closed with 503 when LODGIFY_API_KEY is missing');
+
+    // Case D: Unavailable dates -> 409 dates_unavailable across all 3 endpoints
+    const unavailMock = createMockServerFetch({ arrival, nightlyUsdRates: [125, 125, 125], available: false });
+    const qUnavail = await handleGetStayQuote(
+      new Request(`https://test.local/get-stay-quote?propertyId=603326&arrival=${arrival}&departure=${departure}&guests=2`),
+      { fetchImpl: unavailMock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(qUnavail.status, 409);
+    assert.equal((await qUnavail.json()).code, 'dates_unavailable');
+
+    const sUnavail = await handleCreatePaymentIntent(
+      new Request('https://test.local/create-payment-intent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival,
+          departure,
+          guests: 2,
+          guestName: 'Alex Jordan',
+          guestEmail: 'alex.jordan@example.com',
+          guestPhone: '3305551234',
+        }),
+      }),
+      { fetchImpl: unavailMock.mockFetch, env: TEST_ENV, now: fixedNow }
+    );
+    assert.equal(sUnavail.status, 409);
+    assert.equal((await sUnavail.json()).code, 'dates_unavailable');
+
+    // Verify payments-config.json exposes stayQuoteEndpoint and universal-payments.js uses fail-closed server quotes
+    assert.match(
+      String(PAYMENTS_CONFIG.stayQuoteEndpoint || ''),
+      /\/functions\/v1\/get-stay-quote$/,
+      'payments-config.json must configure stayQuoteEndpoint'
+    );
+    assert.match(UNIVERSAL_PAYMENTS_SRC, /const fetchServerStayQuote = async/, 'universal-payments.js must define fetchServerStayQuote');
+  });
+
+  test('6. Invalid URL params surface clear warnings and clearing #up-arrival invalidates totals', () => {
     const impossibleDate = parseCheckoutUrlMode('?checkin=2026-02-31&checkout=2026-03-05&guests=0');
-    assert.equal(impossibleDate.arrival, '', 'Impossible date 2026-02-31 is silently dropped to empty string');
-    assert.equal(impossibleDate.departure, '2026-03-05');
-    assert.equal(impossibleDate.guests, null, 'guests=0 is silently coerced to null');
-    assert.equal('warnings' in impossibleDate, false, 'parseCheckoutUrlMode returns no warnings/errors metadata');
+    assert.equal(impossibleDate.arrival, '');
+    assert.equal(impossibleDate.invalidArrival, true);
+    assert.equal(impossibleDate.guests, null);
+    assert.equal(impossibleDate.invalidGuests, true);
+    assert.ok(Array.isArray(impossibleDate.warnings) && impossibleDate.warnings.length >= 2, 'Must surface warnings for invalid arrival and guests');
 
     for (const badGuests of ['-1', '7', 'abc']) {
       const parsed = parseCheckoutUrlMode(`?guests=${badGuests}`);
-      assert.equal(parsed.guests, null, `guests=${badGuests} is silently coerced to null`);
+      assert.equal(parsed.guests, null);
+      assert.equal(parsed.invalidGuests, true);
+      assert.ok(parsed.warnings.length >= 1, `Must warn on invalid guests=${badGuests}`);
     }
 
     const reversedDates = parseCheckoutUrlMode('?checkin=2027-05-10&checkout=2027-05-05');
-    assert.equal(reversedDates.arrival, '2027-05-10');
-    assert.equal(reversedDates.departure, '2027-05-05', 'Reversed dates pass through parseCheckoutUrlMode without flagging an error');
+    assert.equal(reversedDates.invalidDateRange, true);
+    assert.ok(reversedDates.warnings.some((w) => /check-out date must be after check-in/i.test(w)));
 
-    // Verify silent fallback coercion in universal-payments.js (L310-L312, L354-L359)
-    const stateInitBlock = UNIVERSAL_PAYMENTS_LINES.slice(309, 313).join('\n');
-    assert.match(stateInitBlock, /arrival:\s*urlMode\.arrival \|\|.*fallbackDates\.arrival/);
-    assert.match(stateInitBlock, /guests:\s*Number\(urlMode\.guests \|\|.*\|\| 2\)/);
-    const coerceBlock = UNIVERSAL_PAYMENTS_LINES.slice(353, 359).join('\n');
-    assert.match(coerceBlock, /state\.guests = 2;/, 'L355 silently resets invalid guests to 2');
+    // Verify #up-arrival is required and has dedicated #up-err-arrival
     assert.match(
-      coerceBlock,
-      /if \(state\.departure <= state\.arrival\)[\s\S]*state\.departure = addDaysIso\(state\.arrival, 3\);/,
-      'L357-L359 silently overwrites reversed/same-day departure with arrival + 3 days'
+      UNIVERSAL_PAYMENTS_SRC,
+      /<input id="up-arrival" name="arrival" type="date" \$\{isDepositOnly \? '' : 'required'\}/,
+      '#up-arrival must be required for stay bookings'
     );
-
-    // Current defect: #up-arrival (L465) is not marked required and its change handler (L1837-L1853) skips clearing state.arrival
-    assert.equal(
-      /\brequired\b/.test(UNIVERSAL_PAYMENTS_LINES[464]), // 1-indexed line 465
-      false,
-      'universal-payments.js:L465 #up-arrival input omits required attribute'
-    );
-    const arrivalChangeBlock = UNIVERSAL_PAYMENTS_LINES.slice(1836, 1853).join('\n');
     assert.match(
-      arrivalChangeBlock,
-      /if \(arrivalInput\.value\)\s*\{\s*state\.arrival = arrivalInput\.value;/,
-      'L1839-L1840 only updates state.arrival when arrivalInput.value is truthy'
+      UNIVERSAL_PAYMENTS_SRC,
+      /id="up-err-arrival"/,
+      '#up-err-arrival error element must exist'
     );
 
-    // Reproduce stale $479.72 total when #up-arrival is cleared on a 3-night Unit 1 stay
-    const initialQuote = calculateStayQuote({
-      propertyId: '603326',
-      arrival: '2027-02-01',
-      departure: '2027-02-04',
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: true,
-    });
-    assert.equal(initialQuote.ok, true);
-    assert.equal(initialQuote.formatted.total, '$479.72', '3-night Unit 1 stay with deposit quotes $479.72');
-
-    // Simulating current change handler when user clears #up-arrival (value becomes '')
-    const buggyState = { arrival: '2027-02-01', departure: '2027-02-04' };
-    const clearedValue = '';
-    if (clearedValue) buggyState.arrival = clearedValue;
-    const staleQuote = calculateStayQuote({
-      propertyId: '603326',
-      arrival: buggyState.arrival,
-      departure: buggyState.departure,
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: true,
-    });
-    assert.equal(staleQuote.ok, true, 'Current handler keeps previous state.arrival and re-quotes stale total');
-    assert.equal(staleQuote.formatted.total, '$479.72', 'Stale total remains $479.72 after clearing #up-arrival');
-
-    // Expected post-fix contract: clearing #up-arrival sets state.arrival = '' and invalidates the quote
-    const postFixQuote = calculateStayQuote({
-      propertyId: '603326',
-      arrival: clearedValue,
-      departure: '2027-02-04',
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: true,
-    });
-    assert.equal(postFixQuote.ok, false, 'Post-fix cleared #up-arrival must invalidate the stay quote');
-    assert.match(postFixQuote.error, /valid check-in and check-out dates/i);
+    // Verify arrival change handler clears state.arrival when input is emptied
+    assert.match(
+      UNIVERSAL_PAYMENTS_SRC,
+      /const nextArrival = arrivalInput\.value\.trim\(\);\s*state\.arrival = nextArrival;/,
+      'arrival change handler must assign empty string to state.arrival when cleared'
+    );
+    assert.match(
+      UNIVERSAL_PAYMENTS_SRC,
+      /state\.departure = departureInput\.value\.trim\(\);/,
+      'departure change handler must handle cleared departure date'
+    );
   });
 
-  test('5. direct/index.html renders mojibake question marks (L6, L22) instead of an ellipsis', () => {
+  test('7. direct/index.html renders mojibake question marks (L6, L22) instead of an ellipsis', () => {
     const titleLine = DIRECT_INDEX_LINES[5]; // 1-indexed line 6
     const bodyLine = DIRECT_INDEX_LINES[21]; // 1-indexed line 22
 

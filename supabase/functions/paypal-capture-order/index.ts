@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture: fail-closed Lodgify availability check BEFORE capture,
 // server-side Oilgate ID JWT verification, authoritative total/deposit tier check,
 // payer hydration, dynamic sandbox/live mode, idempotent ovr_bookings insert,
@@ -6,7 +6,10 @@
 
 import {
   LODGIFY_ROOM_TYPES,
+  parseIsoDateUtc,
+  isPastAkronDate,
   checkLodgifyAvailability,
+  fetchLodgifyStayQuote,
   syncPaidBookingToLodgify,
   normalizeGuestName,
   normalizeGuestEmail,
@@ -25,13 +28,17 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
-const NIGHTLY_RATES_CENTS: Record<string, number> = {
-  '603326': 11302,
-  '603323': 11674,
-  '728474': 11738
-};
+const MAX_GUESTS = 6;
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
+
+function readEnv(key: string, envOverride?: Record<string, string | undefined>): string {
+  if (envOverride && key in envOverride) return String(envOverride[key] ?? '');
+  const denoObj = (globalThis as { Deno?: { env?: { get?: (k: string) => string | undefined } } }).Deno;
+  if (denoObj?.env?.get) return denoObj.env.get(key) || '';
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return proc?.env?.[key] || '';
+}
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -50,12 +57,15 @@ function jsonResponse(payload: unknown, status: number, origin: string | null): 
   });
 }
 
-async function verifyOilgateUser(authHeader: string | null): Promise<{ id: string; email: string } | null> {
+async function verifyOilgateUser(
+  authHeader: string | null,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ id: string; email: string } | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
   try {
-    const res = await fetch(`${OGID_SUPABASE_URL}/auth/v1/user`, {
+    const res = await fetchImpl(`${OGID_SUPABASE_URL}/auth/v1/user`, {
       headers: { 'Authorization': `Bearer ${token}`, 'apikey': OGID_ANON_KEY }
     });
     if (!res.ok) return null;
@@ -80,9 +90,14 @@ function computeAutoRefundAt(checkoutDate: string, delayHours = 48): string | nu
   return new Date(ms + delayHours * 3600000).toISOString();
 }
 
-async function getPayPalAccessToken(clientId: string, clientSecret: string, apiBase: string): Promise<string | null> {
+async function getPayPalAccessToken(
+  clientId: string,
+  clientSecret: string,
+  apiBase: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<string | null> {
   const basic = btoa(`${clientId}:${clientSecret}`);
-  const res = await fetch(`${apiBase}/v1/oauth2/token`, {
+  const res = await fetchImpl(`${apiBase}/v1/oauth2/token`, {
     method: 'POST',
     headers: { 'Authorization': `Basic ${basic}`, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: 'grant_type=client_credentials'
@@ -92,7 +107,15 @@ async function getPayPalAccessToken(clientId: string, clientSecret: string, apiB
   return data?.access_token ? String(data.access_token) : null;
 }
 
-Deno.serve(async (req: Request) => {
+export interface PayPalCaptureDeps {
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}
+
+export async function handlePayPalCaptureOrder(req: Request, deps: PayPalCaptureDeps = {}): Promise<Response> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const now = deps.now ?? new Date();
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
@@ -114,73 +137,138 @@ Deno.serve(async (req: Request) => {
   const checkoutMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
   if (!VALID_MODES.has(checkoutMode)) return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
 
-  const arrival = String(body.checkinDate || body.arrival || '').trim().slice(0, 10);
-  const departure = String(body.checkoutDate || body.departure || '').trim().slice(0, 10);
-  const startMs = Date.parse(`${arrival}T00:00:00Z`);
-  const endMs = Date.parse(`${departure}T00:00:00Z`);
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+  const arrival = String(body.checkinDate || body.arrival || '').trim();
+  const departure = String(body.checkoutDate || body.departure || '').trim();
+  const startMs = parseIsoDateUtc(arrival);
+  const endMs = parseIsoDateUtc(departure);
+  if (startMs === null || endMs === null || endMs <= startMs) {
     return jsonResponse({ error: 'Valid arrival and departure dates are required.' }, 400, origin);
+  }
+  if (checkoutMode !== 'security_deposit_only' && isPastAkronDate(arrival, now)) {
+    return jsonResponse(
+      { error: 'Check-in date cannot be in the past. Please choose today or a future date.', code: 'past_checkin_date' },
+      400,
+      origin
+    );
   }
   const nights = Math.round((endMs - startMs) / 86400000);
   if (nights < 1 || nights > 90) return jsonResponse({ error: 'Stay length must be between 1 and 90 nights.' }, 400, origin);
 
-  const guests = Math.max(1, Math.min(20, Math.round(Number(body.guests) || 2)));
+  const rawGuests = Number(body.guests ?? 2);
+  if (checkoutMode !== 'security_deposit_only' && (!Number.isInteger(rawGuests) || rawGuests < 1 || rawGuests > MAX_GUESTS)) {
+    return jsonResponse({ error: `Guest count must be between 1 and ${MAX_GUESTS}.` }, 400, origin);
+  }
+  const guests = Math.max(1, Math.min(20, Math.round(rawGuests || 2)));
   const fundingSource = String(body.fundingSource || 'paypal').toLowerCase() === 'venmo' ? 'venmo' : 'paypal';
   const lodgifyReservationId = String(body.lodgifyReservationId || '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 80) || null;
 
   // Verify Oilgate ID JWT if client passes oilgateUserId (never trust unverified client ID)
   let verifiedUserId: string | null = null;
   if (body.oilgateUserId || req.headers.get('authorization')) {
-    const ogUser = await verifyOilgateUser(req.headers.get('authorization'));
+    const ogUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
     if (ogUser) verifiedUserId = ogUser.id;
     else if (body.oilgateUserId) {
       return jsonResponse({ error: 'Unverified Oilgate ID session. Please sign in again.' }, 401, origin);
     }
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const lodgifyApiKey = Deno.env.get('LODGIFY_API_KEY') || '';
-  const paypalClientId = Deno.env.get('PAYPAL_CLIENT_ID') || '';
-  const paypalClientSecret = Deno.env.get('PAYPAL_CLIENT_SECRET') || '';
-  const paypalApiBase = Deno.env.get('PAYPAL_API_BASE') || 'https://api-m.paypal.com';
+  const supabaseUrl = readEnv('SUPABASE_URL', deps.env);
+  const serviceRoleKey = readEnv('SUPABASE_SERVICE_ROLE_KEY', deps.env);
+  const lodgifyApiKey = readEnv('LODGIFY_API_KEY', deps.env);
+  const paypalClientId = readEnv('PAYPAL_CLIENT_ID', deps.env);
+  const paypalClientSecret = readEnv('PAYPAL_CLIENT_SECRET', deps.env);
+  const paypalApiBase = readEnv('PAYPAL_API_BASE', deps.env) || 'https://api-m.paypal.com';
   const paypalMode = paypalApiBase.toLowerCase().includes('sandbox') ? 'sandbox' : 'live';
 
   if (!paypalClientId || !paypalClientSecret) return jsonResponse({ error: 'PayPal server credentials are not configured.' }, 500, origin);
   if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ error: 'Supabase configuration missing.' }, 500, origin);
 
-  // Authoritative server-side expected pricing + 3-tier deposit
-  const taxRateRaw = Number(Deno.env.get('OVR_TAX_RATE') || '0.1225');
+  // Authoritative server-side expected pricing + 3-tier deposit (fail-closed Lodgify quote)
+  const taxRateRaw = Number(readEnv('OVR_TAX_RATE', deps.env) || '0.1225');
   const taxRate = Number.isFinite(taxRateRaw) && taxRateRaw >= 0 && taxRateRaw <= 0.35 ? taxRateRaw : 0.1225;
-  const nightlyCents = NIGHTLY_RATES_CENTS[propertyId] || 0;
-  const expectedDepositCents = checkoutMode === 'stay_only' ? 0 : getTierDepositCents(nights);
-  const expectedSubtotalCents = checkoutMode === 'security_deposit_only' ? 0 : nightlyCents * nights;
-  const expectedTaxCents = checkoutMode === 'security_deposit_only' ? 0 : Math.round(expectedSubtotalCents * taxRate);
-  const expectedTotalCents = expectedSubtotalCents + expectedTaxCents + expectedDepositCents;
+  let effectiveNightlyRateCents = 0;
+  let expectedDepositCents = checkoutMode === 'stay_only' ? 0 : getTierDepositCents(nights);
+  let expectedSubtotalCents = 0;
+  let expectedTaxCents = 0;
+  let expectedTotalCents = expectedDepositCents;
 
-  // Fail-closed live Lodgify availability check BEFORE capturing payment
+  // Fail-closed live Lodgify availability + exact-date quote BEFORE touching PayPal capture
   if (checkoutMode === 'stay_with_deposit' || checkoutMode === 'stay_only') {
-    const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey);
+    const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
     if (!avail.available) {
       if (avail.degraded) {
         return jsonResponse({ error: avail.reason || 'Live calendar verification unavailable.', code: 'availability_unavailable' }, 503, origin);
       }
       return jsonResponse({ error: avail.reason || 'Selected dates are no longer available.', code: 'dates_unavailable' }, 409, origin);
     }
+
+    const liveQuote = await fetchLodgifyStayQuote({
+      propertyId,
+      arrival,
+      departure,
+      checkoutMode,
+      taxRate,
+      apiKey: lodgifyApiKey,
+      fetchImpl,
+      now
+    });
+    if (!liveQuote.ok) {
+      return jsonResponse(
+        {
+          error: liveQuote.reason || 'Live pricing is temporarily unavailable. Please try again shortly.',
+          code: liveQuote.code || 'quote_unavailable'
+        },
+        liveQuote.degraded === false ? 400 : 503,
+        origin
+      );
+    }
+
+    effectiveNightlyRateCents = liveQuote.nightlyRateCents ?? 0;
+    expectedSubtotalCents = liveQuote.lodgingSubtotalCents ?? 0;
+    expectedTaxCents = liveQuote.estimatedTaxCents ?? 0;
+    expectedDepositCents = liveQuote.depositAmountCents ?? expectedDepositCents;
+    expectedTotalCents = liveQuote.totalCents ?? (expectedSubtotalCents + expectedTaxCents + expectedDepositCents);
   }
 
-  const token = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase);
+  const token = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
   if (!token) return jsonResponse({ error: 'Failed to authenticate with PayPal API.' }, 502, origin);
 
-  const orderRes = await fetch(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+  const orderRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
     headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' }
   });
   if (!orderRes.ok) return jsonResponse({ error: 'Unable to verify PayPal order.' }, 400, origin);
   let orderData = await orderRes.json().catch(() => null);
   let orderStatus = String(orderData?.status || '').toUpperCase();
 
+  // SECURITY: Verify PayPal order currency (USD) and exact expectedTotalCents BEFORE calling /capture
+  const preCaptureAmount = orderData?.purchase_units?.[0]?.amount;
+  const preCaptureCurrency = String(preCaptureAmount?.currency_code || '').toUpperCase();
+  const preCaptureVal = Number(preCaptureAmount?.value);
+  const preCaptureCents = Number.isFinite(preCaptureVal) ? Math.round(preCaptureVal * 100) : NaN;
+
+  if (preCaptureCurrency !== 'USD') {
+    return jsonResponse(
+      {
+        error: `Unsupported PayPal currency: ${preCaptureCurrency || 'missing'}. Expected USD.`,
+        code: 'currency_mismatch'
+      },
+      400,
+      origin
+    );
+  }
+  if (!Number.isFinite(preCaptureCents) || preCaptureCents <= 0 || preCaptureCents !== expectedTotalCents) {
+    return jsonResponse(
+      {
+        error: `PayPal order amount ($${Number.isFinite(preCaptureCents) ? (preCaptureCents / 100).toFixed(2) : '0.00'}) does not match server total ($${(expectedTotalCents / 100).toFixed(2)}).`,
+        code: 'amount_mismatch'
+      },
+      400,
+      origin
+    );
+  }
+
   if (orderStatus === 'APPROVED') {
-    const capRes = await fetch(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+    const capRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'Accept': 'application/json' }
     });
@@ -202,9 +290,13 @@ Deno.serve(async (req: Request) => {
   const capturedCents = Math.round(capturedVal * 100);
 
   if (capturedCurrency !== 'USD') {
-    return jsonResponse({ error: `Unsupported PayPal currency: ${capturedCurrency || 'missing'}. Expected USD.` }, 400, origin);
+    return jsonResponse(
+      { error: `Unsupported PayPal currency: ${capturedCurrency || 'missing'}. Expected USD.`, code: 'currency_mismatch' },
+      400,
+      origin
+    );
   }
-  if (!Number.isFinite(capturedCents) || capturedCents <= 0 || capturedCents < expectedTotalCents) {
+  if (!Number.isFinite(capturedCents) || capturedCents <= 0 || capturedCents !== expectedTotalCents) {
     return jsonResponse({
       error: `PayPal captured amount ($${(capturedCents / 100).toFixed(2)}) does not match server total ($${(expectedTotalCents / 100).toFixed(2)}).`,
       code: 'amount_mismatch'
@@ -221,10 +313,10 @@ Deno.serve(async (req: Request) => {
   const guestPhone = cleanGuestPhone(body.guestPhone);
 
   const dbHeaders = { 'apikey': serviceRoleKey, 'Authorization': `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' };
-  const nowIso = new Date().toISOString();
+  const nowIso = now.toISOString();
 
   let bookingRow: OvrBookingRow | null = null;
-  const existingRes = await fetch(
+  const existingRes = await fetchImpl(
     `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,paypal_order_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
     { headers: dbHeaders }
   );
@@ -235,7 +327,7 @@ Deno.serve(async (req: Request) => {
 
   if (!bookingRow) {
     const bookingRef = String(body.bookingRef || `OVR-PP-${orderId.slice(-10).toUpperCase()}`);
-    const insertRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings`, {
+    const insertRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
       method: 'POST',
       headers: { ...dbHeaders, 'Prefer': 'return=representation' },
       body: JSON.stringify({
@@ -251,7 +343,7 @@ Deno.serve(async (req: Request) => {
         guest_name: guestName,
         guest_email: guestEmail || 'pending@example.invalid',
         guest_phone: guestPhone,
-        nightly_rate_cents: checkoutMode === 'security_deposit_only' ? 0 : nightlyCents,
+        nightly_rate_cents: checkoutMode === 'security_deposit_only' ? 0 : effectiveNightlyRateCents,
         lodging_subtotal_cents: expectedSubtotalCents,
         cleaning_fee_cents: 0,
         estimated_tax_cents: expectedTaxCents,
@@ -278,7 +370,7 @@ Deno.serve(async (req: Request) => {
     // Insert ovr_security_deposits row with auto_refund_at so PayPal/Venmo deposits auto-refund
     if (bookingRow && expectedDepositCents > 0) {
       const depRef = `OVR-DEP-${bookingRef.replace(/^OVR-/, '')}`;
-      const depIns = await fetch(`${supabaseUrl}/rest/v1/ovr_security_deposits`, {
+      const depIns = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits`, {
         method: 'POST',
         headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
         body: JSON.stringify({
@@ -310,7 +402,8 @@ Deno.serve(async (req: Request) => {
       dbHeaders,
       bookingRow,
       fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
-      lodgifyApiKey
+      lodgifyApiKey,
+      fetchImpl
     );
   }
 
@@ -324,4 +417,9 @@ Deno.serve(async (req: Request) => {
     depositAmountCents: expectedDepositCents,
     lodgifySync
   }, 200, origin);
-});
+}
+
+const denoRuntime = (globalThis as { Deno?: { serve?: (handler: (req: Request) => Promise<Response>) => void } }).Deno;
+if (typeof denoRuntime?.serve === 'function') {
+  denoRuntime.serve((req: Request) => handlePayPalCaptureOrder(req));
+}
