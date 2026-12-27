@@ -1489,7 +1489,7 @@ test('PREVIEW: local-preview.mjs serves both new site and read-only old site wit
 
     const newHtml = await (await fetch('http://127.0.0.1:4191/direct/checkout.html')).text();
     const oldHtml = await (await fetch('http://127.0.0.1:4192/direct/checkout.html')).text();
-    assert.match(newHtml, /universal-payments\.js\?v=20261226price1/);
+    assert.match(newHtml, /universal-payments\.js\?v=20261227r3/);
     assert.match(oldHtml, /universal-payments\.js\?v=20261218fix3/);
 
     for (const [prop, arr, dep, expectedTotal] of [

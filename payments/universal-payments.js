@@ -21,8 +21,9 @@ import {
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
   buildLodgifyFallbackUrl,
-  getAkronTodayIso
-} from './payments-core.js?v=20261226price1';
+  getAkronTodayIso,
+  formatStayNightsLabel
+} from './payments-core.js?v=20261227r3';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -1269,7 +1270,7 @@ export async function mountUniversalCheckout({
     }
 
     if (!isDepositOnly) {
-      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} \u00d7 ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
+      root.querySelector('[data-up-rate-label]').textContent = formatStayNightsLabel(quote);
       root.querySelector('[data-up-subtotal]').textContent = quote.formatted.roomRate || quote.formatted.lodgingSubtotal;
       const discountRowEl = root.querySelector('[data-up-discount-row]');
       const discountLabelEl = root.querySelector('[data-up-discount-label]');

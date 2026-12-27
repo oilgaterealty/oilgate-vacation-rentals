@@ -1317,3 +1317,23 @@ export async function verifyStripeWebhookSignature({
     ? { valid: true, timestamp }
     : { valid: false, reason: 'Stripe-Signature HMAC mismatch.' };
 }
+
+export function formatStayNightsLabel(quote) {
+  const nights = Number(quote?.nights || 0);
+  const noun = nights === 1 ? 'night' : 'nights';
+  const nightlyRateCents = Number(quote?.nightlyRateCents || 0);
+  const roomRateCents = Number(quote?.roomRateCents ?? quote?.lodgingSubtotalCents ?? 0);
+  if (
+    Number.isInteger(nights) &&
+    nights > 0 &&
+    Number.isInteger(nightlyRateCents) &&
+    nightlyRateCents > 0 &&
+    Number.isInteger(roomRateCents) &&
+    roomRateCents > 0 &&
+    nightlyRateCents * nights === roomRateCents
+  ) {
+    const rateStr = quote?.formatted?.nightlyRate || formatUsd(nightlyRateCents);
+    return `${rateStr} \u00d7 ${nights} ${noun}`;
+  }
+  return `${nights} ${noun}`;
+}

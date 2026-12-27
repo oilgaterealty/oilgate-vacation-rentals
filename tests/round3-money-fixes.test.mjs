@@ -2677,3 +2677,66 @@ test('Finding 15c: dates taken between PayPal create and capture refuse BEFORE c
   assert.equal(cap.status, 409);
   assert.equal(captured, 0, 'PayPal must NOT capture when dates were taken before capture');
 });
+
+// ============================================================
+// Findings 20 & 21: CSS [hidden], asset version bumps, exact nightly label
+// ============================================================
+
+test('Finding 20: [hidden] overrides .up-breakdown flex rule and asset versions are bumped consistently', async () => {
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../payments/universal-payments.css', import.meta.url), 'utf8');
+  const depCss = fs.readFileSync(new URL('../deposit.css', import.meta.url), 'utf8');
+  const checkoutHtml = fs.readFileSync(new URL('../direct/checkout.html', import.meta.url), 'utf8');
+  const depHtml = fs.readFileSync(new URL('../deposit.html', import.meta.url), 'utf8');
+  const upJs = fs.readFileSync(new URL('../payments/universal-payments.js', import.meta.url), 'utf8');
+
+  assert.match(css, /\.up-breakdown\s*>\s*div\[hidden\]\s*\{[^}]*display:\s*none/, 'breakdown hidden row must stay hidden');
+  assert.match(css, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'universal-payments.css must enforce [hidden]');
+  assert.match(depCss, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'deposit.css must enforce [hidden]');
+
+  assert.match(checkoutHtml, /universal-payments\.css\?v=20261227r3/);
+  assert.match(checkoutHtml, /universal-payments\.js\?v=20261227r3/);
+  assert.match(upJs, /payments-core\.js\?v=20261227r3/);
+  assert.match(depHtml, /deposit\.css\?v=20261227r3/);
+});
+
+test('Finding 21: formatStayNightsLabel shows rate x nights ONLY when exact, else plain N nights', async () => {
+  const { formatStayNightsLabel } = await import('../payments/payments-core.js');
+  assert.equal(typeof formatStayNightsLabel, 'function');
+
+  // Exact uniform rate: 12500 * 3 === 37500
+  assert.equal(
+    formatStayNightsLabel({
+      nights: 3,
+      nightlyRateCents: 12500,
+      roomRateCents: 37500,
+      lodgingSubtotalCents: 37500,
+      formatted: { nightlyRate: '$125.00' }
+    }),
+    '$125.00 \u00d7 3 nights'
+  );
+
+  // Single night exact
+  assert.equal(
+    formatStayNightsLabel({
+      nights: 1,
+      nightlyRateCents: 20000,
+      roomRateCents: 20000,
+      lodgingSubtotalCents: 20000,
+      formatted: { nightlyRate: '$200.00' }
+    }),
+    '$200.00 \u00d7 1 night'
+  );
+
+  // Varying nightly rates (19657 * 7 = 137599 !== 137600) -> MUST NOT show misleading multiplication
+  assert.equal(
+    formatStayNightsLabel({
+      nights: 7,
+      nightlyRateCents: 19657,
+      roomRateCents: 137600,
+      lodgingSubtotalCents: 137600,
+      formatted: { nightlyRate: '$196.57' }
+    }),
+    '7 nights'
+  );
+});
