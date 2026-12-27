@@ -434,16 +434,28 @@ test('5. Stay picker without a matching option leaves hidden input[name="stay"] 
   assert.equal(state.departureInput.value, FUTURE_U1_OUT, 'Check-out pre-fill must still work when target option is absent');
 });
 
-test('6. Property booking forms declare novalidate, enable form.noValidate, and initialize outEl.min to tomorrow', () => {
+test('6. Property booking forms declare native checkout fallback without static novalidate, enable form.noValidate at runtime, and initialize outEl.min to tomorrow', () => {
   const todayIso = localIsoOffset(0);
   const tomorrowIso = localIsoOffset(1);
 
   for (const page of PROPERTY_PAGES) {
     const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    const formTag = html.match(/<form\b[^>]*\bdata-book\b[^>]*>/i)?.[0] || '';
+    assert.ok(formTag, `${page.file} must render <form data-book>`);
     assert.match(
-      html,
-      /<form\b[^>]*\bdata-book\b[^>]*\bnovalidate\b/i,
-      `${page.file} must set novalidate on <form data-book>`
+      formTag,
+      /\baction="\/direct\/checkout\.html"/i,
+      `${page.file} must set action="/direct/checkout.html" on <form data-book>`
+    );
+    assert.match(
+      formTag,
+      /\bmethod="get"/i,
+      `${page.file} must set method="get" on <form data-book>`
+    );
+    assert.doesNotMatch(
+      formTag,
+      /\bnovalidate\b/i,
+      `${page.file} must not set static novalidate on <form data-book> so native validation works without JS`
     );
 
     const state = runV5Runtime({

@@ -902,9 +902,10 @@
         priceRoot.querySelectorAll('[data-price-val]').forEach(el => {
           const propId = el.getAttribute('data-prop');
           const ch = el.getAttribute('data-channel');
-          const unitVal = propId && propId !== 'all' ? data.properties?.[propId]?.channels?.[ch]?.averageNightly : null;
-          const avgVal = data.averages?.[ch]?.averageNightly;
-          const formatted = fmt(unitVal) || fmt(avgVal);
+          const isPropertyScoped = Boolean(propId && propId !== 'all');
+          const unitVal = isPropertyScoped ? data.properties?.[propId]?.channels?.[ch]?.averageNightly : null;
+          const avgVal = propId === 'all' ? data.averages?.[ch]?.averageNightly : null;
+          const formatted = isPropertyScoped ? fmt(unitVal) : fmt(avgVal);
           if (formatted) el.textContent = formatted;
         });
       })
