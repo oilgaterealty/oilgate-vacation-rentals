@@ -1,21 +1,41 @@
-# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 3)
+# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 4)
+
+> **Status:** Rollback runbook only. Do **not** run any rollback, deploy, or push command until LaVante gives his explicit yes.
 
 No database schema migrations were applied, so no destructive SQL rollback is needed.
 
 **CRITICAL:** Do **NOT** roll back `stripe-webhook`, `refund-security-deposit`, or `auto-refund-deposits` while payments or refunds started under the new release are still in flight. Follow the exact order below.
 
-## Step 1 — Roll back the static site FIRST
+## Live Baseline & Account Check
 
-Deploy the previous static baseline (`3bf5f15`) staged through an allow-list directory (do **not** publish `.md`, dotfiles, `supabase/`, or `tests/`).
+- **Static site host:** **Cloudflare Pages** project **`oilgate-vacation-rentals`** in the **Oilgate Realty** Cloudflare account (`d89433a4f23085ae180ad50e3ad20812`, `oilgaterealty@gmail.com`'s Account).
+  - **WARNING — WRONG ACCOUNT ON THIS PC:** The `wrangler` CLI currently signed in on this PC belongs to **Oilgate AI** (`4c883fbcb3e3d13215ee4bd3c777e91e`). Run `wrangler whoami` FIRST and **STOP** if it does not show `d89433a4f23085ae180ad50e3ad20812`.
+- **Previous live deployment to roll back to:** Cloudflare Pages deployment **`6e39db20`** (commit **`3bf5f15`**).
+- **Supabase project:** `Oilgate Realty` (`ylvgptemlfdjcnjmhgta`).
+- **Saved backup of all 8 old functions:** `C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226`
 
-```bash
-git worktree add ../ovr-rollback-3bf5f15 3bf5f15
-# Copy only allow-listed public files from ../ovr-rollback-3bf5f15 and publish to your static host.
+## Step 1 — Roll back the Cloudflare Pages static site FIRST
+
+```powershell
+# 1. MANDATORY account check — STOP immediately if account ID is not d89433a4f23085ae180ad50e3ad20812
+wrangler whoami
+# If wrangler shows Oilgate AI (4c883fbcb3e3d13215ee4bd3c777e91e), STOP and switch to Oilgate Realty first!
+
+# 2. List deployments to copy the full UUID starting with 6e39db20
+$env:CLOUDFLARE_ACCOUNT_ID = "d89433a4f23085ae180ad50e3ad20812"
+wrangler pages deployment list --project-name oilgate-vacation-rentals
+
+# 3. Roll back to 6e39db20 (commit 3bf5f15) via Cloudflare Dashboard:
+#    Workers & Pages -> oilgate-vacation-rentals -> Deployments -> 6e39db20... -> Rollback to this deployment
+#    Or re-upload an allow-list staged copy of 3bf5f15 via stage-site.mjs:
+#    git worktree add ../ovr-rollback-3bf5f15 3bf5f15
+#    node release-notes/stage-site.mjs --out ../ovr-rollback-staged   (from ../ovr-rollback-3bf5f15)
+#    wrangler pages deploy ../ovr-rollback-staged --project-name oilgate-vacation-rentals --branch main
 ```
 
 What happens immediately after rolling back the static site while the **new** Edge Functions are still live:
 - Old `3bf5f15` card checkout omits `expectedTotalCents` -> new `create-payment-intent` refuses safely with HTTP `409` (`page_outdated`, `"Please refresh"`), taking zero money.
-- Old `3bf5f15` PayPal checkout creates client-side orders without `op:paypal` -> new `paypal-capture-order` refuses safely with HTTP `409`, capturing zero money.
+- Old `3bf5f15` PayPal checkout creates client-side orders without `op:paypal` -> new `paypal-capture-order` refuses safely with HTTP `409`/`400`, capturing zero money.
 
 ## Step 2 — Check for payments made just before the undo (read-only SQL)
 
@@ -30,7 +50,7 @@ WHERE payment_status IN ('pending_payment', 'processing')
    OR (payment_status = 'paid' AND COALESCE(lodgify_sync_status, '') <> 'synced')
 ORDER BY updated_at DESC;
 
--- 2. Open/in-progress operation journal rows (Lodgify, PayPal, points, refunds, locks)
+-- 2. Open/in-progress operation journal rows (Lodgify, PayPal, points, refunds, locks, reviews)
 SELECT stripe_event_id, event_type, payment_intent_id, charge_id, refund_id,
        payload_summary, received_at
 FROM public.ovr_payment_events
@@ -43,11 +63,15 @@ WHERE stripe_event_id LIKE 'op:%'
     'op_paypal:pending',
     'op_paypal:processing',
     'op_points:reserved',
+    'op_points:needs_review',
     'op_deposit_refund:creating',
     'op_deposit_refund:pending',
+    'op_deposit_refund:needs_review',
+    'op_deposit_review:needs_review',
     'op_deposit_lock:refunding',
     'op_deposit_lock:auto_refund',
-    'op_deposit_lock:claim_hold'
+    'op_deposit_lock:claim_hold',
+    'op_deposit_lock:webhook'
   )
 ORDER BY received_at DESC;
 ```
@@ -55,29 +79,46 @@ ORDER BY received_at DESC;
 ## Step 3 — Settle every in-flight payment BEFORE downgrading backend functions
 
 1. **`op_lodgify:creating` / `op_lodgify:created` / `op_lodgify:needs_review`**:
-   - Look up the `booking_ref` in Lodgify manually first.
-   - If the reservation already exists in Lodgify, confirm its status and update `lodgify_booking_id` and `lodgify_sync_status = 'synced'` in `ovr_bookings` — never create a duplicate booking.
-   - If `reason_code = 'lodgify_dates_unavailable'`, the guest has already paid; contact the guest to rebook or refund via Stripe/PayPal.
+   - Look up `booking_ref` in Lodgify manually first. If present, confirm it and set `lodgify_booking_id` and `lodgify_sync_status = 'synced'` — never create a duplicate booking.
 2. **`op_paypal:pending` / `op_paypal:processing`**:
-   - Check the `order_id` in PayPal Dashboard. If captured/`COMPLETED`, let the **new** `paypal-capture-order` finish processing it before downgrading. If abandoned/void, cancel nothing manually and let it expire.
-3. **`op_points:reserved`**:
-   - Wait for `stripe-webhook` (`payment_intent.succeeded`, `payment_intent.payment_failed`, or `payment_intent.canceled`) to finalize or release the reserved points. Do **not** manually adjust `points_balance` while the Stripe PI is still open.
-4. **`op_deposit_refund:creating` / `op_deposit_refund:pending` / `op_deposit_lock:*`**:
-   - Check the refund status in Stripe or PayPal Dashboard using the saved `idempotency_key` / `refund_id`. Wait until the refund settles (`succeeded`/`COMPLETED`) or definitively fails (`failed`/`FAILED`) before downgrading `refund-security-deposit` or `auto-refund-deposits`.
+   - Check the `order_id` in PayPal Dashboard (or let the **new** `auto-refund-deposits` sweep re-check it). If captured/`COMPLETED`, let the **new** `paypal-capture-order` finish processing it before downgrading.
+3. **`op_points:reserved` / `op_points:needs_review`**:
+   - Wait for `stripe-webhook` (`payment_intent.succeeded` or `payment_intent.canceled`) to finalize or release reserved points. Do **not** adjust `points_balance` while a Stripe PI is still open.
+4. **`op_deposit_refund:creating` / `pending` / `needs_review` / `op_deposit_review:needs_review` / `op_deposit_lock:*`**:
+   - Verify the refund status in Stripe or PayPal Dashboard using `idempotency_key` / `refund_id`. Resolve or settle every row before downgrading refund functions.
 
-## Step 4 — Roll back Edge Functions ONLY after Step 2 returns zero unresolved rows
+## Step 4 — Put the 8 old functions back from backup ONLY after Step 2 is clear
 
-Once zero paid bookings are unsynced and zero `op:*` rows are stuck in flight:
+**Keep stripe-webhook, refund-security-deposit, and auto-refund-deposits on the new version** unless you have confirmed zero active `op:deposit-*`, `op:points:*`, or `op:paypal:*` rows remain.
 
-```bash
-# Deploy checkout creation functions back to 3bf5f15 only if returning to full 3bf5f15
-supabase functions deploy create-payment-intent --no-verify-jwt
-supabase functions deploy paypal-capture-order --no-verify-jwt
+Exact commands to restore the **8 old functions** from `C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226` (keep `--no-verify-jwt` on each):
 
-# Keep stripe-webhook, refund-security-deposit, and auto-refund-deposits on the new version
-# unless you have confirmed zero active op:deposit-* or op:points:* rows remain.
+```powershell
+cd C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226
+
+# Checkout creation / capture functions (only after Step 1 site rollback)
+supabase functions deploy create-payment-intent --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+supabase functions deploy paypal-capture-order --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+
+# Webhook & refund functions (ONLY after Step 2 returns zero unresolved op:* rows)
+supabase functions deploy stripe-webhook --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+supabase functions deploy auto-refund-deposits --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+supabase functions deploy refund-security-deposit --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+
+# Unchanged backup functions (only needed if accidentally overwritten)
+supabase functions deploy didit-create-session --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+supabase functions deploy didit-webhook --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+supabase functions deploy guest-account --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
 ```
 
-Notes:
-- Keep `stay-quote` and `paypal-create-order` deployed (or undeploy them only after confirming zero browser tabs still run the new `?v=20261227r3` checkout JS).
-- Do not drop or delete `op:*` rows from `ovr_payment_events` — they are safe audit history and contain zero guest PII.
+## Step 5 — What happens to the 2 NEW functions (`stay-quote`, `paypal-create-order`)
+
+- **Harmless to leave deployed:** Once the site is rolled back to `6e39db20` (`3bf5f15`), nothing calls `stay-quote` or `paypal-create-order`. Leaving them deployed keeps any open cached tab working safely.
+- **Optional removal** (only after confirming zero browser tabs still run `?v=20261227r3`):
+
+```powershell
+supabase functions delete stay-quote --project-ref ylvgptemlfdjcnjmhgta
+supabase functions delete paypal-create-order --project-ref ylvgptemlfdjcnjmhgta
+```
+
+Do not drop or delete `op:*` rows from `public.ovr_payment_events` — they are safe audit history and contain zero guest PII.

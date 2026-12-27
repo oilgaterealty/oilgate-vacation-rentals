@@ -1184,3 +1184,61 @@ test('Item 3d: 123 old pending_payment rows cause 0 provider calls & 0 alerts; d
   assert.equal(postsMany, 25);
   assert.equal(Boolean(oj1.sweep?.skippedLocked) || Boolean(oj2.sweep?.skippedLocked), true, 'overlapping run must skip sweep cleanly');
 });
+
+// ============================================================================
+// ITEM 4: RELEASE.md & UNDO.md exact Cloudflare Pages, secrets & 8-fn undo
+// ============================================================================
+
+test('Item 4: RELEASE.md and UNDO.md document Cloudflare Pages account check, secret fallbacks, 6e39db20, and 8 old functions', () => {
+  const rel = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/RELEASE.md'), 'utf8');
+  const undo = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/UNDO.md'), 'utf8');
+
+  // RELEASE.md checks
+  assert.match(rel, /Cloudflare Pages/);
+  assert.match(rel, /oilgate-vacation-rentals/);
+  assert.match(rel, /d89433a4f23085ae180ad50e3ad20812/);
+  assert.match(rel, /4c883fbcb3e3d13215ee4bd3c777e91e/);
+  assert.match(rel, /wrangler whoami/);
+  assert.match(rel, /stop/i);
+  assert.match(rel, /stage-site\.mjs/);
+  assert.match(rel, /6e39db20/);
+  assert.match(rel, /3bf5f15/);
+  for (const opt of [
+    'OVR_ORDER_SIGNING_SECRET',
+    'PAYPAL_API_BASE',
+    'OVR_AUTO_REFUND_DELAY_HOURS',
+    'OVR_ADMIN_CLAIM_TOKEN',
+    'OVR_ADMIN_REFUND_TOKEN'
+  ]) {
+    assert.ok(rel.includes(opt), `RELEASE.md must document ${opt}`);
+  }
+  assert.match(rel, /optional/i);
+  assert.match(rel, /SUPABASE_SERVICE_ROLE_KEY/);
+  assert.match(rel, /LODGIFY_API_KEY/);
+  assert.ok(!/sk_live_|sk_test_|whsec_/.test(rel), 'RELEASE.md must never include secret values');
+
+  // UNDO.md checks
+  assert.match(undo, /Cloudflare Pages/);
+  assert.match(undo, /oilgate-vacation-rentals/);
+  assert.match(undo, /d89433a4f23085ae180ad50e3ad20812/);
+  assert.match(undo, /4c883fbcb3e3d13215ee4bd3c777e91e/);
+  assert.match(undo, /6e39db20/);
+  assert.match(undo, /3bf5f15/);
+  assert.ok(undo.includes('C:\\Users\\vtae4\\Oilgate-Builds\\ovr-deployed-functions-20261226'));
+  for (const fn of [
+    'create-payment-intent',
+    'paypal-capture-order',
+    'stripe-webhook',
+    'auto-refund-deposits',
+    'refund-security-deposit',
+    'didit-create-session',
+    'didit-webhook',
+    'guest-account'
+  ]) {
+    assert.ok(undo.includes(`supabase functions deploy ${fn}`), `UNDO.md must include deploy command for old function ${fn}`);
+  }
+  assert.match(undo, /stay-quote/);
+  assert.match(undo, /paypal-create-order/);
+  assert.match(undo, /supabase functions delete stay-quote/);
+  assert.match(undo, /supabase functions delete paypal-create-order/);
+});
