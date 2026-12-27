@@ -1067,7 +1067,8 @@ test('Finding 2a: PayPal ignores colliding client bookingRef and persists pendin
     seed: {
       ovr_bookings: [{
         id: 'bk-other-user', booking_ref: 'OVR-COLLIDE-99', property_id: '603326',
-        arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2,
+        // Non-overlapping dates so Item 3a local overlap guard allows testing booking_ref collision isolation.
+        arrival: '2027-03-01', departure: '2027-03-04', nights: 3, guests: 2,
         guest_name: 'Other Guest', guest_email: 'other@example.invalid',
         nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
         payment_status: 'paid'
@@ -2554,9 +2555,18 @@ test('Finding 15a (CONCURRENT): repeated same-cart checkout with same attemptKey
     if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
     if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
       pCreateCount += 1;
-      const ord = { id: `PP15A_${pCreateCount}`, status: 'CREATED' };
+      const ord = {
+        id: `PP15A_${pCreateCount}`, status: 'CREATED',
+        purchase_units: [{ amount: { currency_code: 'USD', value: '520.94' } }]
+      };
       pOrders.set(ord.id, ord);
       return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    const ppGet = /\/v2\/checkout\/orders\/([^/?]+)$/.exec(u);
+    if (ppGet && (!init?.method || init.method === 'GET')) {
+      const ord = pOrders.get(decodeURIComponent(ppGet[1]));
+      if (ord) return new Response(JSON.stringify(ord), { status: 200 });
+      return new Response('{}', { status: 404 });
     }
     throw new Error(`Unexpected PayPal fetch: ${init?.method || 'GET'} ${u}`);
   };
