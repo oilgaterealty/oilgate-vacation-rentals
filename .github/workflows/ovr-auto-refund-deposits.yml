@@ -22,6 +22,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           OVR_CRON_SECRET: ${{ secrets.OVR_CRON_SECRET }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          INCLUDE_ALL_OPEN: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: |
           if [ -z "${SUPABASE_URL:-}" ] || [ -z "${OVR_CRON_SECRET:-}" ]; then
             echo "ERROR: SUPABASE_URL and/or OVR_CRON_SECRET secrets are not configured."
@@ -29,12 +30,19 @@ jobs:
           fi
 
           ENDPOINT="${SUPABASE_URL%/}/functions/v1/auto-refund-deposits"
-          BODY="{\"source\":\"github-actions\",\"dryRun\":${DRY_RUN}}"
+          BODY="{\"source\":\"github-actions\",\"dryRun\":${DRY_RUN},\"includeAllOpen\":${INCLUDE_ALL_OPEN}}"
 
+          set +e
           RESPONSE="$(curl --fail-with-body -sS -X POST "${ENDPOINT}" \
             -H "Authorization: Bearer ${OVR_CRON_SECRET}" \
             -H "Content-Type: application/json" \
             -d "${BODY}")"
+          CURL_EXIT=$?
+          set -e
 
           echo "Auto-refund sweep summary:"
           echo "${RESPONSE}"
+
+          if [ "${CURL_EXIT}" -ne 0 ]; then
+            exit "${CURL_EXIT}"
+          fi

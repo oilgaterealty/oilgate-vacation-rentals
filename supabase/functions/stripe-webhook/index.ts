@@ -8,9 +8,14 @@ import {
   flagDepositRefundFailedNeedsReview,
   mapStripeRefundStatus,
   mergeDepositLedger,
+  readDepositAuxOps,
   readDepositLedger,
+  reconcileDepositRefundOpsFromEntries,
+  recordDepositReviewFlag,
   releaseDepositLock,
+  resolveDepositReviewOp,
   syncLinkedBookingForDeposit,
+  trackPendingRefundOp,
   verifyStripeRefundFromProvider,
   type DepositRowLike,
   type LedgerRefundEntry
@@ -529,6 +534,55 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           await assertDbOk(patchDepRes, 'patch_standalone_deposit_collected');
         }
       }
+    } else if (eventType === 'payment_intent.processing') {
+      const piId = String(obj.id || '');
+      const bookingRefMeta = cleanStr(meta.booking_ref, 80);
+      const modeMeta = String(meta.checkout_mode || '').trim().toLowerCase();
+      const isExpectedStayCheckout = modeMeta === 'stay_with_deposit' || modeMeta === 'stay_only' || Boolean(bookingRefMeta);
+      eventPiId = cleanStr(piId, 120);
+
+      let booking: Record<string, unknown> | null = null;
+      if (piId) {
+        const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}&limit=1`, { headers: dbHeaders });
+        await assertDbOk(bRes, 'lookup_booking_processing_by_pi');
+        const rows = (await bRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (rows[0]) booking = rows[0];
+      }
+      if (!booking && bookingRefMeta) {
+        const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bookingRefMeta)}&limit=1`, { headers: dbHeaders });
+        await assertDbOk(bRes, 'lookup_booking_processing_by_ref');
+        const rows = (await bRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (rows[0]) booking = rows[0];
+      }
+
+      if (booking) {
+        // Monotonic guard: mark processing from pending_payment/failed only — NEVER lower paid/refunded/canceled.
+        const procRes = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}&payment_status=in.(pending_payment,failed)`,
+          {
+            method: 'PATCH',
+            headers: { ...dbHeaders, 'Prefer': 'return=representation' },
+            body: JSON.stringify({ payment_status: 'processing', updated_at: nowIso }),
+          }
+        );
+        await assertDbOk(procRes, 'patch_ovr_bookings_processing');
+        const patched = (await procRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (!Array.isArray(patched) || patched.length === 0) {
+          const recheckRes = await fetchImpl(
+            `${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}&select=id,payment_status&limit=1`,
+            { headers: dbHeaders }
+          );
+          await assertDbOk(recheckRes, 'recheck_booking_processing');
+          const recheckRows = (await recheckRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          const st = String(recheckRows[0]?.payment_status || '');
+          if (!recheckRows[0] || !['processing', 'paid', 'refunded', 'canceled'].includes(st)) {
+            throw new SafeOperationError('stripe_webhook_processing_state', 'booking_transition_failed', 503);
+          }
+        }
+        // Do NOT create Lodgify booking, mark deposit collected, or touch points until payment_intent.succeeded.
+      } else if (isExpectedStayCheckout) {
+        throw new SafeOperationError('stripe_webhook_missing_booking', 'missing_booking_row', 503);
+      }
     } else if (eventType === 'payment_intent.payment_failed' || eventType === 'payment_intent.canceled') {
       const piId = String(obj.id || '');
       const nextStatus = eventType === 'payment_intent.canceled' ? 'canceled' : 'failed';
@@ -605,9 +659,15 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
         try {
           const depositCap = Number(depLike.deposit_amount_cents || 0);
           const alreadyDbSettled = Math.max(0, Number(depLike.refunded_amount_cents || 0));
-          const ledgerRead = await readDepositLedger(sbCtx, depLike.id, depositCap);
+          const [ledgerRead, auxOps] = await Promise.all([
+            readDepositLedger(sbCtx, depLike.id, depositCap),
+            readDepositAuxOps(sbCtx, depLike.id)
+          ]);
           if (!ledgerRead.ok) {
             throw new SafeOperationError('deposit_refund_ledger', 'refund_ledger_unavailable', 503);
+          }
+          if (!auxOps.ok) {
+            throw new SafeOperationError('deposit_refund_ledger', 'refund_journal_unavailable', 503);
           }
           const hadPriorLedger = Object.keys(ledgerRead.ledger.refunds).length > 0;
           const knownIds = new Set<string>(Object.keys(ledgerRead.ledger.refunds));
@@ -617,16 +677,28 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           const incomingEntries: LedgerRefundEntry[] = [];
           let depositRefundId: string | null = null;
           let fallbackStandaloneSettled = 0;
+          let flaggedAmbiguous = false;
+
+          const flagAmbiguousAndPersist = async (ambId: string | null) => {
+            flaggedAmbiguous = true;
+            await recordDepositReviewFlag(sbCtx, depLike, 'ambiguous_refund_attribution', ambId, nowIso);
+            const errPatchRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(depLike.id)}`, {
+              method: 'PATCH',
+              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+              body: JSON.stringify({ auto_refund_error: 'ambiguous_refund_attribution', updated_at: nowIso }),
+            });
+            await assertDbOk(errPatchRes, 'patch_deposit_ambiguous_error');
+          };
 
           if (isRefundObj) {
             if (refundId) {
-              const attribution = classifyStripeRefundAttribution(obj, depLike, knownIds);
+              const attribution = classifyStripeRefundAttribution(obj, depLike, knownIds, auxOps.attributions);
               if (attribution === 'deposit') {
                 let rState = mapStripeRefundStatus(obj.status);
                 let refundAmt = Math.max(0, Math.round(Number(obj.amount || 0)));
                 let verifiedFromProvider = false;
                 let entryChargeId = chargeId;
-                // Re-read failed/canceled refunds directly from Stripe before reopening any settled amount.
+                // Re-read failed/canceled refunds directly from Stripe before reopening or flagging.
                 if (rState === 'failed' || rState === 'canceled' || eventType === 'refund.failed') {
                   const verified = await verifyStripeRefundFromProvider(stripeSecret, refundId, fetchImpl);
                   if (!verified.ok) {
@@ -646,21 +718,45 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
                   verifiedFromProvider
                 });
                 if (rState === 'settled') depositRefundId = refundId;
+              } else if (attribution === 'ambiguous') {
+                const rState = mapStripeRefundStatus(obj.status);
+                if (rState === 'settled' || rState === 'pending') {
+                  const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds, {
+                    manualAttributions: auxOps.attributions
+                  });
+                  if (full.ok) {
+                    for (const e of full.refunds) {
+                      incomingEntries.push(e);
+                      if (e.state === 'settled' && !depositRefundId) depositRefundId = e.id;
+                    }
+                  } else if (full.code === 'ambiguous_refund_attribution') {
+                    await flagAmbiguousAndPersist(full.ambiguousRefundId || refundId);
+                  } else {
+                    throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
+                  }
+                }
               }
             }
           } else {
             const refundsObj = obj.refunds as Record<string, unknown> | undefined;
-            const hasExpandedData = Array.isArray(refundsObj?.data);
             const hasMore = refundsObj?.has_more === true;
             const chargeAmountCents = Number(obj.amount || 0);
+            const amountRefundedCents = Number(obj.amount_refunded || 0);
+            const isChargeFullyRefunded =
+              obj.refunded === true || (chargeAmountCents > 0 && amountRefundedCents >= chargeAmountCents);
+            const hasUsableExpandedData =
+              Array.isArray(refundsObj?.data) &&
+              !hasMore &&
+              (refundsObj!.data.length > 0 || amountRefundedCents === 0);
 
-            if (hasExpandedData && !hasMore) {
+            if (hasUsableExpandedData) {
               const refundsData = refundsObj!.data as Array<Record<string, unknown>>;
+              const expandedAmbiguous: LedgerRefundEntry[] = [];
               for (const r of refundsData) {
                 const rid = cleanStr(r?.id, 120);
                 if (!rid) continue;
-                const attribution = classifyStripeRefundAttribution(r, depLike, knownIds);
-                if (attribution !== 'deposit') continue;
+                const attribution = classifyStripeRefundAttribution(r, depLike, knownIds, auxOps.attributions);
+                if (attribution === 'other') continue;
                 let st = mapStripeRefundStatus(r?.status);
                 let amt = Math.max(0, Math.round(Number(r?.amount || 0)));
                 let verifiedFromProvider = false;
@@ -673,20 +769,59 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
                   if (verified.cents !== undefined) amt = verified.cents;
                   verifiedFromProvider = true;
                 }
-                incomingEntries.push({ id: rid, cents: amt, state: st, source: 'stripe', chargeId, verifiedFromProvider });
+                const entry: LedgerRefundEntry = { id: rid, cents: amt, state: st, source: 'stripe', chargeId, verifiedFromProvider };
+                if (attribution === 'ambiguous') {
+                  if (st === 'settled' || st === 'pending') expandedAmbiguous.push(entry);
+                  continue;
+                }
+                incomingEntries.push(entry);
                 if (st === 'settled' && !depositRefundId) depositRefundId = rid;
               }
-            } else if (stripeSecret && (depLike.deposit_payment_intent_id || depLike.deposit_charge_id)) {
-              const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds);
-              if (!full.ok) {
-                throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
+              if (expandedAmbiguous.length > 0) {
+                if (isChargeFullyRefunded && expandedAmbiguous.some((e) => e.state === 'settled')) {
+                  let settledSum = incomingEntries.reduce((s, e) => s + (e.state === 'settled' ? e.cents : 0), 0);
+                  let lastAmbIdx = -1;
+                  for (const ae of expandedAmbiguous) {
+                    if (ae.state !== 'settled') continue;
+                    const amt = Math.min(ae.cents, depositCap);
+                    incomingEntries.push({ ...ae, cents: amt });
+                    settledSum += amt;
+                    lastAmbIdx = incomingEntries.length - 1;
+                    if (!depositRefundId) depositRefundId = ae.id;
+                  }
+                  if (lastAmbIdx >= 0 && settledSum < depositCap) {
+                    incomingEntries[lastAmbIdx] = { ...incomingEntries[lastAmbIdx], cents: depositCap };
+                  }
+                } else {
+                  await flagAmbiguousAndPersist(expandedAmbiguous[0].id);
+                }
               }
-              for (const e of full.refunds) {
-                incomingEntries.push(e);
-                if (e.state === 'settled' && !depositRefundId) depositRefundId = e.id;
+            } else if (stripeSecret && (depLike.deposit_payment_intent_id || depLike.deposit_charge_id)) {
+              const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds, {
+                manualAttributions: auxOps.attributions,
+                chargeFullRefunded: isChargeFullyRefunded
+              });
+              if (!full.ok) {
+                if (full.code === 'ambiguous_refund_attribution') {
+                  await flagAmbiguousAndPersist(full.ambiguousRefundId || null);
+                } else {
+                  throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
+                }
+              } else {
+                for (const e of full.refunds) {
+                  incomingEntries.push(e);
+                  if (e.state === 'settled' && !depositRefundId) depositRefundId = e.id;
+                }
               }
             } else if ((!depLike.booking_ref && !depLike.booking_id) || (chargeAmountCents > 0 && chargeAmountCents === depositCap)) {
-              fallbackStandaloneSettled = Math.min(depositCap, Math.max(0, Math.round(Number(obj.amount_refunded || 0))));
+              fallbackStandaloneSettled = Math.min(depositCap, Math.max(0, Math.round(amountRefundedCents)));
+            }
+          }
+
+          // Track pending refunds so the hourly sweep flags any refund stuck pending > 7 days.
+          for (const e of incomingEntries) {
+            if (e.state === 'pending') {
+              await trackPendingRefundOp(sbCtx, depLike, e.id, 'stripe', nowIso);
             }
           }
 
@@ -702,15 +837,20 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
             stripeSecret &&
             (depLike.deposit_payment_intent_id || depLike.deposit_charge_id)
           ) {
-            const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds);
+            const full = await fetchAllStripeDepositRefunds(stripeSecret, depLike, fetchImpl, knownIds, {
+              manualAttributions: auxOps.attributions
+            });
             if (!full.ok) {
-              throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
+              if (full.code !== 'ambiguous_refund_attribution') {
+                throw new SafeOperationError('stripe_refund_history', full.code, full.status >= 500 ? full.status : 503);
+              }
+            } else {
+              const byId = new Map<string, LedgerRefundEntry>();
+              for (const e of full.refunds) byId.set(e.id, e);
+              for (const e of incomingEntries) byId.set(e.id, e);
+              incomingEntries.length = 0;
+              for (const e of byId.values()) incomingEntries.push(e);
             }
-            const byId = new Map<string, LedgerRefundEntry>();
-            for (const e of full.refunds) byId.set(e.id, e);
-            for (const e of incomingEntries) byId.set(e.id, e);
-            incomingEntries.length = 0;
-            for (const e of byId.values()) incomingEntries.push(e);
           }
 
           let depositRefundedCents = alreadyDbSettled;
@@ -720,13 +860,19 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
             if (!merged.ok) {
               throw new SafeOperationError('deposit_refund_ledger', 'refund_ledger_unavailable', 503);
             }
-            const legacySettledFailed =
-              !hadPriorLedger &&
-              alreadyDbSettled > 0 &&
-              verifiedFailedIds.length > 0 &&
-              merged.ledger.settledCents < alreadyDbSettled;
-            if (merged.reopenedRefundIds.length > 0 || legacySettledFailed) {
-              const failedRefId = merged.reopenedRefundIds[0] || verifiedFailedIds[0];
+            await reconcileDepositRefundOpsFromEntries(sbCtx, depLike.id, incomingEntries, nowIso);
+
+            // Item 4: flag whenever verified failed refund AND ledger settled < row settled (even if ledger already says failed).
+            const unackedFailedIds = verifiedFailedIds.filter((fid) => !auxOps.ackedFailedIds.has(fid));
+            const ledgerLowerThanRow = verifiedFailedIds.length > 0 && merged.ledger.settledCents < alreadyDbSettled;
+            // Item 1: flag pending-then-failed OR first-answer-failed whenever money is still owed.
+            const failedWhileMoneyOwed =
+              unackedFailedIds.length > 0 &&
+              merged.ledger.settledCents < depositCap &&
+              depLike.deposit_status !== 'retained';
+
+            if (merged.reopenedRefundIds.length > 0 || ledgerLowerThanRow || failedWhileMoneyOwed) {
+              const failedRefId = merged.reopenedRefundIds[0] || unackedFailedIds[0] || verifiedFailedIds[0];
               await flagDepositRefundFailedNeedsReview(sbCtx, depLike, merged.ledger, failedRefId, nowIso);
               handledReopen = true;
             } else {
@@ -740,7 +886,7 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
             depositRefundedCents = Math.min(depositCap, Math.max(alreadyDbSettled, fallbackStandaloneSettled));
           }
 
-          if (!handledReopen && depositRefundedCents > 0 && depositRefundedCents >= alreadyDbSettled) {
+          if (!handledReopen && !flaggedAmbiguous && depositRefundedCents > 0 && depositRefundedCents >= alreadyDbSettled) {
             const settledNowIncreased = depositRefundedCents > alreadyDbSettled;
             const statusNeedsSync = depLike.deposit_status !== 'refunded_full' && (depositCap > 0 && depositRefundedCents >= depositCap);
             if (settledNowIncreased || statusNeedsSync || (!isRefundObj && depositRefundedCents > 0 && depLike.deposit_status === 'collected')) {
@@ -751,6 +897,7 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
                 deposit_status: newStatus,
                 refunded_amount_cents: depositRefundedCents,
                 refunded_at: nowIso,
+                ...(fullRefund ? { auto_refund_error: null } : {}),
                 updated_at: nowIso,
               };
               if (depositRefundId) {
@@ -777,6 +924,10 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
                 bkPatch.deposit_refund_id = depositRefundId;
               }
               await syncLinkedBookingForDeposit(sbCtx, depLike, bkPatch);
+
+              if (fullRefund) {
+                await resolveDepositReviewOp(sbCtx, depLike.id, depLike.deposit_ref || '', 'deposit_refunded_full', nowIso, { resolveRefundNeedsReview: true });
+              }
             }
           }
         } finally {

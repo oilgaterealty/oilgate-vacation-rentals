@@ -98,3 +98,46 @@ wrangler pages deploy ../ovr-site-staged --project-name oilgate-vacation-rentals
 2. Verify hidden discount/deposit rows remain visually hidden (no flex override).
 3. Verify multi-night stays with varying nightly rates display plain `N nights` (not `avg × N nights`).
 4. Watch the hourly GitHub Actions job `ovr-auto-refund-deposits` (`curl --fail-with-body`): a `409` with `{ needsPerson: [{ code, ref }] }` emails the owner once per item per UTC day with zero guest PII.
+
+## Step 5 — Round 5B Pre-Release Checks (Stripe events, GitHub workflow, PayPal in-flight)
+
+### 5a. Stripe webhook endpoint subscribed events (Dashboard check — names only)
+Verify in the Stripe Dashboard that the live endpoint pointing to `/functions/v1/stripe-webhook` is subscribed to ALL 8 events below (names only; never paste signing secrets):
+- `payment_intent.succeeded`
+- `payment_intent.processing`
+- `payment_intent.payment_failed`
+- `payment_intent.canceled`
+- `charge.refunded`
+- `charge.refund.updated`
+- `refund.updated`
+- `refund.failed` — **MISSING on live endpoint as of 2026-12-27; add `refund.failed` at release.**
+
+### 5b. GitHub Actions workflow branch & failure-email recipient
+- `.github/workflows/ovr-auto-refund-deposits.yml` **must** live on the **default branch (`main`)** of `oilgaterealty/oilgate-vacation-rentals` to run on schedule.
+  - Checked 2026-12-27: pre-5B `main` matched the previous workflow file verbatim (no separate release needed for the old schedule alone), **but** the Round 5B workflow update (printing the curl response before exiting + sending `includeAllOpen: true` on `workflow_dispatch`) must be merged/pushed to `main` to activate printed responses and manual full-list runs.
+- GitHub emails **whoever last edited** the scheduled workflow file when a run fails. Before release, check `git log -n 1 -- .github/workflows/ovr-auto-refund-deposits.yml` (and GitHub commit author) to confirm it is the owner (`oilgaterealty`).
+
+### 5c. Pre-release read-only check: no PayPal payment is half done
+Run this read-only SQL query in the Supabase SQL Editor right before release:
+
+```sql
+-- PayPal orders currently pending/processing (recent 7 days for pending)
+SELECT stripe_event_id, event_type, payment_intent_id, payload_summary, received_at
+FROM public.ovr_payment_events
+WHERE (event_type = 'op_paypal:processing')
+   OR (event_type = 'op_paypal:pending' AND received_at >= NOW() - INTERVAL '7 days')
+ORDER BY received_at DESC;
+
+-- Bookings still processing or paid with a pending deposit row
+SELECT b.booking_ref, b.payment_status, b.paypal_order_id, b.stripe_payment_intent_id,
+       d.deposit_ref, d.deposit_status, b.updated_at
+FROM public.ovr_bookings b
+LEFT JOIN public.ovr_security_deposits d
+  ON (d.booking_ref = b.booking_ref OR d.deposit_payment_intent_id = 'paypal-order:' || b.paypal_order_id)
+WHERE b.payment_status = 'processing'
+   OR (b.payment_status = 'paid' AND COALESCE(b.deposit_amount_cents, 0) > 0 AND d.deposit_status = 'pending')
+ORDER BY b.updated_at DESC;
+```
+
+Do not cut over while any `op_paypal:processing` row, `payment_status = 'processing'` booking, or paid booking with `deposit_status = 'pending'` remains unresolved.
+

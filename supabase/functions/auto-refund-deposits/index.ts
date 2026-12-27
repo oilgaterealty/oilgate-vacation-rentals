@@ -7,16 +7,23 @@ import {
   fetchAllStripeDepositRefunds,
   fetchPayPalDepositRefunds,
   flagDepositRefundFailedNeedsReview,
+  isDefiniteProviderRefusal,
   isPaypalDepositRow,
   listDepositRefundOps,
   mapPaypalRefundStatus,
   mapStripeRefundStatus,
   mergeDepositLedger,
+  readDepositAuxOps,
   readDepositLedger,
+  reconcileDepositRefundOpsFromEntries,
+  recordDepositReviewFlag,
   releaseDepositLock,
+  resolveDepositReviewOp,
   resolveStuckCreatingRefundOp,
+  SEVEN_DAYS_MS,
   STUCK_REFUND_OP_AGE_MS,
   syncLinkedBookingForDeposit,
+  trackPendingRefundOp,
   verifyDepositLockOwned,
   type DepositRowLike
 } from '../_shared/deposit-refund.ts';
@@ -133,6 +140,7 @@ async function getPayPalAccessToken(
 
 const SWEEP_LOCK_KEY = 'op:sweep-lock:auto-refund';
 const TEN_MINUTES_MS = 10 * 60 * 1000;
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 export interface NeedsPersonItem {
   code: string;
@@ -144,8 +152,11 @@ export interface SafetySweepSummary {
   unsyncedChecked: number;
   unsyncedSynced: number;
   paypalProcessingChecked: number;
+  paypalPendingChecked: number;
   paypalCompleted: number;
   paypalClosed: number;
+  abandonedPointsChecked: number;
+  abandonedPointsReleased: number;
   needsPersonFound: number;
   alertsNew: number;
 }
@@ -256,36 +267,36 @@ async function releaseSweepLock(sb: SupabaseCtx, leaseToken: string | undefined,
 async function runSafetySweep(opts: {
   sb: SupabaseCtx;
   dryRun: boolean;
+  includeAllOpen?: boolean;
   sweepLimit: number;
   nowMs: number;
   nowIso: string;
+  stripeSecret: string;
   lodgifyApiKey: string;
   paypalClientId: string;
   paypalClientSecret: string;
   paypalApiBase: string;
   getPaypalToken: () => Promise<string | null>;
+  extraCandidates?: NeedsPersonItem[];
 }): Promise<{ sweep: SafetySweepSummary; needsPerson: NeedsPersonItem[] }> {
-  const { sb, dryRun, sweepLimit, nowMs, nowIso, lodgifyApiKey, paypalClientId, paypalClientSecret, paypalApiBase, getPaypalToken } = opts;
+  const {
+    sb, dryRun, includeAllOpen = false, sweepLimit, nowMs, nowIso,
+    stripeSecret, lodgifyApiKey, paypalClientId, paypalClientSecret, paypalApiBase, getPaypalToken,
+    extraCandidates = []
+  } = opts;
   const sweep: SafetySweepSummary = {
     skippedLocked: false,
     unsyncedChecked: 0,
     unsyncedSynced: 0,
     paypalProcessingChecked: 0,
+    paypalPendingChecked: 0,
     paypalCompleted: 0,
     paypalClosed: 0,
+    abandonedPointsChecked: 0,
+    abandonedPointsReleased: 0,
     needsPersonFound: 0,
     alertsNew: 0
   };
-  let leaseToken: string | undefined;
-  if (!dryRun) {
-    const lock = await acquireSweepLock(sb, nowIso);
-    if (!lock.locked) {
-      sweep.skippedLocked = true;
-      return { sweep, needsPerson: [] };
-    }
-    leaseToken = lock.leaseToken;
-  }
-
   const candidateMap = new Map<string, string>();
   const addCandidate = (code: unknown, ref: unknown) => {
     const r = safeRef(ref);
@@ -293,6 +304,50 @@ async function runSafetySweep(opts: {
       candidateMap.set(r, safeDbErrorCode(String(code || 'needs_review')));
     }
   };
+  for (const item of extraCandidates) {
+    addCandidate(item.code, item.ref);
+  }
+  const todayUtc = nowIso.slice(0, 10);
+  const dedupeAlerts = async (): Promise<NeedsPersonItem[]> => {
+    sweep.needsPersonFound = candidateMap.size;
+    const out: NeedsPersonItem[] = [];
+    for (const [ref, code] of candidateMap.entries()) {
+      const alertKey = `op:alert:${ref}:${todayUtc}`;
+      if (dryRun) {
+        if (includeAllOpen) {
+          out.push({ code, ref });
+          continue;
+        }
+        const existingAlert = await readOp(sb, alertKey);
+        if (!existingAlert.row) {
+          out.push({ code, ref });
+        }
+        continue;
+      }
+      const alertClaim = await tryClaimOp(sb, {
+        key: alertKey,
+        state: 'op_alert:sent',
+        summary: { reason_code: code, booking_ref: ref, alert_date: todayUtc },
+        nowIso
+      });
+      if (includeAllOpen || alertClaim.claimed || alertClaim.error) {
+        out.push({ code, ref });
+      }
+    }
+    sweep.alertsNew = out.length;
+    return out;
+  };
+
+  let leaseToken: string | undefined;
+  if (!dryRun) {
+    const lock = await acquireSweepLock(sb, nowIso);
+    if (!lock.locked) {
+      sweep.skippedLocked = true;
+      const needsPerson = candidateMap.size > 0 ? await dedupeAlerts() : [];
+      return { sweep, needsPerson };
+    }
+    leaseToken = lock.leaseToken;
+  }
 
   try {
     let budget = sweepLimit;
@@ -347,9 +402,10 @@ async function runSafetySweep(opts: {
       }
     }
 
-    // (b) PayPal orders stuck in "processing"
+    // (b) PayPal orders stuck in "processing" AND "pending" (10m..7d). Never capture an order here.
     if (budget > 0) {
       const seenOrders = new Set<string>();
+      const pendingOnlyOrders = new Set<string>();
       const procBookingsByOrder = new Map<string, OvrBookingRow & Record<string, unknown>>();
       const bkRes = await sb.fetchImpl(
         `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.processing&paypal_order_id=not.is.null&order=updated_at.asc&limit=${budget}`,
@@ -378,31 +434,65 @@ async function runSafetySweep(opts: {
           opByOrder.set(ord, op);
         }
       }
+      const opPendRes = await listOpsByEventTypes(sb, ['op_paypal:pending'], budget);
+      if (opPendRes.ok) {
+        for (const op of opPendRes.rows) {
+          const ord = op.stripe_event_id.startsWith('op:paypal:')
+            ? op.stripe_event_id.slice('op:paypal:'.length).trim()
+            : String(op.payload_summary?.order_id || '').trim();
+          if (!ord || seenOrders.has(ord)) continue;
+          const startedRaw = String(op.payload_summary?.started_at || op.received_at || '');
+          const startedMs = Date.parse(startedRaw);
+          if (!Number.isFinite(startedMs)) continue;
+          const ageMs = nowMs - startedMs;
+          if (ageMs <= TEN_MINUTES_MS || ageMs >= SEVEN_DAYS_MS) continue;
+          seenOrders.add(ord);
+          pendingOnlyOrders.add(ord);
+          opByOrder.set(ord, op);
+        }
+      }
 
       for (const orderId of Array.from(seenOrders).slice(0, budget)) {
-        budget -= 1;
-        sweep.paypalProcessingChecked += 1;
-        const bk = procBookingsByOrder.get(orderId) || null;
+        const isPendingOnly = pendingOnlyOrders.has(orderId);
+        let bk = procBookingsByOrder.get(orderId) || null;
         const opRow = opByOrder.get(orderId) || null;
+        if (!bk && isPendingOnly) {
+          const pbkRes = await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&limit=1`,
+            { headers: sb.dbHeaders }
+          ).catch(() => null);
+          if (pbkRes?.ok) {
+            const pbkRows = (await pbkRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+            if (pbkRows[0]) bk = pbkRows[0];
+          }
+        }
         const ref = safeRef(bk?.booking_ref || opRow?.payload_summary?.booking_ref || opRow?.payload_summary?.deposit_ref || orderId);
         if (dryRun) {
-          addCandidate('paypal_payment_processing', ref);
+          if (!isPendingOnly) {
+            budget -= 1;
+            sweep.paypalProcessingChecked += 1;
+            addCandidate('paypal_payment_processing', ref);
+          }
           continue;
         }
+        budget -= 1;
+        if (isPendingOnly) sweep.paypalPendingChecked += 1;
+        else sweep.paypalProcessingChecked += 1;
+
         if (!paypalClientId || !paypalClientSecret) {
-          addCandidate('paypal_not_configured', ref);
+          if (!isPendingOnly) addCandidate('paypal_not_configured', ref);
           continue;
         }
         const token = await getPaypalToken();
         if (!token) {
-          addCandidate('paypal_auth_failed', ref);
+          if (!isPendingOnly) addCandidate('paypal_auth_failed', ref);
           continue;
         }
         const ordRes = await sb.fetchImpl(`${paypalApiBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
         }).catch(() => null);
         if (!ordRes?.ok) {
-          addCandidate('paypal_lookup_unavailable', ref);
+          if (!isPendingOnly) addCandidate('paypal_lookup_unavailable', ref);
           continue;
         }
         const ordJson = (await ordRes.json().catch(() => null)) as Record<string, unknown> | null;
@@ -421,6 +511,8 @@ async function runSafetySweep(opts: {
 
         const isClosed =
           ordStatus === 'VOIDED' ||
+          ordStatus === 'EXPIRED' ||
+          ordStatus === 'CANCELLED' ||
           capStatus === 'DECLINED' ||
           capStatus === 'FAILED' ||
           capStatus === 'VOIDED';
@@ -428,7 +520,7 @@ async function runSafetySweep(opts: {
         if (isClosed) {
           if (bk?.id) {
             await sb.fetchImpl(
-              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=eq.processing`,
+              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=in.(pending_payment,processing)`,
               {
                 method: 'PATCH',
                 headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
@@ -450,7 +542,7 @@ async function runSafetySweep(opts: {
             await releasePointsReservation(sb, {
               bookingRef: relRef,
               oilgateUserId: relOwner || null,
-              reason: 'paypal_order_voided_or_declined',
+              reason: ordStatus === 'EXPIRED' ? 'paypal_order_expired' : 'paypal_order_voided_or_declined',
               nowIso
             });
           }
@@ -459,7 +551,10 @@ async function runSafetySweep(opts: {
               key: opRow.stripe_event_id,
               fromStates: ['op_paypal:processing', 'op_paypal:pending'],
               toState: 'op_paypal:closed',
-              summary: { ...(opRow.payload_summary || {}), reason_code: ordStatus === 'VOIDED' ? 'paypal_voided' : 'paypal_declined' },
+              summary: {
+                ...(opRow.payload_summary || {}),
+                reason_code: ordStatus === 'EXPIRED' ? 'paypal_expired' : (ordStatus === 'VOIDED' ? 'paypal_voided' : 'paypal_declined')
+              },
               nowIso
             });
           }
@@ -478,46 +573,106 @@ async function runSafetySweep(opts: {
           capCents === expectedCents;
 
         if (isVerifiedCompleted) {
+          const checkoutMode = String(bk?.checkout_mode || opRow?.payload_summary?.checkout_mode || '');
+          const depositExpected =
+            Number(bk?.deposit_amount_cents ?? bk?.deposit_cents ?? opRow?.payload_summary?.deposit_amount_cents ?? 0) > 0 ||
+            checkoutMode === 'security_deposit_only';
+
           let finalizedBk = bk;
-          if (bk?.id) {
+          if (checkoutMode !== 'security_deposit_only') {
+            if (!bk?.id) {
+              addCandidate('paypal_booking_missing', ref);
+              continue;
+            }
             const pBk = await sb.fetchImpl(
-              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=eq.processing`,
+              `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&payment_status=in.(pending_payment,processing,failed)`,
               {
                 method: 'PATCH',
                 headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
                 body: JSON.stringify({
                   payment_status: 'paid',
                   status: 'confirmed',
-                  ...(Number(bk.deposit_amount_cents ?? bk.deposit_cents ?? 0) > 0
+                  ...(depositExpected
                     ? { deposit_status: 'collected', deposit_charge_id: `paypal:${capId}` }
                     : {}),
                   updated_at: nowIso
                 })
               }
             ).catch(() => null);
-            if (pBk?.ok) {
-              const pRows = (await pBk.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
-              if (pRows[0]) finalizedBk = pRows[0];
+            if (!pBk?.ok) {
+              addCandidate('paypal_booking_update_failed', ref);
+              continue;
+            }
+            const pRows = (await pBk.json().catch(() => null)) as Array<OvrBookingRow & Record<string, unknown>> | null;
+            if (!Array.isArray(pRows)) {
+              addCandidate('paypal_booking_update_failed', ref);
+              continue;
+            }
+            if (pRows[0]) {
+              finalizedBk = pRows[0];
+            } else {
+              const bkCheck = await sb.fetchImpl(
+                `${sb.supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(bk.id))}&limit=1`,
+                { headers: sb.dbHeaders }
+              ).catch(() => null);
+              if (!bkCheck?.ok) {
+                addCandidate('paypal_booking_update_failed', ref);
+                continue;
+              }
+              const chkRows = (await bkCheck.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+              if (!chkRows[0] || !['paid', 'refunded'].includes(String(chkRows[0].payment_status || ''))) {
+                addCandidate('paypal_booking_update_failed', ref);
+                continue;
+              }
+              finalizedBk = chkRows[0];
             }
           }
-          await sb.fetchImpl(
-            `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&deposit_status=in.(pending,failed)`,
-            {
-              method: 'PATCH',
-              headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
-              body: JSON.stringify({
-                deposit_status: 'collected',
-                deposit_charge_id: `paypal:${capId}`,
-                updated_at: nowIso
-              })
+
+          if (depositExpected) {
+            const pDep = await sb.fetchImpl(
+              `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&deposit_status=in.(pending,failed)`,
+              {
+                method: 'PATCH',
+                headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
+                body: JSON.stringify({
+                  deposit_status: 'collected',
+                  deposit_charge_id: `paypal:${capId}`,
+                  updated_at: nowIso
+                })
+              }
+            ).catch(() => null);
+            if (!pDep?.ok) {
+              addCandidate('paypal_deposit_update_failed', ref);
+              continue;
             }
-          ).catch(() => null);
+            const depRows = (await pDep.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+            if (!Array.isArray(depRows)) {
+              addCandidate('paypal_deposit_update_failed', ref);
+              continue;
+            }
+            if (depRows.length === 0) {
+              const dCheck = await sb.fetchImpl(
+                `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&select=id,deposit_status&limit=1`,
+                { headers: sb.dbHeaders }
+              ).catch(() => null);
+              if (!dCheck?.ok) {
+                addCandidate('paypal_deposit_update_failed', ref);
+                continue;
+              }
+              const dRows = (await dCheck.json().catch(() => [])) as Array<Record<string, unknown>>;
+              const dSt = String(dRows[0]?.deposit_status || '');
+              if (!dRows[0] || dSt === 'pending' || dSt === 'failed') {
+                addCandidate('paypal_deposit_update_failed', ref);
+                continue;
+              }
+            }
+          }
 
           const pts = Math.max(0, Math.floor(Number(bk?.points_redeemed ?? opRow?.payload_summary?.points_redeemed ?? 0)));
           const ptsOwner = String(bk?.oilgate_user_id || opRow?.payload_summary?.oilgate_user_id || '').trim();
           const ptsRef = String(bk?.booking_ref || opRow?.payload_summary?.booking_ref || '').trim();
           if (pts > 0 && ptsOwner && ptsRef) {
-            await finalizePointsRedemption(sb, {
+            const ptsRes = await finalizePointsRedemption(sb, {
               bookingRef: ptsRef,
               oilgateUserId: ptsOwner,
               points: pts,
@@ -526,6 +681,10 @@ async function runSafetySweep(opts: {
               provider: 'paypal',
               nowIso
             });
+            if (!ptsRes.ok && ptsRes.retryable) {
+              addCandidate('paypal_points_finalize_failed', ref);
+              continue;
+            }
           }
 
           if (opRow) {
@@ -539,7 +698,7 @@ async function runSafetySweep(opts: {
             });
           }
 
-          if (finalizedBk) {
+          if (finalizedBk && checkoutMode !== 'security_deposit_only') {
             const syncRes = await syncPaidBookingToLodgify(
               sb.supabaseUrl,
               sb.dbHeaders,
@@ -559,8 +718,99 @@ async function runSafetySweep(opts: {
 
         if (ordStatus === 'COMPLETED' && capStatus === 'COMPLETED' && capId && (capCurrency !== 'USD' || capCents !== expectedCents)) {
           addCandidate('paypal_capture_mismatch', ref);
-        } else {
+        } else if (!isPendingOnly) {
           addCandidate('paypal_payment_processing', ref);
+        }
+      }
+    }
+
+    // (b2) Abandoned card checkouts with reserved points older than 24 hours
+    if (budget > 0) {
+      const ptsOpsRes = await listOpsByEventTypes(sb, ['op_points:reserved'], budget);
+      if (ptsOpsRes.ok) {
+        for (const op of ptsOpsRes.rows) {
+          if (budget <= 0) break;
+          const sum = op.payload_summary || {};
+          if (String(sum.provider || 'stripe') === 'paypal') continue;
+          const pts = Math.max(0, Math.floor(Number(sum.points_redeemed ?? 0)));
+          if (pts <= 0) continue;
+          const startedRaw = String(sum.started_at || op.received_at || '');
+          const startedMs = Date.parse(startedRaw);
+          if (!Number.isFinite(startedMs) || nowMs - startedMs <= TWENTY_FOUR_HOURS_MS) continue;
+
+          const bRef = String(sum.booking_ref || (op.stripe_event_id.startsWith('op:points:') ? op.stripe_event_id.slice('op:points:'.length) : '')).trim();
+          if (!bRef) continue;
+          const bkRes = await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bRef)}&limit=1`,
+            { headers: sb.dbHeaders }
+          ).catch(() => null);
+          if (!bkRes?.ok) continue;
+          const bkRows = (await bkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          const bk = bkRows[0];
+          if (!bk) continue;
+          const bkPayStatus = String(bk.payment_status || '');
+          if (bkPayStatus === 'paid' || bkPayStatus === 'processing' || bkPayStatus === 'refunded') continue;
+          if (Number(bk.points_redeemed ?? pts) <= 0) continue;
+          const piId = String(bk.stripe_payment_intent_id || op.payment_intent_id || sum.payment_intent_id || '').trim();
+          if (!piId || piId.startsWith('paypal-order:')) continue;
+
+          budget -= 1;
+          sweep.abandonedPointsChecked += 1;
+          if (dryRun || !stripeSecret) continue;
+
+          const piRes = await sb.fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}`, {
+            headers: { Authorization: `Bearer ${stripeSecret}` }
+          }).catch(() => null);
+          if (!piRes?.ok) continue;
+          const piJson = (await piRes.json().catch(() => null)) as Record<string, unknown> | null;
+          const piStatus = String(piJson?.status || '').toLowerCase();
+          if (piStatus === 'succeeded' || piStatus === 'processing') continue;
+
+          if (piStatus !== 'canceled') {
+            if (!['requires_payment_method', 'requires_confirmation', 'requires_action', 'requires_capture'].includes(piStatus)) {
+              continue;
+            }
+            const cancelRes = await sb.fetchImpl(
+              `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}/cancel`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${stripeSecret}`,
+                  'Content-Type': 'application/x-www-form-urlencoded'
+                },
+                body: 'cancellation_reason=abandoned'
+              }
+            ).catch(() => null);
+            if (!cancelRes?.ok) continue;
+            const cancelJson = (await cancelRes.json().catch(() => null)) as Record<string, unknown> | null;
+            if (String(cancelJson?.status || '').toLowerCase() !== 'canceled') continue;
+          }
+
+          await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(bRef)}&payment_status=in.(pending_payment,failed)`,
+            {
+              method: 'PATCH',
+              headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ payment_status: 'canceled', updated_at: nowIso })
+            }
+          ).catch(() => null);
+          await sb.fetchImpl(
+            `${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(piId)}&deposit_status=eq.pending`,
+            {
+              method: 'PATCH',
+              headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({ deposit_status: 'failed', updated_at: nowIso })
+            }
+          ).catch(() => null);
+
+          const ownerId = String(sum.oilgate_user_id || bk.oilgate_user_id || '').trim();
+          const relRes = await releasePointsReservation(sb, {
+            bookingRef: bRef,
+            oilgateUserId: ownerId || null,
+            reason: 'abandoned_checkout_24h',
+            nowIso
+          });
+          if (relRes.ok) sweep.abandonedPointsReleased += 1;
         }
       }
     }
@@ -580,9 +830,50 @@ async function runSafetySweep(opts: {
       }
     }
 
+    // Item 6: Paid bookings whose deposit row is still pending
+    const paidBkRes = await sb.fetchImpl(
+      `${sb.supabaseUrl}/rest/v1/ovr_bookings?payment_status=eq.paid&order=updated_at.desc&limit=100`,
+      { headers: sb.dbHeaders }
+    ).catch(() => null);
+    if (paidBkRes?.ok) {
+      const paidRows = (await paidBkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      const paidWithDep = (Array.isArray(paidRows) ? paidRows : []).filter(
+        (b) => hasRealProofOfPayment(b) && Number(b.deposit_amount_cents ?? b.deposit_cents ?? 0) > 0
+      );
+      if (paidWithDep.length > 0) {
+        const refs = paidWithDep.map((b) => String(b.booking_ref || '').trim()).filter(Boolean);
+        const piKeys = paidWithDep
+          .map((b) => (b.paypal_order_id ? `paypal-order:${String(b.paypal_order_id).trim()}` : String(b.stripe_payment_intent_id || '').trim()))
+          .filter(Boolean);
+        const depUrls: string[] = [];
+        if (refs.length > 0) {
+          depUrls.push(`${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_status=eq.pending&booking_ref=in.(${refs.map(encodeURIComponent).join(',')})&limit=${sweepLimit}`);
+        }
+        if (piKeys.length > 0) {
+          depUrls.push(`${sb.supabaseUrl}/rest/v1/ovr_security_deposits?deposit_status=eq.pending&deposit_payment_intent_id=in.(${piKeys.map(encodeURIComponent).join(',')})&limit=${sweepLimit}`);
+        }
+        for (const u of depUrls) {
+          const dRes = await sb.fetchImpl(u, { headers: sb.dbHeaders }).catch(() => null);
+          if (!dRes?.ok) continue;
+          const dRows = (await dRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (!Array.isArray(dRows)) continue;
+          for (const d of dRows) {
+            addCandidate('paid_booking_deposit_pending', d.deposit_ref || d.booking_ref || d.id);
+          }
+        }
+      }
+    }
+
     const opReviewRes = await listOpsByEventTypes(
       sb,
-      ['op_deposit_refund:needs_review', 'op_deposit_refund:creating', 'op_deposit_review:needs_review', 'op_points:needs_review'],
+      [
+        'op_deposit_refund:needs_review',
+        'op_deposit_refund:creating',
+        'op_deposit_refund:pending',
+        'op_deposit_pending:active',
+        'op_deposit_review:needs_review',
+        'op_points:needs_review'
+      ],
       sweepLimit
     );
     if (opReviewRes.ok) {
@@ -591,6 +882,10 @@ async function runSafetySweep(opts: {
         if (ev.event_type === 'op_deposit_refund:creating') {
           if (!isStaleOp(ev, nowMs, STUCK_REFUND_OP_AGE_MS)) continue;
           addCandidate('refund_creating_stuck', sum.deposit_ref || sum.deposit_id || ev.stripe_event_id);
+        } else if (ev.event_type === 'op_deposit_refund:pending' || ev.event_type === 'op_deposit_pending:active') {
+          const startedMs = Date.parse(String(sum.started_at || ev.received_at || ''));
+          if (!Number.isFinite(startedMs) || nowMs - startedMs <= SEVEN_DAYS_MS) continue;
+          addCandidate('refund_pending_over_7d', sum.deposit_ref || sum.deposit_id || ev.stripe_event_id);
         } else if (ev.event_type === 'op_deposit_refund:needs_review') {
           addCandidate(String(sum.reason_code || 'refund_needs_review'), sum.deposit_ref || sum.deposit_id || ev.stripe_event_id);
         } else if (ev.event_type === 'op_deposit_review:needs_review') {
@@ -617,29 +912,7 @@ async function runSafetySweep(opts: {
       }
     }
 
-    sweep.needsPersonFound = candidateMap.size;
-    const todayUtc = nowIso.slice(0, 10);
-    const needsPerson: NeedsPersonItem[] = [];
-    for (const [ref, code] of candidateMap.entries()) {
-      const alertKey = `op:alert:${ref}:${todayUtc}`;
-      if (dryRun) {
-        const existingAlert = await readOp(sb, alertKey);
-        if (!existingAlert.row) {
-          needsPerson.push({ code, ref });
-        }
-        continue;
-      }
-      const alertClaim = await tryClaimOp(sb, {
-        key: alertKey,
-        state: 'op_alert:sent',
-        summary: { reason_code: code, booking_ref: ref, alert_date: todayUtc },
-        nowIso
-      });
-      if (alertClaim.claimed) {
-        needsPerson.push({ code, ref });
-      }
-    }
-    sweep.alertsNew = needsPerson.length;
+    const needsPerson = await dedupeAlerts();
     return { sweep, needsPerson };
   } finally {
     if (!dryRun && leaseToken) {
@@ -715,6 +988,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   }
 
   const dryRun = body.dryRun === true || body.dryRun === 'true';
+  const includeAllOpen =
+    body.includeAllOpen === true ||
+    body.includeAllOpen === 'true' ||
+    body.allOpen === true ||
+    body.allOpen === 'true';
   const requestedLimit = Number(body.limit ?? 50);
   const limit = Number.isInteger(requestedLimit)
     ? Math.min(100, Math.max(1, requestedLimit))
@@ -736,9 +1014,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
 
   const queryUrl =
     `${supabaseUrl}/rest/v1/ovr_security_deposits` +
-    `?deposit_status=eq.collected` +
-    `&stripe_refund_id=is.null` +
-    `&deposit_refund_id=is.null` +
+    `?deposit_status=in.(collected,refunded_partial)` +
     `&auto_refund_at=not.is.null` +
     `&auto_refund_at=lte.${encodeURIComponent(nowIso)}` +
     `&order=auto_refund_at.asc` +
@@ -758,6 +1034,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   let skippedLocked = 0;
   let paypalAccessToken: string | null = null;
   const errors: Array<{ depositId: string; depositRef: string; error: string }> = [];
+  const depositIssues: NeedsPersonItem[] = [];
   const refundedDeposits: Array<{
     depositId: string;
     depositRef: string;
@@ -778,7 +1055,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       continue;
     }
 
-    if (initialRow.deposit_status !== 'collected' || initialRow.stripe_refund_id || initialRow.deposit_refund_id) {
+    if (initialRow.deposit_status !== 'collected' && initialRow.deposit_status !== 'refunded_partial') {
       continue;
     }
 
@@ -817,7 +1094,12 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       continue;
     }
 
-    const recordError = async (row: DepositRow, errCode: string, status?: number) => {
+    const recordError = async (
+      row: DepositRow,
+      errCode: string,
+      status?: number,
+      opts: { reviewRefundId?: string | null; flagReview?: boolean } = {}
+    ) => {
       const safeCode = safeDbErrorCode(errCode, status);
       safeLog('error', { op: 'auto_refund_deposit', status: status || 500, code: safeCode, id: row.id });
       await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
@@ -829,7 +1111,10 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           updated_at: nowIso
         })
       }), 'ovr_security_deposits');
-      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: safeCode });
+      if (opts.flagReview || safeCode === 'ambiguous_refund_attribution') {
+        await recordDepositReviewFlag(sb, row, safeCode, opts.reviewRefundId ?? null, nowIso);
+      }
+      depositIssues.push({ code: safeCode, ref: safeRef(row.deposit_ref || row.id) });
     };
 
     try {
@@ -839,23 +1124,32 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         skippedClaimHold += 1;
         continue;
       }
-      if (row.deposit_status !== 'collected' || row.stripe_refund_id || row.deposit_refund_id) {
+      if (row.deposit_status !== 'collected' && row.deposit_status !== 'refunded_partial') {
         continue;
       }
 
       const depositCap = Number(row.deposit_amount_cents || 0);
       const alreadyRefundedDb = Math.max(0, Number(row.refunded_amount_cents || 0));
       const isPaypalDeposit = isPaypalDepositRow(row);
-      const idempotencyKey = isPaypalDeposit
+      const baseIdempotencyKey = isPaypalDeposit
         ? `ovr-pp-auto-refund-${row.id}`.slice(0, 120)
         : `ovr-auto-refund-${row.id}`.slice(0, 120);
 
-      const existingLedgerRes = await readDepositLedger(sb, row.id, depositCap);
+      const [existingLedgerRes, auxOps] = await Promise.all([
+        readDepositLedger(sb, row.id, depositCap),
+        readDepositAuxOps(sb, row.id)
+      ]);
       if (!existingLedgerRes.ok) {
         await recordError(row, 'refund_ledger_unavailable', existingLedgerRes.status);
         continue;
       }
+      if (!auxOps.ok) {
+        await recordError(row, 'refund_journal_unavailable', auxOps.status);
+        continue;
+      }
       const knownIds = new Set<string>(Object.keys(existingLedgerRes.ledger.refunds));
+      if (row.deposit_refund_id) knownIds.add(row.deposit_refund_id);
+      if (row.stripe_refund_id) knownIds.add(row.stripe_refund_id);
 
       if (isPaypalDeposit) {
         if (!row.deposit_charge_id || !row.deposit_charge_id.startsWith('paypal:')) {
@@ -883,10 +1177,18 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           orderId,
           row,
           fetchImpl,
-          knownIds
+          knownIds,
+          {
+            manualAttributions: auxOps.attributions,
+            knownOpKeys: auxOps.knownOpKeys,
+            knownIdempotencyKeys: auxOps.knownIdempotencyKeys
+          }
         );
         if (!ppHistory.ok) {
-          await recordError(row, ppHistory.code, ppHistory.status);
+          await recordError(row, ppHistory.code, ppHistory.status, {
+            flagReview: ppHistory.code === 'ambiguous_refund_attribution',
+            reviewRefundId: ppHistory.ambiguousRefundId ?? null
+          });
           continue;
         }
 
@@ -897,7 +1199,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         }
         const stuck = await resolveStuckCreatingRefundOp(sb, row.id, opsRes.ops, ppHistory.refunds, { nowMs, nowIso });
         if (stuck.kind === 'needs_review' || stuck.kind === 'parked_needs_review') {
-          await recordError(row, 'refund_needs_review', 409);
+          await recordError(row, 'refund_needs_review', 409, { flagReview: true });
           continue;
         }
         if (stuck.kind === 'in_progress') {
@@ -910,25 +1212,50 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           await recordError(row, 'refund_ledger_unavailable', mergedRes.status);
           continue;
         }
-        if (mergedRes.reopenedRefundIds.length > 0) {
-          await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, mergedRes.reopenedRefundIds[0], nowIso);
-          errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: 'refund_failed_needs_review' });
+        await reconcileDepositRefundOpsFromEntries(sb, row.id, ppHistory.refunds, nowIso);
+        for (const e of ppHistory.refunds) {
+          if (e.state === 'pending') await trackPendingRefundOp(sb, row, e.id, 'paypal', nowIso);
+        }
+        const ppVerifiedFailedIds = ppHistory.refunds
+          .filter((e) => e.verifiedFromProvider && (e.state === 'failed' || e.state === 'canceled'))
+          .map((e) => e.id);
+        const ppUnackedFailedIds = ppVerifiedFailedIds.filter((fid) => !auxOps.ackedFailedIds.has(fid));
+        const ppLedgerLower = ppVerifiedFailedIds.length > 0 && mergedRes.ledger.settledCents < alreadyRefundedDb;
+        const ppFailedOwed = ppUnackedFailedIds.length > 0 && mergedRes.ledger.settledCents < depositCap;
+        if (mergedRes.reopenedRefundIds.length > 0 || ppLedgerLower || ppFailedOwed) {
+          const failedId = mergedRes.reopenedRefundIds[0] || ppUnackedFailedIds[0] || ppVerifiedFailedIds[0];
+          await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, failedId, nowIso);
+          depositIssues.push({ code: 'refund_failed_needs_review', ref: safeRef(row.deposit_ref || row.id) });
           continue;
         }
         const ledger = mergedRes.ledger;
-        const effectiveSettled = Math.min(depositCap, Math.max(alreadyRefundedDb, ledger.settledCents));
+        const effectiveSettled = Math.min(depositCap, ledger.settledCents);
         const effectiveReserved = Math.min(depositCap, Math.max(effectiveSettled + ledger.pendingCents, ledger.reservedCents));
         const remainingCents = Math.max(0, depositCap - effectiveReserved);
 
         let refundId: string;
         let entryState: 'settled' | 'pending' = 'settled';
         let recordedExisting = false;
-        let effectiveIdemp = idempotencyKey;
+        let finalLedger = ledger;
+        let effectiveIdemp = effectiveReserved > 0
+          ? `${baseIdempotencyKey}-${effectiveReserved + remainingCents}`.slice(0, 120)
+          : baseIdempotencyKey;
+        if (opsRes.ops.some((o) => {
+          const rid = String(o.refund_id || o.payload_summary?.refund_id || '').trim();
+          return (
+            String(o.payload_summary?.idempotency_key || '') === effectiveIdemp &&
+            (o.event_type === 'op_deposit_refund:failed' || o.event_type === 'op_deposit_refund:canceled') &&
+            Boolean(rid && auxOps.ackedFailedIds.has(rid))
+          );
+        })) {
+          const nextSeq = opsRes.ops.reduce((m, o) => Math.max(m, Number(o.payload_summary?.seq ?? 0)), 0) + 1;
+          effectiveIdemp = `${effectiveIdemp}-s${nextSeq}`.slice(0, 120);
+        }
         let effectiveAmountCents = remainingCents;
 
         if (stuck.kind === 'found') {
           refundId = stuck.refund.id;
-          effectiveIdemp = stuck.idempotencyKey || idempotencyKey;
+          effectiveIdemp = stuck.idempotencyKey || effectiveIdemp;
           effectiveAmountCents = stuck.requestedCents || stuck.refund.cents;
           if (stuck.refund.state === 'settled') {
             entryState = 'settled';
@@ -937,8 +1264,12 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
             entryState = 'pending';
             recordedExisting = true;
           } else {
-            // Matched refund failed/canceled; continue to next check/skip without blind resend.
-            await recordError(row, 'paypal_refund_failed', 409);
+            if (ledger.settledCents < depositCap) {
+              await flagDepositRefundFailedNeedsReview(sb, row, ledger, refundId, nowIso);
+              depositIssues.push({ code: 'refund_failed_needs_review', ref: safeRef(row.deposit_ref || row.id) });
+            } else {
+              await recordError(row, 'paypal_refund_failed', 409);
+            }
             continue;
           }
         } else if (remainingCents === 0 && effectiveSettled >= depositCap && ledger.latestSettledRefundId) {
@@ -954,23 +1285,30 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           if (stuck.kind === 'retry_same_op') {
             activeOpKey = stuck.opKey;
             activeSeq = stuck.seq;
-            effectiveIdemp = stuck.idempotencyKey || idempotencyKey;
+            effectiveIdemp = stuck.idempotencyKey || effectiveIdemp;
             activeClaimKey = stuck.claimKey || effectiveIdemp;
             effectiveAmountCents = Math.min(remainingCents, stuck.requestedCents || remainingCents);
             if (effectiveAmountCents <= 0) continue;
           } else {
             const opClaim = await claimNextRefundSeqOp(sb, row.id, {
               depositRef: row.deposit_ref,
-              claimKey: idempotencyKey,
-              idempotencyKey,
+              claimKey: effectiveIdemp,
+              idempotencyKey: effectiveIdemp,
               requestedCents: remainingCents,
               provider: 'paypal',
               paymentIntentId: row.deposit_payment_intent_id,
               nowIso
             });
             if (!opClaim.ok || !opClaim.opKey) {
-              if (opClaim.code === 'refund_in_progress' || opClaim.code === 'claim_already_recorded') {
+              if (opClaim.code === 'refund_in_progress') {
                 skippedLocked += 1;
+                continue;
+              }
+              if (opClaim.code === 'claim_already_recorded') {
+                await recordError(row, 'claim_already_recorded_money_owed', 409, {
+                  flagReview: true,
+                  reviewRefundId: opClaim.existingOp?.refund_id || null
+                });
                 continue;
               }
               await recordError(row, opClaim.code, opClaim.status);
@@ -978,7 +1316,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
             }
             activeOpKey = opClaim.opKey;
             activeSeq = opClaim.seq ?? 1;
-            activeClaimKey = idempotencyKey;
+            activeClaimKey = effectiveIdemp;
           }
 
           // Re-check lock ownership immediately before sending money.
@@ -1006,7 +1344,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           });
           const ppRefund = await ppRes.json().catch(() => null);
           if (!ppRes.ok || !ppRefund?.id) {
-            if (ppRes.status >= 400 && ppRes.status < 500) {
+            if (isDefiniteProviderRefusal(ppRes.status)) {
               await transitionOp(sb, {
                 key: activeOpKey,
                 fromStates: ['op_deposit_refund:creating'],
@@ -1021,42 +1359,67 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           }
           refundId = String(ppRefund.id);
           const mapped = mapPaypalRefundStatus(ppRefund.status);
-          entryState = mapped === 'settled' ? 'settled' : 'pending';
-
-          await mergeDepositLedger(
+          const postMerge = await mergeDepositLedger(
             sb,
             row.id,
             depositCap,
-            [{ id: refundId, cents: effectiveAmountCents, state: mapped, source: 'paypal' }],
+            [{ id: refundId, cents: effectiveAmountCents, state: mapped, source: 'paypal', verifiedFromProvider: true }],
             nowIso
           );
+          if (!postMerge.ok) {
+            await recordError(row, 'refund_ledger_unavailable', postMerge.status);
+            continue;
+          }
+          finalLedger = postMerge.ledger;
+
+          if (mapped === 'failed' || mapped === 'canceled') {
+            await transitionOp(sb, {
+              key: activeOpKey,
+              fromStates: ['op_deposit_refund:creating'],
+              toState: mapped === 'canceled' ? 'op_deposit_refund:canceled' : 'op_deposit_refund:failed',
+              chargeId: `dep:${row.id}`,
+              refundId,
+              summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'paypal', error_code: 'refund_failed_immediate', started_at: nowIso },
+              nowIso
+            });
+            if (finalLedger.settledCents < depositCap) {
+              await flagDepositRefundFailedNeedsReview(sb, row, finalLedger, refundId, nowIso, 'refund_failed_needs_review', 'refund_failed_immediate');
+            }
+            depositIssues.push({ code: 'refund_failed_needs_review', ref: safeRef(row.deposit_ref || row.id) });
+            continue;
+          }
+
+          entryState = mapped === 'settled' ? 'settled' : 'pending';
           await transitionOp(sb, {
             key: activeOpKey,
             fromStates: ['op_deposit_refund:creating'],
             toState: entryState === 'settled' ? 'op_deposit_refund:settled' : 'op_deposit_refund:pending',
             chargeId: `dep:${row.id}`,
             refundId,
-            summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'paypal' },
+            summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'paypal', started_at: nowIso },
             nowIso
           });
         }
 
-        if (entryState === 'settled' || recordedExisting) {
-          if (entryState === 'settled') {
-            const depPatch = {
-              deposit_status: 'refunded_full',
+        if (entryState === 'settled') {
+          const settledNow = Math.min(depositCap, finalLedger.settledCents);
+          if (settledNow > 0) {
+            const isFull = depositCap > 0 && settledNow >= depositCap;
+            const nextStatus = isFull ? 'refunded_full' : 'refunded_partial';
+            const depPatch: Record<string, unknown> = {
+              deposit_status: nextStatus,
               deposit_refund_id: refundId,
-              refunded_amount_cents: depositCap,
+              refunded_amount_cents: settledNow,
               refunded_at: nowIso,
               auto_refund_attempted_at: nowIso,
-              auto_refund_error: null,
+              ...(isFull ? { auto_refund_error: null } : {}),
               updated_at: nowIso
             };
             await syncLinkedBookingForDeposit(sb, row, {
-              deposit_status: 'refunded_full',
-              deposit_released_at: nowIso,
+              deposit_status: nextStatus,
+              ...(isFull ? { deposit_released_at: nowIso } : {}),
               deposit_refund_id: refundId,
-              refunded_amount_cents: depositCap,
+              refunded_amount_cents: settledNow,
               refunded_at: nowIso,
               updated_at: nowIso
             });
@@ -1065,6 +1428,12 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
               headers: { ...dbHeaders, Prefer: 'return=representation' },
               body: JSON.stringify(depPatch)
             }), 'ovr_security_deposits');
+            if (isFull) {
+              await resolveDepositReviewOp(sb, row.id, row.deposit_ref, 'deposit_refunded_full', nowIso, {
+                resolveRefundNeedsReview: true,
+                ackFailed: true
+              });
+            }
           }
         }
 
@@ -1092,9 +1461,14 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         continue;
       }
 
-      const existingStripe = await fetchAllStripeDepositRefunds(stripeSecret, row, fetchImpl, knownIds);
+      const existingStripe = await fetchAllStripeDepositRefunds(stripeSecret, row, fetchImpl, knownIds, {
+        manualAttributions: auxOps.attributions
+      });
       if (!existingStripe.ok) {
-        await recordError(row, existingStripe.code, existingStripe.status);
+        await recordError(row, existingStripe.code, existingStripe.status, {
+          flagReview: existingStripe.code === 'ambiguous_refund_attribution',
+          reviewRefundId: existingStripe.ambiguousRefundId ?? null
+        });
         continue;
       }
 
@@ -1105,7 +1479,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       }
       const stuckS = await resolveStuckCreatingRefundOp(sb, row.id, opsResS.ops, existingStripe.refunds, { nowMs, nowIso });
       if (stuckS.kind === 'needs_review' || stuckS.kind === 'parked_needs_review') {
-        await recordError(row, 'refund_needs_review', 409);
+        await recordError(row, 'refund_needs_review', 409, { flagReview: true });
         continue;
       }
       if (stuckS.kind === 'in_progress') {
@@ -1118,27 +1492,52 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         await recordError(row, 'refund_ledger_unavailable', mergedRes.status);
         continue;
       }
-      if (mergedRes.reopenedRefundIds.length > 0) {
-        await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, mergedRes.reopenedRefundIds[0], nowIso);
-        errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: 'refund_failed_needs_review' });
+      await reconcileDepositRefundOpsFromEntries(sb, row.id, existingStripe.refunds, nowIso);
+      for (const e of existingStripe.refunds) {
+        if (e.state === 'pending') await trackPendingRefundOp(sb, row, e.id, 'stripe', nowIso);
+      }
+      const stVerifiedFailedIds = existingStripe.refunds
+        .filter((e) => e.verifiedFromProvider && (e.state === 'failed' || e.state === 'canceled'))
+        .map((e) => e.id);
+      const stUnackedFailedIds = stVerifiedFailedIds.filter((fid) => !auxOps.ackedFailedIds.has(fid));
+      const stLedgerLower = stVerifiedFailedIds.length > 0 && mergedRes.ledger.settledCents < alreadyRefundedDb;
+      const stFailedOwed = stUnackedFailedIds.length > 0 && mergedRes.ledger.settledCents < depositCap;
+      if (mergedRes.reopenedRefundIds.length > 0 || stLedgerLower || stFailedOwed) {
+        const failedId = mergedRes.reopenedRefundIds[0] || stUnackedFailedIds[0] || stVerifiedFailedIds[0];
+        await flagDepositRefundFailedNeedsReview(sb, row, mergedRes.ledger, failedId, nowIso);
+        depositIssues.push({ code: 'refund_failed_needs_review', ref: safeRef(row.deposit_ref || row.id) });
         continue;
       }
       const ledger = mergedRes.ledger;
-      const effectiveSettled = Math.min(depositCap, Math.max(alreadyRefundedDb, ledger.settledCents));
+      const effectiveSettled = Math.min(depositCap, ledger.settledCents);
       const effectiveReserved = Math.min(depositCap, Math.max(effectiveSettled + ledger.pendingCents, ledger.reservedCents));
       const remainingCents = Math.max(0, depositCap - effectiveReserved);
 
       let refundId: string;
       let resolvedChargeId = existingStripe.latestChargeId || row.deposit_charge_id;
       let recordedExisting = false;
+      let finalLedger = ledger;
       let entryState: 'settled' | 'pending' = 'settled';
-      let effectiveIdemp = idempotencyKey;
+      let effectiveIdemp = effectiveReserved > 0
+        ? `${baseIdempotencyKey}-${effectiveReserved + remainingCents}`.slice(0, 120)
+        : baseIdempotencyKey;
+      if (opsResS.ops.some((o) => {
+        const rid = String(o.refund_id || o.payload_summary?.refund_id || '').trim();
+        return (
+          String(o.payload_summary?.idempotency_key || '') === effectiveIdemp &&
+          (o.event_type === 'op_deposit_refund:failed' || o.event_type === 'op_deposit_refund:canceled') &&
+          Boolean(rid && auxOps.ackedFailedIds.has(rid))
+        );
+      })) {
+        const nextSeq = opsResS.ops.reduce((m, o) => Math.max(m, Number(o.payload_summary?.seq ?? 0)), 0) + 1;
+        effectiveIdemp = `${effectiveIdemp}-s${nextSeq}`.slice(0, 120);
+      }
       let effectiveAmountCents = remainingCents;
 
       if (stuckS.kind === 'found') {
         refundId = stuckS.refund.id;
         resolvedChargeId = stuckS.refund.chargeId || resolvedChargeId;
-        effectiveIdemp = stuckS.idempotencyKey || idempotencyKey;
+        effectiveIdemp = stuckS.idempotencyKey || effectiveIdemp;
         effectiveAmountCents = stuckS.requestedCents || stuckS.refund.cents;
         if (stuckS.refund.state === 'settled') {
           entryState = 'settled';
@@ -1147,7 +1546,12 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           entryState = 'pending';
           recordedExisting = true;
         } else {
-          await recordError(row, 'stripe_refund_failed', 409);
+          if (ledger.settledCents < depositCap) {
+            await flagDepositRefundFailedNeedsReview(sb, row, ledger, refundId, nowIso);
+            depositIssues.push({ code: 'refund_failed_needs_review', ref: safeRef(row.deposit_ref || row.id) });
+          } else {
+            await recordError(row, 'stripe_refund_failed', 409);
+          }
           continue;
         }
       } else if (remainingCents === 0 && effectiveSettled >= depositCap && ledger.latestSettledRefundId) {
@@ -1163,23 +1567,30 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         if (stuckS.kind === 'retry_same_op') {
           activeOpKey = stuckS.opKey;
           activeSeq = stuckS.seq;
-          effectiveIdemp = stuckS.idempotencyKey || idempotencyKey;
+          effectiveIdemp = stuckS.idempotencyKey || effectiveIdemp;
           activeClaimKey = stuckS.claimKey || effectiveIdemp;
           effectiveAmountCents = Math.min(remainingCents, stuckS.requestedCents || remainingCents);
           if (effectiveAmountCents <= 0) continue;
         } else {
           const opClaim = await claimNextRefundSeqOp(sb, row.id, {
             depositRef: row.deposit_ref,
-            claimKey: idempotencyKey,
-            idempotencyKey,
+            claimKey: effectiveIdemp,
+            idempotencyKey: effectiveIdemp,
             requestedCents: remainingCents,
             provider: 'stripe',
             paymentIntentId: row.deposit_payment_intent_id,
             nowIso
           });
           if (!opClaim.ok || !opClaim.opKey) {
-            if (opClaim.code === 'refund_in_progress' || opClaim.code === 'claim_already_recorded') {
+            if (opClaim.code === 'refund_in_progress') {
               skippedLocked += 1;
+              continue;
+            }
+            if (opClaim.code === 'claim_already_recorded') {
+              await recordError(row, 'claim_already_recorded_money_owed', 409, {
+                flagReview: true,
+                reviewRefundId: opClaim.existingOp?.refund_id || null
+              });
               continue;
             }
             await recordError(row, opClaim.code, opClaim.status);
@@ -1187,7 +1598,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           }
           activeOpKey = opClaim.opKey;
           activeSeq = opClaim.seq ?? 1;
-          activeClaimKey = idempotencyKey;
+          activeClaimKey = effectiveIdemp;
         }
 
         // Re-check lock ownership immediately before sending money.
@@ -1232,7 +1643,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
 
         const stripeRefund = await stripeRes.json().catch(() => null);
         if (!stripeRes.ok || !stripeRefund?.id) {
-          if (stripeRes.status >= 400 && stripeRes.status < 500) {
+          if (isDefiniteProviderRefusal(stripeRes.status)) {
             await transitionOp(sb, {
               key: activeOpKey,
               fromStates: ['op_deposit_refund:creating'],
@@ -1248,15 +1659,38 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         refundId = String(stripeRefund.id);
         if (typeof stripeRefund.charge === 'string') resolvedChargeId = stripeRefund.charge;
         const mapped = mapStripeRefundStatus(stripeRefund.status);
-        entryState = mapped === 'settled' ? 'settled' : 'pending';
-
-        await mergeDepositLedger(
+        const postMerge = await mergeDepositLedger(
           sb,
           row.id,
           depositCap,
-          [{ id: refundId, cents: effectiveAmountCents, state: mapped, source: 'stripe', chargeId: resolvedChargeId }],
+          [{ id: refundId, cents: effectiveAmountCents, state: mapped, source: 'stripe', chargeId: resolvedChargeId, verifiedFromProvider: true }],
           nowIso
         );
+        if (!postMerge.ok) {
+          await recordError(row, 'refund_ledger_unavailable', postMerge.status);
+          continue;
+        }
+        finalLedger = postMerge.ledger;
+
+        if (mapped === 'failed' || mapped === 'canceled') {
+          await transitionOp(sb, {
+            key: activeOpKey,
+            fromStates: ['op_deposit_refund:creating'],
+            toState: mapped === 'canceled' ? 'op_deposit_refund:canceled' : 'op_deposit_refund:failed',
+            paymentIntentId: row.deposit_payment_intent_id,
+            chargeId: `dep:${row.id}`,
+            refundId,
+            summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'stripe', error_code: 'refund_failed_immediate', started_at: nowIso },
+            nowIso
+          });
+          if (finalLedger.settledCents < depositCap) {
+            await flagDepositRefundFailedNeedsReview(sb, row, finalLedger, refundId, nowIso, 'refund_failed_needs_review', 'refund_failed_immediate');
+          }
+          depositIssues.push({ code: 'refund_failed_needs_review', ref: safeRef(row.deposit_ref || row.id) });
+          continue;
+        }
+
+        entryState = mapped === 'settled' ? 'settled' : 'pending';
         await transitionOp(sb, {
           key: activeOpKey,
           fromStates: ['op_deposit_refund:creating'],
@@ -1264,38 +1698,49 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           paymentIntentId: row.deposit_payment_intent_id,
           chargeId: `dep:${row.id}`,
           refundId,
-          summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'stripe' },
+          summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'stripe', started_at: nowIso },
           nowIso
         });
       }
 
       if (entryState === 'settled') {
-        const depPatch = {
-          deposit_status: 'refunded_full',
-          deposit_charge_id: resolvedChargeId,
-          deposit_refund_id: refundId,
-          stripe_refund_id: refundId,
-          refunded_amount_cents: depositCap,
-          refunded_at: nowIso,
-          auto_refund_attempted_at: nowIso,
-          auto_refund_error: null,
-          updated_at: nowIso
-        };
-        await syncLinkedBookingForDeposit(sb, row, {
-          deposit_status: 'refunded_full',
-          deposit_released_at: nowIso,
-          deposit_charge_id: resolvedChargeId,
-          deposit_refund_id: refundId,
-          stripe_refund_id: refundId,
-          refunded_amount_cents: depositCap,
-          refunded_at: nowIso,
-          updated_at: nowIso
-        });
-        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
-          method: 'PATCH',
-          headers: { ...dbHeaders, Prefer: 'return=representation' },
-          body: JSON.stringify(depPatch)
-        }), 'ovr_security_deposits');
+        const settledNow = Math.min(depositCap, finalLedger.settledCents);
+        if (settledNow > 0) {
+          const isFull = depositCap > 0 && settledNow >= depositCap;
+          const nextStatus = isFull ? 'refunded_full' : 'refunded_partial';
+          const depPatch: Record<string, unknown> = {
+            deposit_status: nextStatus,
+            deposit_charge_id: resolvedChargeId,
+            deposit_refund_id: refundId,
+            stripe_refund_id: refundId,
+            refunded_amount_cents: settledNow,
+            refunded_at: nowIso,
+            auto_refund_attempted_at: nowIso,
+            ...(isFull ? { auto_refund_error: null } : {}),
+            updated_at: nowIso
+          };
+          await syncLinkedBookingForDeposit(sb, row, {
+            deposit_status: nextStatus,
+            ...(isFull ? { deposit_released_at: nowIso } : {}),
+            deposit_charge_id: resolvedChargeId,
+            deposit_refund_id: refundId,
+            stripe_refund_id: refundId,
+            refunded_amount_cents: settledNow,
+            refunded_at: nowIso,
+            updated_at: nowIso
+          });
+          await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+            method: 'PATCH',
+            headers: { ...dbHeaders, Prefer: 'return=representation' },
+            body: JSON.stringify(depPatch)
+          }), 'ovr_security_deposits');
+          if (isFull) {
+            await resolveDepositReviewOp(sb, row.id, row.deposit_ref, 'deposit_refunded_full', nowIso, {
+              resolveRefundNeedsReview: true,
+              ackFailed: true
+            });
+          }
+        }
       }
 
       refunded += 1;
@@ -1328,14 +1773,17 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   const { sweep, needsPerson } = await runSafetySweep({
     sb,
     dryRun,
+    includeAllOpen,
     sweepLimit,
     nowMs,
     nowIso,
+    stripeSecret,
     lodgifyApiKey,
     paypalClientId,
     paypalClientSecret,
     paypalApiBase,
-    getPaypalToken: getPaypalTokenMemo
+    getPaypalToken: getPaypalTokenMemo,
+    extraCandidates: depositIssues
   });
 
   const responsePayload = {

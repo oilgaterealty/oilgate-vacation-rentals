@@ -42,36 +42,45 @@ What happens immediately after rolling back the static site while the **new** Ed
 Run these read-only queries in the Supabase SQL Editor before rolling back any Edge Function:
 
 ```sql
--- 1. Bookings still in flight or not synced to Lodgify
+-- 1. Bookings still in flight or not synced to Lodgify (excludes old never-paid pending_payment rows)
 SELECT booking_ref, property_id, payment_status, lodgify_sync_status, lodgify_sync_error,
        stripe_payment_intent_id, paypal_order_id, deposit_status, created_at, updated_at
 FROM public.ovr_bookings
-WHERE payment_status IN ('pending_payment', 'processing')
+WHERE payment_status = 'processing'
    OR (payment_status = 'paid' AND COALESCE(lodgify_sync_status, '') <> 'synced')
+   OR (
+        payment_status = 'pending_payment'
+        AND updated_at >= NOW() - INTERVAL '7 days'
+        AND (stripe_payment_intent_id IS NOT NULL OR paypal_order_id IS NOT NULL)
+      )
 ORDER BY updated_at DESC;
 
 -- 2. Open/in-progress operation journal rows (Lodgify, PayPal, points, refunds, locks, reviews)
+--    Excludes stale op_paypal:pending rows older than 7 days.
 SELECT stripe_event_id, event_type, payment_intent_id, charge_id, refund_id,
        payload_summary, received_at
 FROM public.ovr_payment_events
 WHERE stripe_event_id LIKE 'op:%'
-  AND event_type IN (
-    'op_lodgify:creating',
-    'op_lodgify:created',
-    'op_lodgify:reconciling',
-    'op_lodgify:needs_review',
-    'op_paypal:pending',
-    'op_paypal:processing',
-    'op_points:reserved',
-    'op_points:needs_review',
-    'op_deposit_refund:creating',
-    'op_deposit_refund:pending',
-    'op_deposit_refund:needs_review',
-    'op_deposit_review:needs_review',
-    'op_deposit_lock:refunding',
-    'op_deposit_lock:auto_refund',
-    'op_deposit_lock:claim_hold',
-    'op_deposit_lock:webhook'
+  AND (
+    event_type IN (
+      'op_lodgify:creating',
+      'op_lodgify:created',
+      'op_lodgify:reconciling',
+      'op_lodgify:needs_review',
+      'op_paypal:processing',
+      'op_points:reserved',
+      'op_points:needs_review',
+      'op_deposit_refund:creating',
+      'op_deposit_refund:pending',
+      'op_deposit_refund:needs_review',
+      'op_deposit_pending:active',
+      'op_deposit_review:needs_review',
+      'op_deposit_lock:refunding',
+      'op_deposit_lock:auto_refund',
+      'op_deposit_lock:claim_hold',
+      'op_deposit_lock:webhook'
+    )
+    OR (event_type = 'op_paypal:pending' AND received_at >= NOW() - INTERVAL '7 days')
   )
 ORDER BY received_at DESC;
 ```
