@@ -806,3 +806,224 @@ test('Finding 7b: deposit-only refuses missing or 1-cent-off expectedTotalCents 
   );
   assert.equal(rCard95.status, 409, '95-night deposit-only must reject $100 (real tier is $1,000)');
 });
+
+// ============================================================
+// Findings 1, 9, 19: Stripe durable rows before secret, monotonic webhook, verified-only customers
+// ============================================================
+
+test('Finding 1a: missing DB config returns 503 with zero Stripe PI created', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const env = makeMarkerEnv({ SUPABASE_URL: '', SUPABASE_SERVICE_ROLE_KEY: '' });
+  let stripeCalls = 0;
+  const res = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'security_deposit_only',
+        propertyId: '603326',
+        channelSource: 'airbnb',
+        lodgifyReservationId: 'RES-1A',
+        departure: '2027-02-10',
+        expectedTotalCents: 10000
+      })
+    }),
+    { env, now: () => new Date('2026-12-27T06:00:00Z'), fetchImpl: async () => { stripeCalls += 1; return new Response('{}'); } }
+  );
+  assert.equal(res.status, 503);
+  assert.equal(stripeCalls, 0);
+});
+
+test('Finding 1b: booking POST 500 or deposit POST 500 suppresses clientSecret and cancels Stripe PI', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+
+  for (const failTable of ['ovr_bookings', 'ovr_security_deposits']) {
+    const db = createStrictFakeSupabase({ failOnce: [{ method: 'POST', table: failTable, status: 500 }] });
+    let canceled = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v2/availability/')) {
+        return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+      }
+      if (u.includes('/v2/quote/')) {
+        return new Response(JSON.stringify([{
+          property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+          room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+        }]), { status: 200 });
+      }
+      if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: `pi_fail_${failTable}`, client_secret: 'pi_secret_must_not_leak' }), { status: 200 });
+      }
+      if (u.includes(`/v1/payment_intents/pi_fail_${failTable}/cancel`) && init?.method === 'POST') {
+        canceled.push(u);
+        return new Response(JSON.stringify({ id: `pi_fail_${failTable}`, status: 'canceled' }), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    };
+
+    const res = await handleCreatePaymentIntent(
+      new Request('https://fake.local/cpi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'stay_with_deposit',
+          propertyId: '603326',
+          arrival: '2027-02-01',
+          departure: '2027-02-04',
+          guests: 2,
+          expectedTotalCents: 52094,
+          guestName: 'Pat Guest',
+          guestEmail: 'pat@example.invalid'
+        })
+      }),
+      { env, now, fetchImpl }
+    );
+    const txt = await res.text();
+    assert.equal(res.status, 503, `expected 503 when ${failTable} POST fails, got ${res.status}`);
+    assert.ok(!txt.includes('pi_secret_must_not_leak'), `clientSecret leaked on ${failTable} failure`);
+    assert.equal(canceled.length, 1, `expected Stripe PI cancel on ${failTable} failure`);
+  }
+});
+
+test('Finding 1c: webhook payment_intent.succeeded for known stay with missing booking row or missing deposit row returns retryable 5xx and does not record event', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_security_deposits: [
+        {
+          deposit_ref: 'DEP-ORPHAN-1', property_id: '603326', guest_name: 'Pat Guest',
+          guest_email: 'pat@example.invalid', deposit_amount_cents: 10000, deposit_status: 'pending',
+          deposit_payment_intent_id: 'pi_orphan_stay'
+        }
+      ]
+    }
+  });
+  const body = JSON.stringify({
+    id: 'evt_orphan_1',
+    type: 'payment_intent.succeeded',
+    data: {
+      object: {
+        id: 'pi_orphan_stay', amount: 52094, amount_received: 52094, currency: 'usd',
+        metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-MISSING-1' }
+      }
+    }
+  });
+  const ts = Math.floor(now().getTime() / 1000);
+  const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${body}`).digest('hex');
+  const res = await handleStripeWebhook(
+    new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${mac}` }, body }),
+    { env, now, fetchImpl: async (url, init) => db.handleRequest(url, init) }
+  );
+  assert.ok(res.status >= 500, `expected retryable 5xx for missing stay row, got ${res.status}`);
+  assert.equal(db.tables.ovr_payment_events.filter((e) => e.stripe_event_id === 'evt_orphan_1').length, 0);
+});
+
+test('Finding 9: late payment_failed never overwrites paid booking; late succeeded never overwrites refunded deposit', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const cryptoMod = await import('node:crypto');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-f9', booking_ref: 'OVR-F9', property_id: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        nights: 3, guests: 2, guest_name: 'Pat Guest', guest_email: 'pat@example.invalid',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+        deposit_amount_cents: 10000, deposit_status: 'refunded_full', refunded_amount_cents: 10000,
+        stripe_payment_intent_id: 'pi_f9', payment_status: 'paid', lodgify_sync_status: 'synced', lodgify_booking_id: '910099'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-f9', deposit_ref: 'DEP-F9', booking_id: 'bk-f9', booking_ref: 'OVR-F9',
+        property_id: '603326', guest_name: 'Pat Guest', guest_email: 'pat@example.invalid',
+        deposit_amount_cents: 10000, deposit_status: 'refunded_full', refunded_amount_cents: 10000,
+        deposit_payment_intent_id: 'pi_f9'
+      }]
+    }
+  });
+  const sign = (payload) => {
+    const ts = Math.floor(now().getTime() / 1000);
+    const mac = cryptoMod.createHmac('sha256', 'whsec_fake_r3').update(`${ts}.${payload}`).digest('hex');
+    return `t=${ts},v1=${mac}`;
+  };
+  const fetchImpl = async (url, init) => db.handleRequest(url, init);
+
+  const failEvt = JSON.stringify({
+    id: 'evt_f9_late_fail', type: 'payment_intent.payment_failed',
+    data: { object: { id: 'pi_f9', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-F9' } } }
+  });
+  const rFail = await handleStripeWebhook(
+    new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sign(failEvt) }, body: failEvt }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rFail.status, 200);
+  assert.equal(db.tables.ovr_bookings[0].payment_status, 'paid', 'late payment_failed must NOT downgrade paid booking');
+
+  const succEvt = JSON.stringify({
+    id: 'evt_f9_late_succ', type: 'payment_intent.succeeded',
+    data: { object: { id: 'pi_f9', amount: 52094, amount_received: 52094, currency: 'usd', latest_charge: 'ch_f9', metadata: { checkout_mode: 'stay_with_deposit', booking_ref: 'OVR-F9' } } }
+  });
+  const rSucc = await handleStripeWebhook(
+    new Request('https://fake.local/sw', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sign(succEvt) }, body: succEvt }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rSucc.status, 200);
+  assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full', 'late succeeded must NOT overwrite refunded_full deposit');
+  assert.equal(db.tables.ovr_bookings[0].deposit_status, 'refunded_full', 'late succeeded must NOT overwrite refunded_full booking deposit_status');
+});
+
+test('Finding 19: unsigned guest with saveCard=true never looks up Stripe customer by email or receives customer session', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const env = makeMarkerEnv();
+  const db = createStrictFakeSupabase();
+  let customerLookupCalled = false;
+  let customerSessionCalled = false;
+  let piBody = '';
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v1/customers')) {
+      customerLookupCalled = true;
+      return new Response(JSON.stringify({ data: [{ id: 'cus_victim_99' }] }), { status: 200 });
+    }
+    if (u.includes('/v1/customer_sessions')) {
+      customerSessionCalled = true;
+      return new Response(JSON.stringify({ client_secret: 'cs_victim_secret' }), { status: 200 });
+    }
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      piBody = String(init.body || '');
+      return new Response(JSON.stringify({ id: 'pi_f19', client_secret: 'pi_f19_secret' }), { status: 200 });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const res = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'security_deposit_only',
+        propertyId: '603326',
+        channelSource: 'airbnb',
+        lodgifyReservationId: 'RES-F19',
+        departure: '2027-02-10',
+        expectedTotalCents: 10000,
+        saveCard: true,
+        guestName: 'Anon Guest',
+        guestEmail: 'victim@example.invalid'
+      })
+    }),
+    { env, now: () => new Date('2026-12-27T06:00:00Z'), fetchImpl }
+  );
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(customerLookupCalled, false, 'unsigned guest must NEVER trigger Stripe customer lookup by email');
+  assert.equal(customerSessionCalled, false, 'unsigned guest must NEVER receive customer_sessions');
+  assert.equal(json.customerSessionClientSecret, null);
+  assert.ok(!piBody.includes('cus_victim_99'));
+});

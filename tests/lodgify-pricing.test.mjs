@@ -227,8 +227,9 @@ function makeFakeBackendFetch({
       }
       if (u.pathname === '/rest/v1/ovr_security_deposits' && method === 'POST') {
         const body = JSON.parse(String(init.body || '{}'));
-        calls.dbDepositsInsert.push(body);
-        return createJsonResponse([body], 201);
+        const row = { id: `dep-${calls.dbDepositsInsert.length + 1}`, ...body };
+        calls.dbDepositsInsert.push(row);
+        return createJsonResponse([row], 201);
       }
     }
 

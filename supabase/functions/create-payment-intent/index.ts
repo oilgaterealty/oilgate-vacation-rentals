@@ -122,8 +122,12 @@ async function resolveOrCreateStripeCustomer(opts: {
   fetchImpl: typeof fetch;
 }): Promise<{ customerId: string | null; customerSessionClientSecret: string | null }> {
   const { stripeSecret, supabaseUrl, serviceRoleKey, ogUser, guestName, guestEmail, guestPhone, saveCard, fetchImpl } = opts;
-  if (!ogUser && !saveCard) return { customerId: null, customerSessionClientSecret: null };
-  const effectiveEmail = (ogUser?.email || guestEmail || '').trim().toLowerCase();
+  // Security (Finding 19): never look up or attach a Stripe customer by email alone.
+  // Only verified Oilgate ID accounts may use an owned customer profile or saved payment methods.
+  if (!ogUser || !supabaseUrl || !serviceRoleKey) {
+    return { customerId: null, customerSessionClientSecret: null };
+  }
+  const effectiveEmail = (ogUser.email || '').trim().toLowerCase();
   if (!effectiveEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(effectiveEmail)) {
     return { customerId: null, customerSessionClientSecret: null };
   }
@@ -134,39 +138,24 @@ async function resolveOrCreateStripeCustomer(opts: {
   };
 
   let existingCustomerId: string | null = null;
-  if (supabaseUrl && serviceRoleKey && ogUser) {
-    const profRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/guest_payment_profiles?ogid_user_id=eq.${encodeURIComponent(ogUser.id)}&select=stripe_customer_id`,
-      { headers: dbHeaders }
-    ).catch(() => null);
-    if (profRes?.ok) {
-      const rows = await profRes.json().catch(() => []);
-      if (Array.isArray(rows) && rows[0]?.stripe_customer_id) {
-        existingCustomerId = String(rows[0].stripe_customer_id);
-      }
+  const profRes = await fetchImpl(
+    `${supabaseUrl}/rest/v1/guest_payment_profiles?ogid_user_id=eq.${encodeURIComponent(ogUser.id)}&select=stripe_customer_id`,
+    { headers: dbHeaders }
+  ).catch(() => null);
+  if (profRes?.ok) {
+    const rows = await profRes.json().catch(() => []);
+    if (Array.isArray(rows) && rows[0]?.stripe_customer_id) {
+      existingCustomerId = String(rows[0].stripe_customer_id);
     }
   }
 
   let customerId = existingCustomerId;
-  if (!customerId) {
-    const listRes = await fetchImpl(
-      `https://api.stripe.com/v1/customers?email=${encodeURIComponent(effectiveEmail)}&limit=1`,
-      { headers: { 'Authorization': `Bearer ${stripeSecret}` } }
-    ).catch(() => null);
-    if (listRes?.ok) {
-      const listJson = await listRes.json().catch(() => null);
-      if (Array.isArray(listJson?.data) && listJson.data[0]?.id) {
-        customerId = String(listJson.data[0].id);
-      }
-    }
-  }
-
-  if (!customerId) {
+  if (!customerId && saveCard) {
     const cForm = new URLSearchParams();
     cForm.set('email', effectiveEmail);
-    if (guestName || ogUser?.fullName) cForm.set('name', guestName || ogUser?.fullName || '');
-    if (guestPhone || ogUser?.phone) cForm.set('phone', guestPhone || ogUser?.phone || '');
-    if (ogUser?.id) cForm.set('metadata[ogid_user_id]', ogUser.id);
+    if (guestName || ogUser.fullName) cForm.set('name', guestName || ogUser.fullName || '');
+    if (guestPhone || ogUser.phone) cForm.set('phone', guestPhone || ogUser.phone || '');
+    cForm.set('metadata[ogid_user_id]', ogUser.id);
     const createRes = await fetchImpl('https://api.stripe.com/v1/customers', {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -178,7 +167,7 @@ async function resolveOrCreateStripeCustomer(opts: {
     }
   }
 
-  if (customerId && supabaseUrl && serviceRoleKey && ogUser) {
+  if (customerId) {
     await fetchImpl(`${supabaseUrl}/rest/v1/guest_payment_profiles?on_conflict=ogid_user_id`, {
       method: 'POST',
       headers: { ...dbHeaders, 'Prefer': 'resolution=merge-duplicates' },
@@ -194,7 +183,7 @@ async function resolveOrCreateStripeCustomer(opts: {
   }
 
   let customerSessionClientSecret: string | null = null;
-  if (customerId) {
+  if (customerId && (existingCustomerId || saveCard)) {
     const csForm = new URLSearchParams();
     csForm.set('customer', customerId);
     csForm.set('components[payment_element][enabled]', 'true');
@@ -384,6 +373,12 @@ export async function handleCreatePaymentIntent(
   const stripeMode = getEnv('STRIPE_MODE') === 'live' ? 'live' : 'test';
   if (!stripeSecret) {
     return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
+  }
+  const requiredDbUrl = getEnv('SUPABASE_URL') || '';
+  const requiredDbKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+  if (!requiredDbUrl || !requiredDbKey) {
+    safeLog('error', { op: 'stripe_pi_init', status: 503, code: 'db_not_configured' });
+    return jsonResponse(safeErrorPayload('db_not_configured', 'Checkout is temporarily unavailable. Please try again shortly.'), 503, origin);
   }
   if (stripeMode !== 'live' && stripeSecret.startsWith('sk_live_')) {
     return jsonResponse({ error: 'Refused live Stripe secret key while STRIPE_MODE is not live.' }, 500, origin);
@@ -745,7 +740,16 @@ export async function handleCreatePaymentIntent(
     );
   }
 
-  if (supabaseUrl && serviceRoleKey) {
+  const cancelStripeIntentBestEffort = async (piId: string) => {
+    await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}/cancel`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${stripeSecret}` }
+    }).catch(() => {
+      safeLog('error', { op: 'stripe_pi_cancel', status: 503, code: 'stripe_cancel_exception', id: piId });
+    });
+  };
+
+  {
     const dbHeaders = {
       'apikey': serviceRoleKey,
       'Authorization': `Bearer ${serviceRoleKey}`,
@@ -797,11 +801,33 @@ export async function handleCreatePaymentIntent(
           stripe_mode: stripeMode,
           payment_status: 'pending_payment'
         })
-      });
-      if (bookingRes.ok) {
-        const rows = await bookingRes.json().catch(() => []);
-        if (Array.isArray(rows) && rows[0]?.id) createdBookingId = String(rows[0].id);
+      }).catch(() => null);
+      if (!bookingRes || !bookingRes.ok) {
+        safeLog('error', { op: 'stripe_persist_booking', status: bookingRes?.status || 503, code: 'db_unavailable', id: stripeJson.id });
+        await cancelStripeIntentBestEffort(String(stripeJson.id));
+        return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
       }
+      let rows = (await bookingRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (!Array.isArray(rows) || !rows[0]) {
+        const readBack = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(String(stripeJson.id))}&select=id,booking_ref,property_id,total_cents,deposit_amount_cents&limit=1`,
+          { headers: dbHeaders }
+        ).catch(() => null);
+        rows = readBack?.ok ? ((await readBack.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+      }
+      const bRow = Array.isArray(rows) ? rows[0] : null;
+      if (
+        !bRow ||
+        !bRow.id ||
+        String(bRow.property_id) !== String(propertyId) ||
+        Number(bRow.total_cents) !== totalCents ||
+        Number(bRow.deposit_amount_cents ?? 0) !== depositAmountCents
+      ) {
+        safeLog('error', { op: 'stripe_verify_booking', status: 503, code: 'booking_readback_mismatch', id: stripeJson.id });
+        await cancelStripeIntentBestEffort(String(stripeJson.id));
+        return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
+      }
+      createdBookingId = String(bRow.id);
 
       if (pointsRedeemed > 0 && ogUser) {
         safeLog('log', { op: 'points_pending', code: 'points_awaiting_webhook', id: bookingRef });
@@ -809,11 +835,11 @@ export async function handleCreatePaymentIntent(
     }
 
     if (depositAmountCents > 0 && depositRef) {
-      await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
+      const depRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
         method: 'POST',
         headers: {
           ...dbHeaders,
-          'Prefer': 'resolution=ignore-duplicates'
+          'Prefer': 'return=representation,resolution=ignore-duplicates'
         },
         body: JSON.stringify({
           deposit_ref: depositRef,
@@ -838,7 +864,31 @@ export async function handleCreatePaymentIntent(
           deposit_status: 'pending',
           deposit_payment_intent_id: stripeJson.id
         })
-      });
+      }).catch(() => null);
+      if (!depRes || !depRes.ok) {
+        safeLog('error', { op: 'stripe_persist_deposit', status: depRes?.status || 503, code: 'db_unavailable', id: stripeJson.id });
+        await cancelStripeIntentBestEffort(String(stripeJson.id));
+        return jsonResponse(safeErrorPayload('deposit_persist_failed', 'Unable to initialize your deposit. No payment was taken.'), 503, origin);
+      }
+      let depRows = (await depRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (!Array.isArray(depRows) || !depRows[0]) {
+        const readBackDep = await fetchImpl(
+          `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(String(stripeJson.id))}&select=id,deposit_ref,property_id,deposit_amount_cents&limit=1`,
+          { headers: dbHeaders }
+        ).catch(() => null);
+        depRows = readBackDep?.ok ? ((await readBackDep.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+      }
+      const dRow = Array.isArray(depRows) ? depRows[0] : null;
+      if (
+        !dRow ||
+        !dRow.id ||
+        String(dRow.property_id) !== String(propertyId) ||
+        Number(dRow.deposit_amount_cents) !== depositAmountCents
+      ) {
+        safeLog('error', { op: 'stripe_verify_deposit', status: 503, code: 'deposit_readback_mismatch', id: stripeJson.id });
+        await cancelStripeIntentBestEffort(String(stripeJson.id));
+        return jsonResponse(safeErrorPayload('deposit_persist_failed', 'Unable to initialize your deposit. No payment was taken.'), 503, origin);
+      }
     }
   }
 
