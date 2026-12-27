@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import vm from 'node:vm';
+import { stripTypeScriptTypes } from 'node:module';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -3571,5 +3572,599 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
       true,
       'Documents current mojibake defect pending owner-approved fix in protected direct/index.html'
     );
+  });
+});
+
+describe('Account photo ID verification contract (assets/account.js & didit-create-session)', () => {
+  const ACCOUNT_JS_SRC = fs.readFileSync(path.join(ROOT, 'assets/account.js'), 'utf8');
+  const DIDIT_FN_SRC = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-create-session/index.ts'), 'utf8');
+  const DIDIT_FN_JS = stripTypeScriptTypes(DIDIT_FN_SRC);
+  const ACCOUNT_ORIGIN = 'https://vacationrentals.oilgaterealty.com';
+
+  function makeFakeAccountPayload({ idVerified = false, bookingRef = 'OVR-270210-U1' } = {}) {
+    return {
+      profile: {
+        oilgate_user_id: 'og-user-fake-42',
+        name: 'Avery Guest',
+        email: 'avery.guest@example.test',
+        phone: '(330) 555-0142',
+        avatar_url: null,
+        avatar_color: '#012342',
+        id_verified: idVerified,
+        id_verified_at: idVerified ? '2026-12-27T12:00:00Z' : null,
+        saved_payment_methods: [],
+      },
+      stays: {
+        upcoming: bookingRef
+          ? [
+              {
+                booking_ref: bookingRef,
+                property_id: '603326',
+                unit_name: 'Oakdale / Unit 1',
+                check_in: '2027-02-10',
+                check_out: '2027-02-12',
+                nights: 2,
+                guests: 2,
+                total_cents: 26800,
+                deposit_cents: 10000,
+                deposit_status: 'held',
+                id_verified: idVerified,
+              },
+            ]
+          : [],
+        past: [],
+      },
+      loyalty: { points_balance: 0, dollar_value_cents: 0, ledger: [] },
+      referrals: { referral_code: 'OG-FAKE42', referral_url: `${ACCOUNT_ORIGIN}/direct/?ref=OG-FAKE42`, stats: {} },
+    };
+  }
+
+  function createAccountRuntime({ fetchImpl, token = 'fake-jwt-token' }) {
+    const windowListeners = new Map();
+    const timers = [];
+    let verifyBtn = null;
+    let diditMsg = null;
+    let currentHtml = '';
+
+    const makeButton = (initialText) => {
+      const listeners = new Map();
+      return {
+        disabled: false,
+        textContent: initialText,
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async clickAsync() {
+          const fns = listeners.get('click') || [];
+          for (const fn of fns) {
+            await fn({ type: 'click', target: this, preventDefault() {} });
+          }
+        },
+      };
+    };
+
+    const root = {
+      get innerHTML() {
+        return currentHtml;
+      },
+      set innerHTML(val) {
+        currentHtml = String(val);
+        verifyBtn = currentHtml.includes('data-acct-verify-id')
+          ? makeButton('Verify Photo ID (30 sec)')
+          : null;
+        diditMsg = currentHtml.includes('data-acct-didit-msg')
+          ? { hidden: true, textContent: '' }
+          : null;
+      },
+      querySelector(sel) {
+        if (sel === '[data-acct-verify-id]') return verifyBtn;
+        if (sel === '[data-acct-didit-msg]') return diditMsg;
+        return null;
+      },
+    };
+
+    const previewBanner = { hidden: true };
+    const location = {
+      origin: ACCOUNT_ORIGIN,
+      href: `${ACCOUNT_ORIGIN}/account.html`,
+      search: '',
+      reload() {},
+    };
+
+    const windowObj = {
+      location,
+      OilgateAccount: {
+        getState: () => ({ signedIn: true }),
+        getToken: async () => token,
+        openAuthModal: () => {},
+        signOut: () => {},
+      },
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of windowListeners.get(ev.type) || []) fn(ev);
+      },
+    };
+
+    const documentObj = {
+      readyState: 'complete',
+      querySelector(sel) {
+        if (sel === '[data-acct-root]') return root;
+        if (sel === '[data-acct-preview-pill]') return previewBanner;
+        return null;
+      },
+      addEventListener() {},
+      execCommand() {},
+    };
+
+    const sandbox = {
+      window: windowObj,
+      document: documentObj,
+      navigator: {},
+      URL,
+      URLSearchParams,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      RegExp,
+      Error,
+      JSON,
+      encodeURIComponent,
+      fetch: fetchImpl,
+      console,
+      setTimeout: (fn, ms) => {
+        const id = setTimeout(fn, ms);
+        timers.push(id);
+        return id;
+      },
+      clearTimeout,
+    };
+
+    vm.runInNewContext(ACCOUNT_JS_SRC, sandbox, { filename: 'assets/account.js' });
+
+    const flushInitialLoad = async () => {
+      for (const id of timers.splice(0)) clearTimeout(id);
+      windowObj.dispatchEvent({ type: 'og-account:changed' });
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+        if (currentHtml && !currentHtml.includes('acct-loading')) break;
+      }
+    };
+
+    const cleanup = () => {
+      for (const id of timers.splice(0)) clearTimeout(id);
+    };
+
+    return {
+      root,
+      location,
+      getVerifyBtn: () => verifyBtn,
+      getDiditMsg: () => diditMsg,
+      flushInitialLoad,
+      cleanup,
+    };
+  }
+
+  function createDiditSessionHandler({ env = {}, fetchImpl }) {
+    let servedHandler = null;
+    const sandbox = {
+      Deno: {
+        env: {
+          get: (key) => (Object.prototype.hasOwnProperty.call(env, key) ? env[key] : undefined),
+        },
+        serve: (fn) => {
+          servedHandler = fn;
+        },
+      },
+      fetch: fetchImpl,
+      Request,
+      Response,
+      Headers,
+      URL,
+      URLSearchParams,
+      btoa,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      RegExp,
+      Error,
+      JSON,
+      encodeURIComponent,
+      console: { log() {}, warn() {}, error() {} },
+    };
+
+    vm.runInNewContext(DIDIT_FN_JS, sandbox, { filename: 'supabase/functions/didit-create-session/index.ts' });
+    assert.equal(typeof servedHandler, 'function', 'didit-create-session/index.ts must register a Deno.serve handler');
+    return servedHandler;
+  }
+
+  test('1. Clicking [data-acct-verify-id] sends canonical camelCase keys and redirects to verificationUrl', async () => {
+    const calls = [];
+    const runtime = createAccountRuntime({
+      fetchImpl: async (url, opts = {}) => {
+        calls.push({ url, opts });
+        if (String(url).includes('/guest-account')) {
+          return new Response(JSON.stringify(makeFakeAccountPayload({ idVerified: false })), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (String(url).includes('/didit-create-session')) {
+          return new Response(
+            JSON.stringify({
+              configured: true,
+              alreadyVerified: false,
+              sessionId: 'didit-sess-101',
+              verificationUrl: 'https://verify.didit.example/session/didit-sess-101',
+              status: 'pending',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      },
+    });
+
+    try {
+      await runtime.flushInitialLoad();
+      const btn = runtime.getVerifyBtn();
+      assert.ok(btn, 'Unverified signed-in guest must see [data-acct-verify-id] button');
+
+      await btn.clickAsync();
+
+      const diditCall = calls.find((c) => String(c.url).includes('/didit-create-session'));
+      assert.ok(diditCall, 'Click handler must POST to didit-create-session');
+      assert.equal(diditCall.opts.method, 'POST');
+      assert.equal(diditCall.opts.headers.Authorization, 'Bearer fake-jwt-token');
+
+      const sent = JSON.parse(diditCall.opts.body);
+      assert.deepEqual(sent, {
+        bookingRef: 'OVR-270210-U1',
+        guestEmail: 'avery.guest@example.test',
+        guestName: 'Avery Guest',
+        guestPhone: '(330) 555-0142',
+        oilgateUserId: 'og-user-fake-42',
+        returnUrl: `${ACCOUNT_ORIGIN}/account.html?didit_return=1`,
+      });
+      for (const legacyKey of ['booking_ref', 'guest_email', 'guest_name', 'guest_phone', 'oilgate_user_id', 'return_url']) {
+        assert.equal(Object.prototype.hasOwnProperty.call(sent, legacyKey), false, `Request must not send legacy key ${legacyKey}`);
+      }
+
+      assert.equal(
+        runtime.location.href,
+        'https://verify.didit.example/session/didit-sess-101',
+        'Clicking [data-acct-verify-id] must redirect to out.verificationUrl'
+      );
+    } finally {
+      runtime.cleanup();
+    }
+  });
+
+  test('2. When didit-create-session returns alreadyVerified: true, assets/account.js reloads the dashboard without throwing', async () => {
+    let accountLoads = 0;
+    const runtime = createAccountRuntime({
+      fetchImpl: async (url) => {
+        if (String(url).includes('/guest-account')) {
+          accountLoads += 1;
+          return new Response(
+            JSON.stringify(makeFakeAccountPayload({ idVerified: accountLoads >= 2 })),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (String(url).includes('/didit-create-session')) {
+          return new Response(
+            JSON.stringify({
+              alreadyVerified: true,
+              status: 'approved',
+              doorCodeEligible: true,
+              verifiedAt: '2026-12-27T12:00:00Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      },
+    });
+
+    try {
+      await runtime.flushInitialLoad();
+      assert.equal(accountLoads, 1);
+      const btn = runtime.getVerifyBtn();
+      assert.ok(btn, 'Initial stale unverified view must render verify button');
+
+      await btn.clickAsync();
+
+      assert.equal(accountLoads, 2, 'alreadyVerified: true must trigger loadAndRender dashboard reload');
+      assert.equal(runtime.location.href, `${ACCOUNT_ORIGIN}/account.html`, 'alreadyVerified: true must not redirect away');
+      assert.equal(runtime.getVerifyBtn(), null, 'Reloaded verified dashboard must replace verify button');
+      assert.ok(runtime.root.innerHTML.includes('data-acct-id-verified'), 'Reloaded dashboard must show verified badge');
+    } finally {
+      runtime.cleanup();
+    }
+  });
+
+  test('3. When didit-create-session returns an error, assets/account.js displays the error and re-enables the button', async () => {
+    const runtime = createAccountRuntime({
+      fetchImpl: async (url) => {
+        if (String(url).includes('/guest-account')) {
+          return new Response(JSON.stringify(makeFakeAccountPayload({ idVerified: false })), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (String(url).includes('/didit-create-session')) {
+          return new Response(
+            JSON.stringify({ error: 'Unable to start verification session right now.' }),
+            { status: 502, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      },
+    });
+
+    try {
+      await runtime.flushInitialLoad();
+      const btn = runtime.getVerifyBtn();
+      await btn.clickAsync();
+
+      const msg = runtime.getDiditMsg();
+      assert.equal(msg.hidden, false, 'Error banner must become visible on failure');
+      assert.equal(msg.textContent, 'Unable to start verification session right now.');
+      assert.equal(btn.disabled, false, 'Verify button must re-enable after error');
+      assert.equal(btn.textContent, 'Verify Photo ID (30 sec)', 'Verify button label must be restored after error');
+      assert.equal(runtime.location.href, `${ACCOUNT_ORIGIN}/account.html`, 'Error must not redirect');
+    } finally {
+      runtime.cleanup();
+    }
+  });
+
+  test('4. didit-create-session accepts camelCase and snake_case fallback requests, handles already-verified profiles, and rejects missing identifiers with HTTP 400', async () => {
+    const fakeSupabaseUrl = 'https://fake-supabase.local';
+    const baseEnv = {
+      SUPABASE_URL: fakeSupabaseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: 'fake-service-role-key',
+      DIDIT_API_KEY: 'fake-didit-key',
+      DIDIT_WORKFLOW_ID: 'fake-workflow-id',
+    };
+
+    // 4a. Missing both email and userId -> HTTP 400
+    const handler400 = createDiditSessionHandler({
+      env: baseEnv,
+      fetchImpl: async () => {
+        throw new Error('No downstream fetch should occur when identifiers are missing');
+      },
+    });
+    const badRes = await handler400(
+      new Request('https://fake-edge.local/didit-create-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', origin: ACCOUNT_ORIGIN },
+        body: JSON.stringify({ bookingRef: 'OVR-EMPTY', booking_ref: 'OVR-EMPTY' }),
+      })
+    );
+    assert.equal(badRes.status, 400, 'Empty email and userId must return HTTP 400');
+    assert.deepEqual(await badRes.json(), { error: 'guestEmail or oilgateUserId is required' });
+
+    // 4b. Canonical camelCase new session
+    let diditPosted = null;
+    const handlerCamel = createDiditSessionHandler({
+      env: baseEnv,
+      fetchImpl: async (url, opts = {}) => {
+        const u = String(url);
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_payment_profiles`)) {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u === 'https://verification.didit.me/v3/session/') {
+          diditPosted = JSON.parse(opts.body);
+          return new Response(
+            JSON.stringify({ session_id: 'sess-camel-1', url: 'https://verify.didit.example/camel-1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/ovr_bookings`)) {
+          return new Response(JSON.stringify([{ deposit_cents: 10000 }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_id_verifications`)) {
+          return new Response(JSON.stringify([{ id: 'ver-row-1' }]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        throw new Error(`Unexpected fetch in camelCase test: ${u}`);
+      },
+    });
+    const camelRes = await handlerCamel(
+      new Request('https://fake-edge.local/didit-create-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', origin: ACCOUNT_ORIGIN },
+        body: JSON.stringify({
+          bookingRef: 'OVR-CAMEL-1',
+          guestName: 'Avery Guest',
+          guestEmail: 'AVERY@EXAMPLE.TEST',
+          guestPhone: '(330) 555-0142',
+          oilgateUserId: 'og-user-camel',
+          returnUrl: `${ACCOUNT_ORIGIN}/account.html?didit_return=1`,
+          // Legacy aliases present simultaneously must yield to camelCase
+          booking_ref: 'OVR-IGNORED',
+          guest_email: 'ignored@example.test',
+          oilgate_user_id: 'og-user-ignored',
+        }),
+      })
+    );
+    assert.equal(camelRes.status, 200);
+    const camelBody = await camelRes.json();
+    assert.equal(camelBody.alreadyVerified, false);
+    assert.equal(camelBody.verificationUrl, 'https://verify.didit.example/camel-1');
+    assert.equal(camelBody.sessionId, 'sess-camel-1');
+    assert.equal(camelBody.status, 'pending');
+    assert.equal(diditPosted.vendor_data, 'og-user-camel', 'camelCase oilgateUserId must take precedence over snake_case');
+    assert.equal(diditPosted.metadata.booking_ref, 'OVR-CAMEL-1');
+    assert.equal(diditPosted.metadata.guest_email, 'avery@example.test');
+    assert.equal(diditPosted.callback, `${ACCOUNT_ORIGIN}/account.html?didit_return=1`);
+
+    // 4c. Legacy snake_case fallback for cached scripts during rollout
+    let snakeDiditPosted = null;
+    const handlerSnake = createDiditSessionHandler({
+      env: baseEnv,
+      fetchImpl: async (url, opts = {}) => {
+        const u = String(url);
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_payment_profiles`)) {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u === 'https://verification.didit.me/v3/session/') {
+          snakeDiditPosted = JSON.parse(opts.body);
+          return new Response(
+            JSON.stringify({ session_id: 'sess-snake-1', url: 'https://verify.didit.example/snake-1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/ovr_bookings`)) {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_id_verifications`)) {
+          return new Response(JSON.stringify([{ id: 'ver-row-2' }]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        throw new Error(`Unexpected fetch in snake_case test: ${u}`);
+      },
+    });
+    const snakeRes = await handlerSnake(
+      new Request('https://fake-edge.local/didit-create-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', origin: ACCOUNT_ORIGIN },
+        body: JSON.stringify({
+          booking_ref: 'OVR-SNAKE-1',
+          guest_name: 'Cached Guest',
+          guest_email: 'cached@example.test',
+          guest_phone: '3305550199',
+          oilgate_user_id: 'og-user-snake',
+          return_url: `${ACCOUNT_ORIGIN}/account.html?didit_return=1`,
+        }),
+      })
+    );
+    assert.equal(snakeRes.status, 200, 'snake_case fallback payload must succeed without HTTP 400');
+    const snakeBody = await snakeRes.json();
+    assert.equal(snakeBody.alreadyVerified, false);
+    assert.equal(snakeBody.verificationUrl, 'https://verify.didit.example/snake-1');
+    assert.equal(snakeBody.sessionId, 'sess-snake-1');
+    assert.equal(snakeDiditPosted.vendor_data, 'og-user-snake');
+    assert.equal(snakeDiditPosted.metadata.booking_ref, 'OVR-SNAKE-1');
+    assert.equal(snakeDiditPosted.metadata.guest_email, 'cached@example.test');
+    assert.equal(snakeDiditPosted.contact_details.phone, '+13305550199');
+    assert.equal(snakeDiditPosted.callback, `${ACCOUNT_ORIGIN}/account.html?didit_return=1`);
+
+    // 4d. Already-verified profile returns canonical camelCase alreadyVerified: true and patches booking
+    let patchedBookingUrl = null;
+    const handlerVerified = createDiditSessionHandler({
+      env: baseEnv,
+      fetchImpl: async (url, opts = {}) => {
+        const u = String(url);
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_payment_profiles`)) {
+          return new Response(
+            JSON.stringify([{ id_verified: true, id_verified_at: '2026-12-20T15:00:00Z' }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/ovr_bookings`) && opts.method === 'PATCH') {
+          patchedBookingUrl = u;
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        throw new Error(`Unexpected fetch in alreadyVerified test: ${u}`);
+      },
+    });
+    const verifiedRes = await handlerVerified(
+      new Request('https://fake-edge.local/didit-create-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', origin: ACCOUNT_ORIGIN },
+        body: JSON.stringify({
+          booking_ref: 'OVR-VERIFIED-1',
+          guest_email: 'verified@example.test',
+        }),
+      })
+    );
+    assert.equal(verifiedRes.status, 200);
+    assert.deepEqual(await verifiedRes.json(), {
+      alreadyVerified: true,
+      status: 'approved',
+      doorCodeEligible: true,
+      verifiedAt: '2026-12-20T15:00:00Z',
+    });
+    assert.ok(patchedBookingUrl?.includes('booking_ref=eq.OVR-VERIFIED-1'), 'Already-verified profile must patch ovr_bookings');
+  });
+
+  test('5. End-to-end offline contract: assets/account.js click handler wired into didit-create-session handler', async () => {
+    const fakeSupabaseUrl = 'https://fake-supabase.local';
+    const edgeHandler = createDiditSessionHandler({
+      env: {
+        SUPABASE_URL: fakeSupabaseUrl,
+        SUPABASE_SERVICE_ROLE_KEY: 'fake-service-role-key',
+        DIDIT_API_KEY: 'fake-didit-key',
+        DIDIT_WORKFLOW_ID: 'fake-workflow-id',
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_payment_profiles`)) {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u === 'https://verification.didit.me/v3/session/') {
+          return new Response(
+            JSON.stringify({ session_id: 'e2e-sess-99', url: 'https://verify.didit.example/e2e-99' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/ovr_bookings`)) {
+          return new Response(JSON.stringify([{ deposit_cents: 10000 }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.startsWith(`${fakeSupabaseUrl}/rest/v1/guest_id_verifications`)) {
+          return new Response(JSON.stringify([{ id: 'e2e-ver-99' }]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        throw new Error(`Unexpected downstream fetch: ${u}`);
+      },
+    });
+
+    const runtime = createAccountRuntime({
+      fetchImpl: async (url, opts = {}) => {
+        if (String(url).includes('/guest-account')) {
+          return new Response(JSON.stringify(makeFakeAccountPayload({ idVerified: false })), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (String(url).includes('/didit-create-session')) {
+          return edgeHandler(
+            new Request(String(url), {
+              method: opts.method || 'POST',
+              headers: { ...(opts.headers || {}), origin: ACCOUNT_ORIGIN },
+              body: opts.body,
+            })
+          );
+        }
+        throw new Error(`Unexpected client fetch: ${url}`);
+      },
+    });
+
+    try {
+      await runtime.flushInitialLoad();
+      const btn = runtime.getVerifyBtn();
+      assert.ok(btn, 'Unverified guest must see verify button');
+      await btn.clickAsync();
+      assert.equal(
+        runtime.location.href,
+        'https://verify.didit.example/e2e-99',
+        'End-to-end click must succeed without HTTP 400 and redirect to Didit verificationUrl'
+      );
+    } finally {
+      runtime.cleanup();
+    }
   });
 });

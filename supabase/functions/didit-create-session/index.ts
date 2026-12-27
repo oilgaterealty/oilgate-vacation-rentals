@@ -265,12 +265,17 @@ Deno.serve(async (req: Request) => {
   let body: Record<string, unknown> = {};
   try { body = await req.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, origin); }
 
-  const bookingRef = String(body.bookingRef || '').trim();
-  const guestName = String(body.guestName || '').trim();
-  const guestEmail = String(body.guestEmail || '').trim().toLowerCase();
-  const guestPhone = String(body.guestPhone || '').trim();
-  const oilgateUserId = String(body.oilgateUserId || '').trim();
-  const returnUrl = String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
+  const pickField = (primary: unknown, fallback: unknown): string => {
+    const first = primary == null ? '' : String(primary).trim();
+    if (first) return first;
+    return fallback == null ? '' : String(fallback).trim();
+  };
+  const bookingRef = pickField(body?.bookingRef, body?.booking_ref);
+  const guestName = pickField(body?.guestName, body?.guest_name);
+  const guestEmail = pickField(body?.guestEmail, body?.guest_email).toLowerCase();
+  const guestPhone = pickField(body?.guestPhone, body?.guest_phone);
+  const oilgateUserId = pickField(body?.oilgateUserId, body?.oilgate_user_id);
+  const returnUrl = pickField(body?.returnUrl, body?.return_url) || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1';
 
   if (!guestEmail && !oilgateUserId) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);
 
