@@ -9,7 +9,7 @@ import {
   parseStayIntent,
   safeReply,
   sanitizeHistory,
-} from './pepper-core.js?v=20261215fix7';
+} from './pepper-core.js?v=20261226price1';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';
@@ -20,36 +20,11 @@ const ACTIVE_VIDEO_MS = 15000;
 const root = document.querySelector('[data-concierge]');
 if (root) {
   try {
-    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json', import.meta.url));
+    const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261226price1', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
     const knowledge = await knowledgeResp.json();
     const gatewayBase = (knowledge.gatewayBase || 'https://pepper-chat.oilgaterealty.workers.dev').replace(/\/$/, '');
-    let livePricing = null;
-    (async () => {
-      try {
-        const pr = await fetch(new URL('../../data/prices.json', import.meta.url));
-        if (pr.ok) {
-          const pd = await pr.json();
-          const avg = pd?.averages?.direct?.averageNightly;
-          const byProperty = {};
-          const allowed = [];
-          if (pd?.properties && typeof pd.properties === 'object') {
-            for (const [id, prop] of Object.entries(pd.properties)) {
-              const pAvg = prop?.channels?.direct?.averageNightly;
-              if (typeof pAvg === 'number' && Number.isFinite(pAvg)) {
-                byProperty[id] = pAvg;
-                allowed.push(`${pAvg.toFixed(2)}`);
-              }
-            }
-          }
-          if (typeof avg === 'number' && Number.isFinite(avg)) {
-            const formatted = avg.toFixed(2);
-            allowed.push(`${formatted}`);
-            livePricing = { directAvg: formatted, byProperty, allowedAmounts: [...new Set(allowed)] };
-          }
-        }
-      } catch {}
-    })();
+    const livePricing = null;
 
 
     const mediaBase = new URL('../media/', import.meta.url).href;

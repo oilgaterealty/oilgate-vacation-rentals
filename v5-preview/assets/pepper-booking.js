@@ -266,19 +266,17 @@ export function buildDirectBookingUrl(stay, basePath = '/') {
   return qs ? `${basePath}?${qs}#availability` : `${basePath}#availability`;
 }
 
-export function buildStayReply(stay, pricing = null, options = {}) {
+export function buildStayReply(stay, _pricing = null, options = {}) {
   const basePath = options.basePath || '/';
   const unit = stay?.unitId ? UNIT_CATALOG[stay.unitId] : null;
-  const nightlyNum = Number((unit && pricing?.byProperty?.[unit.id]) || pricing?.directAvg || 115.41);
-  const nightlyStr = Number.isFinite(nightlyNum) ? nightlyNum.toFixed(2) : '115.41';
 
   if (!stay?.checkin || !stay?.checkout) {
     const n = stay?.nights || 1;
     const nightWord = n === 1 ? '1 night' : `${n} nights`;
     return {
-      text: `Got it \u2014 ${nightWord}! Tell me which check-in date you'd like (like "next Friday" or "Jan 2"), or tap below to pick your dates directly. Direct stays average $${nightlyStr}/night with no cleaning fees, ever.`,
+      text: `Got it \u2014 ${nightWord}! Tell me which check-in date you'd like (like "next Friday" or "Jan 2"), or tap below to pick your dates directly. The exact price shows at Reserve, with no cleaning fees, ever.`,
       cta: { label: 'Pick dates & Reserve \u2192', href: buildDirectBookingUrl(stay, basePath) },
-      allowedAmounts: [`$${nightlyStr}`],
+      allowedAmounts: [],
     };
   }
 
@@ -286,14 +284,11 @@ export function buildStayReply(stay, pricing = null, options = {}) {
   const nightWord = nights === 1 ? '1 night' : `${nights} nights`;
   const inLabel = formatShortDate(stay.checkin);
   const outLabel = formatShortDate(stay.checkout);
-  const estTotal = (nightlyNum * nights).toFixed(2);
   const guestsLabel = stay.guests ? ` for ${stay.guests} ${stay.guests === 1 ? 'guest' : 'guests'}` : '';
   const unitLine = unit
     ? `${unit.name} (up to ${unit.maxGuests} guests)`
     : 'our three private 3-bedroom Akron homes \u2014 Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests)';
-  const rateLine = nights === 1
-    ? `Direct stays average $${nightlyStr}/night (est. ~$${estTotal} before tax) with no cleaning fees, ever.`
-    : `Direct stays average $${nightlyStr}/night (est. ~$${estTotal} for ${nightWord} before tax) with no cleaning fees, ever.`;
+  const rateLine = 'The exact price shows at Reserve, with no cleaning fees, ever.';
   const hint = stay.explicitDuration ? '' : ' Need a different length or guest count? Just reply (like "2 nights" or "4 guests") and I will update your link.';
 
   return {
@@ -302,7 +297,7 @@ export function buildStayReply(stay, pricing = null, options = {}) {
       label: `Reserve ${inLabel} \u2013 ${outLabel} (${nightWord}) \u2192`,
       href: buildDirectBookingUrl(stay, basePath),
     },
-    allowedAmounts: [`$${nightlyStr}`, `$${estTotal}`],
+    allowedAmounts: [],
   };
 }
 

@@ -298,9 +298,7 @@ function single(knowledge, propertyId, intent, live, seed = 0, message = '') {
   if (intent === 'availability') {
     if (live?.availabilityText) return live.availabilityText;
     const dateLabel = resolveRequestedDateLabel(message);
-    const rateNote = live?.directAvg
-      ? ` Direct stays average $${live.directAvg}/night with no cleaning fees, ever.`
-      : ' Direct stays have no cleaning fees, ever.';
+    const rateNote = ' The exact price shows at Reserve, with no cleaning fees, ever.';
     if (dateLabel) {
       return `For ${dateLabel}, we have three private 3-bedroom homes in Akron: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests).${rateNote} Pick your check-in and check-out dates in the Choose Your Stay box above and click Reserve to see live open dates and instant checkout.`;
     }
@@ -342,4 +340,4 @@ export {
   parseIsoDate,
   parseStayIntent,
   toIsoDate,
-} from './pepper-booking.js?v=20261215fix7';
+} from './pepper-booking.js?v=20261226price1';
