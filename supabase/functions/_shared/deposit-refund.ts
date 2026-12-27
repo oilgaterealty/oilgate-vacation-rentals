@@ -1485,10 +1485,18 @@ export async function fetchAllStripeDepositRefunds(
         const hasSettledAmb = ambiguousEntries.some((e) => e.state === 'settled');
         if (fullRefunded && hasSettledAmb) {
           const cap = Math.max(0, Math.round(Number(row.deposit_amount_cents || 0)));
+          let settledSum = allEntries.reduce((s, e) => s + (e.state === 'settled' ? e.cents : 0), 0);
+          let lastAmbIdx = -1;
           for (const ae of ambiguousEntries) {
             if (ae.state !== 'settled') continue;
             const { chargeObj: _drop, ...clean } = ae;
-            allEntries.push({ ...clean, cents: Math.min(clean.cents, cap) });
+            const amt = Math.min(clean.cents, cap);
+            allEntries.push({ ...clean, cents: amt });
+            settledSum += amt;
+            lastAmbIdx = allEntries.length - 1;
+          }
+          if (lastAmbIdx >= 0 && settledSum < cap) {
+            allEntries[lastAmbIdx] = { ...allEntries[lastAmbIdx], cents: cap };
           }
         } else {
           safeLog('error', { op: 'stripe_list_refunds', status: 409, code: 'ambiguous_refund_attribution', id: row.id });
@@ -1737,9 +1745,17 @@ export async function fetchPayPalDepositRefunds(
     const hasSettledAmb = ambiguousEntries.some((e) => e.state === 'settled');
     if (isFullCaptureRefund && hasSettledAmb) {
       const cap = Math.max(0, Math.round(Number(row.deposit_amount_cents || 0)));
+      let settledSum = entries.reduce((s, e) => s + (e.state === 'settled' ? e.cents : 0), 0);
+      let lastAmbIdx = -1;
       for (const ae of ambiguousEntries) {
         if (ae.state !== 'settled') continue;
-        entries.push({ ...ae, cents: Math.min(ae.cents, cap) });
+        const amt = Math.min(ae.cents, cap);
+        entries.push({ ...ae, cents: amt });
+        settledSum += amt;
+        lastAmbIdx = entries.length - 1;
+      }
+      if (lastAmbIdx >= 0 && settledSum < cap) {
+        entries[lastAmbIdx] = { ...entries[lastAmbIdx], cents: cap };
       }
     } else {
       safeLog('error', { op: 'paypal_get_capture', status: 409, code: 'ambiguous_refund_attribution', id: row.id });

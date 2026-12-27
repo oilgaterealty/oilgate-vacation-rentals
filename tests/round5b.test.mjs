@@ -957,3 +957,583 @@ test('5B Item 13 (claim tool): retain clears auto_refund_error and closes op_dep
   assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-13r')?.event_type, 'op_deposit_review:resolved');
   assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-failed-ack:dep-5b-13r:re_5b_13r_fail')?.event_type, 'op_deposit_failed_ack:acked');
 });
+
+// ============================================================================
+// GROUP D1: auto-refund-deposits Refund Loop (#1, #3, #4, #5, #10, #11, #12, #13)
+// ============================================================================
+
+function makeAutoReq(body = {}) {
+  return new Request('https://fake.local/auto-refund-deposits', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify(body)
+  });
+}
+
+test('5B Item 1 (auto-refund): claim_already_recorded with money owed, immediate failed POST, and pending-then-failed flag review', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const pastDue = '2027-03-08T12:00:00.000Z';
+
+  // Case A: claim_already_recorded with money still owed -> 409 needsPerson (NOT skipped_locked 200)
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-d1-claim', deposit_ref: 'OVR-DEP-5B-D1-CLM', property_id: '603326',
+          guest_name: 'Fake', guest_email: 'd1clm@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_5b_d1_clm', deposit_charge_id: 'ch_5b_d1_clm'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-refund:dep-5b-d1-claim:1',
+          event_type: 'op_deposit_refund:failed',
+          charge_id: 'dep:dep-5b-d1-claim',
+          refund_id: 're_old_fail',
+          payload_summary: {
+            deposit_id: 'dep-5b-d1-claim', deposit_ref: 'OVR-DEP-5B-D1-CLM',
+            claim_key: 'ovr-auto-refund-dep-5b-d1-claim',
+            idempotency_key: 'ovr-auto-refund-dep-5b-d1-claim',
+            requested_cents: 10000, seq: 1, provider: 'stripe', refund_id: 're_old_fail'
+          }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        throw new Error('must not blindly POST when claim_already_recorded');
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.skipped_locked, 0);
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-5B-D1-CLM' && /claim_already_recorded/.test(x.code)), true);
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-d1-claim')?.event_type, 'op_deposit_review:needs_review');
+  }
+
+  // Case B: immediate failed POST answer on Stripe -> flags review, refunded=0, 409 needsPerson
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-d1-imm-s', deposit_ref: 'OVR-DEP-5B-D1-IMMS', property_id: '603326',
+          guest_name: 'Fake', guest_email: 'd1imms@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_5b_d1_imms', deposit_charge_id: 'ch_5b_d1_imms'
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 're_d1_imms', status: 'failed', amount: 10000, charge: 'ch_5b_d1_imms' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.refunded, 0);
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-5B-D1-IMMS' && x.code === 'refund_failed_needs_review'), true);
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-d1-imm-s')?.event_type, 'op_deposit_review:needs_review');
+  }
+
+  // Case C: immediate failed POST answer on PayPal -> flags review, refunded=0, 409 needsPerson
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-d1-imm-p', deposit_ref: 'OVR-DEP-5B-D1-IMMP', property_id: '603326',
+          guest_name: 'Fake', guest_email: 'd1immp@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'paypal-order:ORD_D1_IMMP', deposit_charge_id: 'paypal:CAP_D1_IMMP'
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'pp_tok' }), { status: 200 });
+      if (u.includes('/v2/payments/captures/CAP_D1_IMMP/refund') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'PPR_D1_IMMP', status: 'FAILED', amount: { value: '100.00', currency_code: 'USD' } }), { status: 201 });
+      }
+      if (u.includes('/v2/payments/captures/CAP_D1_IMMP')) {
+        return new Response(JSON.stringify({ id: 'CAP_D1_IMMP', status: 'COMPLETED', amount: { value: '100.00', currency_code: 'USD' }, refunds: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.refunded, 0);
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-5B-D1-IMMP' && x.code === 'refund_failed_needs_review'), true);
+  }
+
+  // Case D: pending-then-failed refund seen in PayPal history -> flags review + needsPerson
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-d1-pf', deposit_ref: 'OVR-DEP-5B-D1-PF', property_id: '603326',
+          guest_name: 'Fake', guest_email: 'd1pf@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'paypal-order:ORD_D1_PF', deposit_charge_id: 'paypal:CAP_D1_PF'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-ledger:dep-5b-d1-pf',
+          event_type: 'op_deposit_ledger:1',
+          charge_id: 'dep:dep-5b-d1-pf',
+          payload_summary: {
+            deposit_id: 'dep-5b-d1-pf', seq: 1, settled_cents: 0, pending_cents: 10000, reserved_cents: 10000,
+            refunds: { PPR_D1_PF: { cents: 10000, state: 'pending', source: 'paypal' } }
+          }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'pp_tok' }), { status: 200 });
+      if (u.includes('/v2/payments/captures/CAP_D1_PF')) {
+        return new Response(JSON.stringify({
+          id: 'CAP_D1_PF', status: 'COMPLETED', amount: { value: '100.00', currency_code: 'USD' },
+          refunds: [{ id: 'PPR_D1_PF', status: 'FAILED', amount: { value: '100.00', currency_code: 'USD' } }]
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-5B-D1-PF' && x.code === 'refund_failed_needs_review'), true);
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-d1-pf')?.event_type, 'op_deposit_review:needs_review');
+  }
+});
+
+test('5B Item 3 (auto-refund): partial hand-made Stripe refund alerts once-daily (409 then 200) without blocking normal deposits; full-charge refund records refunded_full cleanly', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const pastDue = '2027-03-08T12:00:00.000Z';
+
+  // Partial ambiguous + normal deposit in same run
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [
+          {
+            id: 'bk-d1-amb', booking_ref: 'OVR-BK-D1-AMB', property_id: '603326',
+            arrival: '2027-03-01', departure: '2027-03-03', nights: 2, guests: 2,
+            guest_name: 'Amb', guest_email: 'amb@example.invalid',
+            nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+            total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+            stripe_payment_intent_id: 'pi_d1_amb'
+          },
+          {
+            id: 'bk-d1-ok', booking_ref: 'OVR-BK-D1-OK', property_id: '603326',
+            arrival: '2027-03-01', departure: '2027-03-03', nights: 2, guests: 2,
+            guest_name: 'Ok', guest_email: 'ok@example.invalid',
+            nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+            total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+            stripe_payment_intent_id: 'pi_d1_ok'
+          }
+        ],
+        ovr_security_deposits: [
+          {
+            id: 'dep-d1-amb', deposit_ref: 'OVR-DEP-D1-AMB', booking_id: 'bk-d1-amb', booking_ref: 'OVR-BK-D1-AMB',
+            property_id: '603326', guest_name: 'Amb', guest_email: 'amb@example.invalid',
+            deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+            auto_refund_at: pastDue, claim_hold: false,
+            deposit_payment_intent_id: 'pi_d1_amb', deposit_charge_id: 'ch_d1_amb'
+          },
+          {
+            id: 'dep-d1-ok', deposit_ref: 'OVR-DEP-D1-OK', booking_id: 'bk-d1-ok', booking_ref: 'OVR-BK-D1-OK',
+            property_id: '603326', guest_name: 'Ok', guest_email: 'ok@example.invalid',
+            deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+            auto_refund_at: pastDue, claim_hold: false,
+            deposit_payment_intent_id: 'pi_d1_ok', deposit_charge_id: 'ch_d1_ok'
+          }
+        ]
+      }
+    });
+    let normalPosted = 0;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && u.includes('pi_d1_amb')) {
+        return new Response(JSON.stringify({
+          data: [{ id: 're_d1_amb', amount: 5000, status: 'succeeded', charge: 'ch_d1_amb', metadata: {} }],
+          has_more: false
+        }), { status: 200 });
+      }
+      if (u.includes('/v1/charges/ch_d1_amb')) {
+        return new Response(JSON.stringify({ id: 'ch_d1_amb', amount: 40000, amount_refunded: 5000, refunded: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && u.includes('pi_d1_ok') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        normalPosted += 1;
+        return new Response(JSON.stringify({ id: 're_d1_ok', amount: 10000, status: 'succeeded', charge: 'ch_d1_ok' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const r1 = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r1.status, 409, 'ambiguous deposit must return 409 (NOT 500)');
+    const j1 = await r1.json();
+    assert.equal(j1.errors.length, 0);
+    assert.equal(normalPosted, 1, 'normal deposit must still be refunded');
+    assert.equal(db.tables.ovr_security_deposits.find((d) => d.id === 'dep-d1-ok').deposit_status, 'refunded_full');
+    assert.equal(j1.needsPerson.some((x) => x.ref === 'OVR-DEP-D1-AMB' && /ambiguous_refund_attribution/.test(x.code)), true);
+
+    // Same-day rerun -> 200 deduped!
+    const r2 = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r2.status, 200);
+    const j2 = await r2.json();
+    assert.equal(j2.needsPerson.length, 0);
+  }
+
+  // Full-charge hand-made refund (including split $350 stay + $50 ambiguous = $400/$400) -> 200 refunded_full
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          id: 'bk-d1-full', booking_ref: 'OVR-BK-D1-FULL', property_id: '603326',
+          arrival: '2027-03-01', departure: '2027-03-03', nights: 2, guests: 2,
+          guest_name: 'Full', guest_email: 'full@example.invalid',
+          nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+          total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+          stripe_payment_intent_id: 'pi_d1_full'
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-d1-full', deposit_ref: 'OVR-DEP-D1-FULL', booking_id: 'bk-d1-full', booking_ref: 'OVR-BK-D1-FULL',
+          property_id: '603326', guest_name: 'Full', guest_email: 'full@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_d1_full', deposit_charge_id: 'ch_d1_full'
+        }]
+      }
+    });
+    let posted = 0;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          data: [
+            { id: 're_stay_350', amount: 35000, status: 'succeeded', charge: 'ch_d1_full', metadata: { purpose: 'stay_refund' } },
+            { id: 're_amb_50', amount: 5000, status: 'succeeded', charge: 'ch_d1_full', metadata: {} }
+          ],
+          has_more: false
+        }), { status: 200 });
+      }
+      if (u.includes('/v1/charges/ch_d1_full')) {
+        return new Response(JSON.stringify({ id: 'ch_d1_full', amount: 40000, amount_refunded: 40000, refunded: true }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        posted += 1;
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 200);
+    assert.equal(posted, 0);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 10000);
+  }
+});
+
+test('5B Items 4 & 5 (auto-refund): ledger-lower-than-row crash recovery; manual PayPal stay refund ambiguous until classified then full $100 refunded', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const { handleRefundSecurityDeposit } = await import('../supabase/functions/refund-security-deposit/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const pastDue = '2027-03-08T12:00:00.000Z';
+
+  // Item 4: ledger already failed (settled_cents=0) while row still says refunded_amount_cents=10000 (refunded_partial or collected)
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-d1-4', deposit_ref: 'OVR-DEP-D1-4', property_id: '603326',
+          guest_name: 'Crash', guest_email: 'crash@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 5000, deposit_status: 'refunded_partial',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_d1_4', deposit_charge_id: 'ch_d1_4'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-ledger:dep-d1-4',
+          event_type: 'op_deposit_ledger:2',
+          charge_id: 'dep:dep-d1-4',
+          payload_summary: {
+            deposit_id: 'dep-d1-4', seq: 2, settled_cents: 0, pending_cents: 0, reserved_cents: 0,
+            refunds: { re_d1_4_fail: { cents: 5000, state: 'failed', source: 'stripe' } }
+          }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          data: [{ id: 're_d1_4_fail', amount: 5000, status: 'failed', charge: 'ch_d1_4', metadata: { deposit_id: 'dep-d1-4' } }],
+          has_more: false
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-DEP-D1-4' && x.code === 'refund_failed_needs_review'), true);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 0);
+  }
+
+  // Item 5: manual PayPal stay refund without our metadata -> ambiguous first, then after classify_refund="stay", full $100 refunded!
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          id: 'bk-d1-5', booking_ref: 'OVR-BK-D1-5', property_id: '603326',
+          arrival: '2027-03-01', departure: '2027-03-03', nights: 2, guests: 2,
+          guest_name: 'PP', guest_email: 'pp5@example.invalid',
+          nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+          total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+          paypal_order_id: 'ORD_D1_5'
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-d1-5', deposit_ref: 'OVR-DEP-D1-5', booking_id: 'bk-d1-5', booking_ref: 'OVR-BK-D1-5',
+          property_id: '603326', guest_name: 'PP', guest_email: 'pp5@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'paypal-order:ORD_D1_5', deposit_charge_id: 'paypal:CAP_D1_5'
+        }]
+      }
+    });
+    let postedAmount = null;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'pp_tok' }), { status: 200 });
+      if (u.includes('/v2/payments/captures/CAP_D1_5/refund') && init?.method === 'POST') {
+        const b = JSON.parse(String(init.body || '{}'));
+        postedAmount = b.amount?.value;
+        return new Response(JSON.stringify({ id: 'PPR_D1_5_DEP', status: 'COMPLETED', amount: { value: postedAmount, currency_code: 'USD' } }), { status: 201 });
+      }
+      if (u.includes('/v2/payments/captures/CAP_D1_5')) {
+        return new Response(JSON.stringify({
+          id: 'CAP_D1_5', status: 'PARTIALLY_REFUNDED', amount: { value: '400.00', currency_code: 'USD' },
+          refunds: [{ id: 'PPR_D1_5_STAY', status: 'COMPLETED', amount: { value: '100.00', currency_code: 'USD' } }]
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r1 = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r1.status, 409);
+    assert.equal(postedAmount, null, 'must NOT count ambiguous PayPal refund or short guest');
+
+    const rCls = await handleRefundSecurityDeposit(
+      makeClaimReq({ depositId: 'dep-d1-5', action: 'classify_refund', refundId: 'PPR_D1_5_STAY', attribution: 'stay' }),
+      { env: makeEnv(), now: () => now, fetchImpl }
+    );
+    assert.equal(rCls.status, 200);
+
+    const r2 = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r2.status, 200);
+    assert.equal(postedAmount, '100.00');
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 10000);
+  }
+});
+
+test('5B Items 10, 11, 12, 13 (auto-refund): partial stuck recovery writes refunded_partial, post-ledger fail skips deposit patch, 429 stays creating, refunded_partial returns remaining $60 and closes review', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const pastDue = '2027-03-08T12:00:00.000Z';
+  const staleAt = '2027-03-10T11:30:00.000Z';
+
+  // Item 10a: stuck creating op for $40 partial damage refund -> refunded_partial (4000), NEVER refunded_full (10000)
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-d1-10a', deposit_ref: 'OVR-DEP-D1-10A', property_id: '603326',
+          guest_name: 'Part', guest_email: 'p10a@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_d1_10a', deposit_charge_id: 'ch_d1_10a'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-refund:dep-d1-10a:1',
+          event_type: 'op_deposit_refund:creating',
+          charge_id: 'dep:dep-d1-10a',
+          received_at: staleAt,
+          payload_summary: {
+            deposit_id: 'dep-d1-10a', deposit_ref: 'OVR-DEP-D1-10A', seq: 1,
+            claim_key: 'dmg-40', idempotency_key: 'dmg-40', requested_cents: 4000,
+            provider: 'stripe', started_at: staleAt, updated_at: staleAt
+          }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          data: [{ id: 're_d1_10a', amount: 4000, status: 'succeeded', charge: 'ch_d1_10a', metadata: { op_key: 'op:deposit-refund:dep-d1-10a:1', deposit_id: 'dep-d1-10a' } }],
+          has_more: false
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 200);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_partial');
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 4000);
+  }
+
+  // Item 10b: post-refund ledger write failure skips deposit PATCH (never falsely marks refunded_full)
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-d1-10b', deposit_ref: 'OVR-DEP-D1-10B', property_id: '603326',
+          guest_name: 'LedFail', guest_email: 'p10b@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_d1_10b', deposit_charge_id: 'ch_d1_10b'
+        }]
+      }
+    });
+    let posted = false;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (posted && u.includes('/ovr_payment_events') && (init?.method === 'POST' || init?.method === 'PATCH')) {
+        return new Response('db down', { status: 503 });
+      }
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        posted = true;
+        return new Response(JSON.stringify({ id: 're_d1_10b', amount: 10000, status: 'succeeded', charge: 'ch_d1_10b' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 409);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+  }
+
+  // Item 11: Stripe POST 429 stays creating
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-d1-429', deposit_ref: 'OVR-DEP-D1-429', property_id: '603326',
+          guest_name: 'Temp', guest_email: 'p429@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          auto_refund_at: pastDue, claim_hold: false,
+          deposit_payment_intent_id: 'pi_d1_429', deposit_charge_id: 'ch_d1_429'
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ error: { code: 'rate_limit' } }), { status: 429 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-refund:dep-d1-429:1')?.event_type, 'op_deposit_refund:creating');
+  }
+
+  // Items 12 & 13: refunded_partial ($40) with claim_hold=false returns remaining $60, sets refunded_full, clears auto_refund_error & closes review
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          id: 'bk-d1-12', booking_ref: 'OVR-BK-D1-12', property_id: '603326',
+          arrival: '2027-03-01', departure: '2027-03-03', nights: 2, guests: 2,
+          guest_name: 'Rem', guest_email: 'rem12@example.invalid',
+          nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+          total_cents: 40000, payment_status: 'paid', deposit_status: 'refunded_partial',
+          refunded_amount_cents: 4000, stripe_payment_intent_id: 'pi_d1_12'
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-d1-12', deposit_ref: 'OVR-DEP-D1-12', booking_id: 'bk-d1-12', booking_ref: 'OVR-BK-D1-12',
+          property_id: '603326', guest_name: 'Rem', guest_email: 'rem12@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 4000, deposit_status: 'refunded_partial',
+          auto_refund_at: pastDue, claim_hold: false, auto_refund_error: 'refund_failed_needs_review',
+          deposit_payment_intent_id: 'pi_d1_12', deposit_charge_id: 'ch_d1_12', deposit_refund_id: 're_d1_12_1', stripe_refund_id: 're_d1_12_1'
+        }],
+        ovr_payment_events: [
+          {
+            stripe_event_id: 'op:deposit-ledger:dep-d1-12',
+            event_type: 'op_deposit_ledger:1',
+            charge_id: 'dep:dep-d1-12',
+            payload_summary: {
+              deposit_id: 'dep-d1-12', seq: 1, settled_cents: 4000, pending_cents: 0, reserved_cents: 4000,
+              refunds: { re_d1_12_1: { cents: 4000, state: 'settled', source: 'stripe' } }
+            }
+          },
+          {
+            stripe_event_id: 'op:deposit-review:dep-d1-12',
+            event_type: 'op_deposit_review:needs_review',
+            charge_id: 'dep:dep-d1-12',
+            refund_id: 're_d1_12_fail',
+            payload_summary: { deposit_id: 'dep-d1-12', deposit_ref: 'OVR-DEP-D1-12', failed_refund_id: 're_d1_12_fail', reason_code: 'refund_failed_after_settled' }
+          }
+        ]
+      }
+    });
+    let postedAmt = null;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          data: [{ id: 're_d1_12_1', amount: 4000, status: 'succeeded', charge: 'ch_d1_12', metadata: { deposit_id: 'dep-d1-12' } }],
+          has_more: false
+        }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        const params = new URLSearchParams(String(init.body || ''));
+        postedAmt = Number(params.get('amount'));
+        return new Response(JSON.stringify({ id: 're_d1_12_2', amount: postedAmt, status: 'succeeded', charge: 'ch_d1_12' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
+    assert.equal(r.status, 200);
+    assert.equal(postedAmt, 6000);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 10000);
+    assert.equal(db.tables.ovr_security_deposits[0].auto_refund_error, null);
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-d1-12')?.event_type, 'op_deposit_review:resolved');
+  }
+});
