@@ -1,0 +1,40 @@
+name: OVR Settle Post-Stay Loyalty Rewards
+on:
+  schedule:
+    - cron: '30 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Evaluate eligible completed stays without crediting points or referrals'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  settle-loyalty-rewards:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger settle-loyalty-rewards Edge Function
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          OVR_CRON_SECRET: ${{ secrets.OVR_CRON_SECRET }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${OVR_CRON_SECRET:-}" ]; then
+            echo "ERROR: SUPABASE_URL and/or OVR_CRON_SECRET secrets are not configured."
+            exit 1
+          fi
+
+          ENDPOINT="${SUPABASE_URL%/}/functions/v1/settle-loyalty-rewards"
+          BODY="{\"source\":\"github-actions\",\"dryRun\":${DRY_RUN}}"
+
+          RESPONSE="$(curl --fail-with-body -sS -X POST "${ENDPOINT}" \
+            -H "Authorization: Bearer ${OVR_CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "${BODY}")"
+
+          echo "Loyalty settlement sweep summary:"
+          echo "${RESPONSE}"

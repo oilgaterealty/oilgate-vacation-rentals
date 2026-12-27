@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture: fail-closed Lodgify availability check BEFORE capture,
 // server-side Oilgate ID JWT verification, authoritative total/deposit tier check,
 // payer hydration, dynamic sandbox/live mode, idempotent ovr_bookings insert,
@@ -14,6 +14,10 @@ import {
   cleanGuestPhone,
   type OvrBookingRow
 } from '../_shared/lodgify.ts';
+import {
+  resolveValidReferralOwner,
+  buildReferralInsertPayload
+} from '../_shared/loyalty.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -130,10 +134,13 @@ Deno.serve(async (req: Request) => {
 
   // Verify Oilgate ID JWT if client passes oilgateUserId (never trust unverified client ID)
   let verifiedUserId: string | null = null;
+  let verifiedUserEmail: string | null = null;
   if (body.oilgateUserId || req.headers.get('authorization')) {
     const ogUser = await verifyOilgateUser(req.headers.get('authorization'));
-    if (ogUser) verifiedUserId = ogUser.id;
-    else if (body.oilgateUserId) {
+    if (ogUser) {
+      verifiedUserId = ogUser.id;
+      verifiedUserEmail = ogUser.email;
+    } else if (body.oilgateUserId) {
       return jsonResponse({ error: 'Unverified Oilgate ID session. Please sign in again.' }, 401, origin);
     }
   }
@@ -223,6 +230,24 @@ Deno.serve(async (req: Request) => {
   const dbHeaders = { 'apikey': serviceRoleKey, 'Authorization': `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' };
   const nowIso = new Date().toISOString();
 
+  // Resolve and guard referral attribution (block self-referrals by oilgate_user_id or normalized email)
+  const resolvedReferral = checkoutMode !== 'security_deposit_only'
+    ? await resolveValidReferralOwner(
+      supabaseUrl,
+      dbHeaders,
+      body.referralCode ?? body.referral_code,
+      {
+        oilgateUserId: verifiedUserId,
+        guestEmails: [verifiedUserEmail, ppEmail, rawBodyEmail, guestEmail]
+      }
+    )
+    : { referralCode: null, owner: null, blockedSelfReferral: false };
+  if (resolvedReferral.blockedSelfReferral) {
+    console.warn(`[paypal-capture-order] Blocked self-referral attempt for order ${orderId}`);
+  }
+  const effectiveReferralCode = resolvedReferral.referralCode;
+  const referralOwner = resolvedReferral.owner;
+
   let bookingRow: OvrBookingRow | null = null;
   const existingRes = await fetch(
     `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,total_cents,deposit_cents,deposit_amount_cents,paypal_order_id,lodgify_booking_id,lodgify_reservation_id,lodgify_sync_status&limit=1`,
@@ -264,6 +289,7 @@ Deno.serve(async (req: Request) => {
         payment_status: 'paid',
         payment_method_type: fundingSource,
         paypal_order_id: orderId,
+        referral_code: effectiveReferralCode,
         agreed_terms_at: nowIso,
         updated_at: nowIso
       })
@@ -274,6 +300,25 @@ Deno.serve(async (req: Request) => {
     }
     const inserted = (await insertRes.json().catch(() => [])) as OvrBookingRow[];
     if (Array.isArray(inserted) && inserted[0]) bookingRow = inserted[0];
+
+    // Record valid friend referral attribution (never for self-referrals)
+    if (bookingRow && effectiveReferralCode && referralOwner) {
+      const refPayload = buildReferralInsertPayload({
+        referrerUserId: referralOwner.oilgate_user_id,
+        referralCode: effectiveReferralCode,
+        referredEmail: guestEmail || verifiedUserEmail || null,
+        bookingRef,
+        status: 'booked'
+      });
+      const refIns = await fetch(`${supabaseUrl}/rest/v1/ovr_referrals?on_conflict=booking_ref`, {
+        method: 'POST',
+        headers: { ...dbHeaders, 'Prefer': 'return=minimal,resolution=ignore-duplicates' },
+        body: JSON.stringify(refPayload)
+      });
+      if (!refIns.ok) {
+        console.error(`[paypal-capture-order] failed to insert ovr_referrals HTTP ${refIns.status}`);
+      }
+    }
 
     // Insert ovr_security_deposits row with auto_refund_at so PayPal/Venmo deposits auto-refund
     if (bookingRow && expectedDepositCents > 0) {

@@ -1,4 +1,5 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
+import { normalizeReferralCode, resolveValidReferralOwner } from '../_shared/loyalty.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -77,10 +78,6 @@ const DEFAULT_AUTO_REFUND_DELAY_HOURS = 48;
 const DEFAULT_CHECKOUT_HOUR_UTC = 16; // 11:00 AM Akron EST checkout -> +48h = 2 days post-checkout
 const MAX_AUTO_REFUND_DELAY_HOURS = 336;
 const POINTS_PER_DOLLAR_REDEEM = 2000;
-function normalizeReferralCode(raw: unknown): string | null {
-  const clean = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 32);
-  return clean.length >= 3 ? clean : null;
-}
 
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
@@ -517,12 +514,27 @@ Deno.serve(async (req: Request) => {
   const guestEmail = normalizeGuestEmail(body.guestEmail);
   const guestPhone = cleanGuestPhone(body.guestPhone) || '';
   const saveCard = body.saveCard === true;
-  const referralCode = normalizeReferralCode(body.referralCode ?? body.referral_code);
+  const rawReferralCode = normalizeReferralCode(body.referralCode ?? body.referral_code);
   const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
   const requestedPointsRaw = Number(body.redeemPointsAmount ?? body.pointsToRedeem ?? body.redeemPoints);
   const ogUser = await verifyOilgateUser(req.headers.get('authorization'));
   const supabaseUrlPre = Deno.env.get('SUPABASE_URL') || '';
   const serviceRoleKeyPre = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+
+  let referralCode: string | null = rawReferralCode;
+  if (rawReferralCode && supabaseUrlPre && serviceRoleKeyPre) {
+    const refHeaders = { 'apikey': serviceRoleKeyPre, 'Authorization': `Bearer ${serviceRoleKeyPre}`, 'Content-Type': 'application/json' };
+    const resolvedRef = await resolveValidReferralOwner(supabaseUrlPre, refHeaders, rawReferralCode, {
+      oilgateUserId: ogUser?.id || null,
+      guestEmails: [ogUser?.email, guestEmail]
+    });
+    if (resolvedRef.blockedSelfReferral) {
+      console.warn(`[create-payment-intent] Blocked self-referral attempt for code ${rawReferralCode}`);
+      referralCode = null;
+    } else {
+      referralCode = resolvedRef.referralCode;
+    }
+  }
 
   let pointsRedeemed = 0;
   let pointsDiscountCents = 0;

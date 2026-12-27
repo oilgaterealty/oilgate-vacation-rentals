@@ -1,4 +1,5 @@
 import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone, type OvrBookingRow } from '../_shared/lodgify.ts';
+import { normalizeReferralCode, isSelfReferral, buildReferralInsertPayload } from '../_shared/loyalty.ts';
 // Supabase Edge Function: stripe-webhook
 // Verifies Stripe-Signature HMAC-SHA256, deduplicates stripe_event_id,
 // asserts res.ok on DB writes (returning HTTP 500 on transient failure so Stripe retries),
@@ -194,49 +195,67 @@ async function commitDeferredLoyaltyAndReferral(
     }
   }
 
-  const referralCode = String(meta.referral_code || booking.referral_code || '').trim().toUpperCase();
+  const referralCode = normalizeReferralCode(meta.referral_code || booking.referral_code);
   if (referralCode && bookingRef) {
+    const guestEmails = [
+      guestEmail,
+      typeof booking.guest_email === 'string' ? booking.guest_email : null,
+      typeof meta.guest_email === 'string' ? meta.guest_email : null,
+    ];
+    const ownerAcctRes = await fetch(
+      `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(referralCode)}&select=oilgate_user_id,guest_email,referral_code&limit=1`,
+      { headers: dbHeaders }
+    );
+    await assertDbOk(ownerAcctRes, 'lookup_referral_owner');
+    const owners = (await ownerAcctRes.json().catch(() => [])) as Array<{
+      oilgate_user_id?: string | null;
+      guest_email?: string | null;
+      referral_code?: string | null;
+    }>;
+    const owner = owners[0];
+
+    if (!owner || !owner.oilgate_user_id) {
+      return;
+    }
+
+    if (isSelfReferral(owner, { oilgateUserId, guestEmails })) {
+      console.warn(`[stripe-webhook] Blocked self-referral for booking ${bookingRef} (code ${referralCode})`);
+      return;
+    }
+
     const refCheckRes = await fetch(
-      `${supabaseUrl}/rest/v1/ovr_referrals?booking_ref=eq.${encodeURIComponent(bookingRef)}&limit=1`,
+      `${supabaseUrl}/rest/v1/ovr_referrals?booking_ref=eq.${encodeURIComponent(bookingRef)}&select=id,status,referrer_user_id&limit=1`,
       { headers: dbHeaders }
     );
     await assertDbOk(refCheckRes, 'check_existing_referral');
     const refRows = (await refCheckRes.json().catch(() => [])) as Array<Record<string, unknown>>;
     if (refRows.length > 0) {
-      const patchRefRes = await fetch(
-        `${supabaseUrl}/rest/v1/ovr_referrals?id=eq.${encodeURIComponent(String(refRows[0].id))}`,
-        {
-          method: 'PATCH',
-          headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-          body: JSON.stringify({ status: 'booked', updated_at: new Date().toISOString() }),
-        }
-      );
-      await assertDbOk(patchRefRes, 'confirm_referral_booked');
-    } else {
-      const ownerAcctRes = await fetch(
-        `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?referral_code=eq.${encodeURIComponent(referralCode)}&limit=1`,
-        { headers: dbHeaders }
-      );
-      if (ownerAcctRes.ok) {
-        const owners = (await ownerAcctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-        const owner = owners[0];
-        if (owner) {
-          const insRefRes = await fetch(`${supabaseUrl}/rest/v1/ovr_referrals`, {
-            method: 'POST',
+      const existingStatus = String(refRows[0].status || '').toLowerCase();
+      if (existingStatus === 'clicked') {
+        const patchRefRes = await fetch(
+          `${supabaseUrl}/rest/v1/ovr_referrals?id=eq.${encodeURIComponent(String(refRows[0].id))}`,
+          {
+            method: 'PATCH',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-            body: JSON.stringify({
-              referral_code: referralCode,
-              referrer_email: owner.guest_email || null,
-              referrer_user_id: owner.oilgate_user_id || null,
-              referred_email: guestEmail || null,
-              booking_ref: bookingRef,
-              status: 'booked',
-              points_awarded: 2500,
-            }),
-          });
-          await assertDbOk(insRefRes, 'insert_referral_booked');
-        }
+            body: JSON.stringify({ status: 'booked' }),
+          }
+        );
+        await assertDbOk(patchRefRes, 'confirm_referral_booked');
       }
+    } else {
+      const refPayload = buildReferralInsertPayload({
+        referrerUserId: String(owner.oilgate_user_id),
+        referralCode,
+        referredEmail: guestEmail || null,
+        bookingRef,
+        status: 'booked',
+      });
+      const insRefRes = await fetch(`${supabaseUrl}/rest/v1/ovr_referrals?on_conflict=booking_ref`, {
+        method: 'POST',
+        headers: { ...dbHeaders, 'Prefer': 'return=minimal,resolution=ignore-duplicates' },
+        body: JSON.stringify(refPayload),
+      });
+      await assertDbOk(insRefRes, 'insert_referral_booked');
     }
   }
 }
