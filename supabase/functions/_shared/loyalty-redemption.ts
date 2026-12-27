@@ -4,7 +4,7 @@
 //   - ovr_payment_events holds op:points:<booking_ref> state machine tracking balance_done
 //   - ovr_loyalty_accounts updates use guarded CAS PATCH (points_balance=eq.<read>) retried on 0 rows
 
-import { deterministicUuid, readOp, transitionOp, tryClaimOp, type SupabaseCtx } from './op-journal.ts';
+import { deterministicUuid, listOpsByChargeId, readOp, transitionOp, tryClaimOp, type OpJournalRow, type SupabaseCtx } from './op-journal.ts';
 import { safeLog } from './safe-error.ts';
 
 export interface PointsOpInput {
@@ -14,7 +14,52 @@ export interface PointsOpInput {
   discountCents: number;
   paymentId?: string | null;
   provider: 'stripe' | 'paypal';
+  attemptId?: string | null;
   nowIso?: string;
+}
+
+export async function findOpenAttemptPointsReservations(
+  sb: SupabaseCtx,
+  oilgateUserId: string,
+  attemptId: string | null | undefined
+): Promise<{ ok: boolean; totalPoints: number; ops: OpJournalRow[]; status: number }> {
+  if (!oilgateUserId || !attemptId) return { ok: true, totalPoints: 0, ops: [], status: 200 };
+  const listed = await listOpsByChargeId(sb, `ogid:${oilgateUserId}`);
+  if (!listed.ok) return { ok: false, totalPoints: 0, ops: [], status: listed.status || 503 };
+  const ops = listed.rows.filter(
+    (r) =>
+      String(r.stripe_event_id || '').startsWith('op:points:') &&
+      String(r.event_type || '') === 'op_points:reserved' &&
+      String(r.payload_summary?.claim_key || '') === String(attemptId)
+  );
+  const totalPoints = ops.reduce((sum, r) => {
+    const p = Math.floor(Number(r.payload_summary?.points_redeemed || 0));
+    return sum + (Number.isFinite(p) && p > 0 ? p : 0);
+  }, 0);
+  return { ok: true, totalPoints, ops, status: 200 };
+}
+
+export async function moveAttemptPointsReservations(
+  sb: SupabaseCtx,
+  opts: { oilgateUserId: string; attemptId: string | null | undefined; targetBookingRef: string; nowIso?: string }
+): Promise<{ ok: boolean; releasedCount: number; status: number }> {
+  if (!opts.oilgateUserId || !opts.attemptId) return { ok: true, releasedCount: 0, status: 200 };
+  const found = await findOpenAttemptPointsReservations(sb, opts.oilgateUserId, opts.attemptId);
+  if (!found.ok) return { ok: false, releasedCount: 0, status: found.status };
+  let releasedCount = 0;
+  for (const op of found.ops) {
+    const ref = String(op.payload_summary?.booking_ref || '');
+    if (!ref || ref === opts.targetBookingRef) continue;
+    const rel = await releasePointsReservation(sb, {
+      bookingRef: ref,
+      oilgateUserId: opts.oilgateUserId,
+      reason: 'moved_within_attempt',
+      nowIso: opts.nowIso
+    });
+    if (!rel.ok) return { ok: false, releasedCount, status: rel.status || 503 };
+    releasedCount += 1;
+  }
+  return { ok: true, releasedCount, status: 200 };
 }
 
 export interface PointsOpResult {
@@ -112,7 +157,8 @@ export async function reservePoints(
       points_redeemed: pts,
       points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
       ledger_id: ledgerId,
-      balance_done: false
+      balance_done: false,
+      ...(input.attemptId ? { claim_key: input.attemptId } : {})
     },
     nowIso
   });
@@ -141,7 +187,12 @@ export async function reservePoints(
         key: opKey,
         fromStates: [state],
         toState: 'op_points:reserving',
-        summary: { ...(existing?.payload_summary || {}), ledger_id: ledgerId, balance_done: false },
+        summary: {
+          ...(existing?.payload_summary || {}),
+          ledger_id: ledgerId,
+          balance_done: false,
+          ...(input.attemptId ? { claim_key: input.attemptId } : {})
+        },
         nowIso
       });
       if (!take.ok) {
@@ -238,7 +289,8 @@ export async function reservePoints(
       points_redeemed: pts,
       points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
       ledger_id: ledgerId,
-      balance_done: true
+      balance_done: true,
+      ...(input.attemptId ? { claim_key: input.attemptId } : {})
     },
     nowIso
   });
@@ -365,7 +417,10 @@ export async function finalizePointsRedemption(sb: SupabaseCtx, input: PointsOpI
       points_redeemed: pts,
       points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
       ledger_id: ledgerId,
-      balance_done: true
+      balance_done: true,
+      ...(input.attemptId || cur.row?.payload_summary?.claim_key
+        ? { claim_key: String(input.attemptId || cur.row?.payload_summary?.claim_key) }
+        : {})
     },
     nowIso
   });

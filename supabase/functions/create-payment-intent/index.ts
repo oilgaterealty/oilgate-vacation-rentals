@@ -1,7 +1,7 @@
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
-import { releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
+import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
@@ -530,6 +530,9 @@ export async function handleCreatePaymentIntent(
   const rawAttemptKey = typeof body.attemptKey === 'string'
     ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
+  const cartAttemptId = rawAttemptKey
+    ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
+    : '';
   const previousPiId = typeof body.previousPaymentIntentId === 'string'
     ? body.previousPaymentIntentId.trim().slice(0, 120)
     : '';
@@ -604,6 +607,14 @@ export async function handleCreatePaymentIntent(
       const rows = await loyRes.json().catch(() => []);
       const bal = Array.isArray(rows) && rows[0] ? Number(rows[0].points_balance || 0) : 0;
       verifiedPointsBalance = Number.isFinite(bal) && bal > 0 ? Math.floor(bal) : 0;
+    }
+    // Item 5: count the guest's own open points reservation for this same attempt as available.
+    if (cartAttemptId) {
+      const openRsv = await findOpenAttemptPointsReservations(sbCtx, ogUser.id, cartAttemptId);
+      if (!openRsv.ok) {
+        return jsonResponse(safeErrorPayload('loyalty_unavailable', 'Unable to verify reward points balance right now.'), 503, origin);
+      }
+      verifiedPointsBalance += openRsv.totalPoints;
     }
     if (verifiedPointsBalance >= POINTS_PER_DOLLAR_REDEEM) {
       const availableDollars = Math.floor(verifiedPointsBalance / POINTS_PER_DOLLAR_REDEEM);
@@ -912,10 +923,22 @@ export async function handleCreatePaymentIntent(
     ? (attemptRetrySeq > 1 ? `ovr4-att-${attemptHash}-r${attemptRetrySeq}` : `ovr4-att-${attemptHash}`)
     : `ovr4-${bookingRef || depositRef || 'dep'}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
 
-  // Atomically reserve loyalty points BEFORE creating Stripe PI (Finding 10).
-  // Two unpaid checkouts can never both spend the same balance.
+  // Atomically reserve loyalty points BEFORE creating Stripe PI (Finding 10 & Item 5).
+  // Two unpaid checkouts can never both spend the same balance; same-attempt points move cleanly.
   let reservedPoints = false;
   if (pointsRedeemed > 0 && bookingRef && ogUser?.id) {
+    if (cartAttemptId) {
+      const moved = await moveAttemptPointsReservations(sbCtx, {
+        oilgateUserId: ogUser.id,
+        attemptId: cartAttemptId,
+        targetBookingRef: bookingRef,
+        nowIso: now.toISOString()
+      });
+      if (!moved.ok) {
+        await markAttemptFailed('points_move_failed');
+        return jsonResponse(safeErrorPayload('points_move_failed', 'Unable to update your reward points reservation right now.'), 503, origin);
+      }
+    }
     const rsv = await reservePoints(
       { supabaseUrl, dbHeaders: ptsDbHeaders, fetchImpl },
       {
@@ -924,6 +947,7 @@ export async function handleCreatePaymentIntent(
         points: pointsRedeemed,
         discountCents: pointsDiscountCents,
         provider: 'stripe',
+        attemptId: cartAttemptId || null,
         nowIso: now.toISOString()
       }
     );

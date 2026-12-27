@@ -349,6 +349,7 @@ export async function mountUniversalCheckout({
     redeemRewards: false,
     redeemPoints: 0,
     pointsDiscountCents: 0,
+    reservedPointsForAttempt: 0,
     submitting: false,
     stripeReady: false,
     pendingPriceConfirmation: false,
@@ -364,7 +365,8 @@ export async function mountUniversalCheckout({
     elements: null,
     paymentElement: null,
     activeBookingRef: null,
-    activeDepositRef: null
+    activeDepositRef: null,
+    activePaymentIntentId: null
   };
 
   if (!urlMode.hasInvalidParams && state.arrival && state.departure && state.departure <= state.arrival && isDepositOnly) {
@@ -418,7 +420,10 @@ export async function mountUniversalCheckout({
       previousPaymentIntentId: ''
     });
   };
-  const clearCheckoutAttempt = () => writeCheckoutAttempt(null);
+  const clearCheckoutAttempt = () => {
+    state.reservedPointsForAttempt = 0;
+    writeCheckoutAttempt(null);
+  };
   const sanitizeRef = (raw) => String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
   try {
     const fromUrl = sanitizeRef(urlMode.referralCode || urlParams.get('ref') || urlParams.get('referral') || '');
@@ -1716,15 +1721,11 @@ export async function mountUniversalCheckout({
         expectedStayTotalCents: isDepositOnly ? null : quote.stayTotalCents
       });
       const stripeCartSig = [
-        'stripe',
         state.checkoutMode || 'stay_with_deposit',
         state.propertyId || '',
         state.arrival || '',
         state.departure || '',
         Number(state.guests || 2),
-        Number(isDepositOnly ? quote.depositAmountCents : quote.totalCents),
-        Number(quote.depositAmountCents || 0),
-        Number(state.redeemRewards ? state.redeemPoints : 0),
         state.lodgifyReservationId || ''
       ].join('|');
       const stripeAttempt = getOrUpdateCheckoutAttempt(stripeCartSig);
@@ -1776,8 +1777,10 @@ export async function mountUniversalCheckout({
         throw new Error(data.error || PRICE_UNAVAILABLE_MESSAGE);
       }
       if (data.paymentIntentId) {
+        state.activePaymentIntentId = String(data.paymentIntentId);
         rememberCheckoutPaymentIntent(stripeCartSig, data.paymentIntentId);
       }
+      state.reservedPointsForAttempt = Math.max(0, Math.floor(Number(data.pointsRedeemed || 0)));
 
       try { state.paymentElement?.unmount?.(); } catch (_) {}
       try {
@@ -1965,15 +1968,11 @@ export async function mountUniversalCheckout({
           const ppExpected = isDepositOnly ? Number(latestQuote.depositAmountCents || 0) : Number(latestQuote.totalCents || 0);
           const ppRedeem = state.redeemRewards ? Number(state.redeemPoints || 0) : 0;
           const ppCartSig = [
-            'paypal',
             state.checkoutMode || 'stay_with_deposit',
             String(state.propertyId || latestQuote.property?.id || ''),
             state.arrival || latestQuote.arrival || '',
             state.departure || latestQuote.departure || '',
             Number(state.guests || 2),
-            ppExpected,
-            Number(latestQuote.depositAmountCents || 0),
-            ppRedeem,
             state.lodgifyReservationId || ''
           ].join('|');
           const ppAttempt = getOrUpdateCheckoutAttempt(ppCartSig);
@@ -2076,7 +2075,8 @@ export async function mountUniversalCheckout({
             referralCode: state.referralCode || null,
             redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
             totalCents: Number(latestQuote.totalCents || 0),
-            depositAmountCents: Number(latestQuote.depositAmountCents || 0)
+            depositAmountCents: Number(latestQuote.depositAmountCents || 0),
+            attemptKey: readCheckoutAttempt()?.attemptKey || ''
           });
 
           let captureData = null;
@@ -2240,7 +2240,9 @@ export async function mountUniversalCheckout({
       const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
       if (!res.ok) return;
       const data = await res.json().catch(() => ({}));
-      state.pointsBalance = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
+      const rawBal = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
+      // Item 5: keep points reserved by this same active attempt visible on account refreshes.
+      state.pointsBalance = rawBal + (state.redeemRewards ? Math.max(0, state.reservedPointsForAttempt || 0) : 0);
       syncRewardsBox();
       renderQuote();
     } catch (_) {}
@@ -2303,8 +2305,18 @@ export async function mountUniversalCheckout({
   if (rewardsToggleInput) {
     rewardsToggleInput.addEventListener('change', () => {
       state.redeemRewards = Boolean(rewardsToggleInput.checked);
+      if (state.serverQuote && typeof state.serverQuote === 'object') {
+        const baseStay = Number(state.serverQuote.stayTotalCents || 0);
+        const baseDep = Number(state.serverQuote.depositAmountCents || 0);
+        state.serverQuote = {
+          ...state.serverQuote,
+          pointsRedeemed: 0,
+          pointsDiscountCents: 0,
+          totalCents: baseStay + baseDep
+        };
+      }
       renderQuote();
-      if (validation.readyForStripe && lastOgSignedIn) {
+      if (validation.readyForStripe) {
         initializeStripeElements();
       }
     });

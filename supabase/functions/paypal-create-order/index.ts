@@ -9,6 +9,7 @@ import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, re
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
 import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { findOpenAttemptPointsReservations } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -283,12 +284,25 @@ export async function handlePaypalCreateOrder(
     totalCents = stayTotalCents + depositAmountCents;
   }
 
+  const rawAttemptKey = typeof body.attemptKey === 'string'
+    ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+    : '';
+  const cartAttemptId = rawAttemptKey
+    ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
+    : '';
+  const dbHeadersPre = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json'
+  };
+  const sbCtxPre = { supabaseUrl, dbHeaders: dbHeadersPre, fetchImpl };
+
   // Always verify Oilgate ID when an Authorization bearer token is present (Item 11)
   // so signed-in guests keep oilgate_user_id on orders/bookings even without redeeming points.
   const ogUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
   const verifiedOgUserId: string | null = ogUser ? ogUser.id : null;
 
-  // Reward points redemption (server-verified)
+  // Reward points redemption (server-verified; Item 5 counts open same-attempt reservation as available)
   let pointsRedeemed = 0;
   let pointsDiscountCents = 0;
   const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
@@ -300,7 +314,15 @@ export async function handlePaypalCreateOrder(
       ).catch(() => null);
       if (loyRes?.ok) {
         const rows = await loyRes.json().catch(() => []);
-        const bal = Array.isArray(rows) && rows[0] ? Math.floor(Number(rows[0].points_balance || 0)) : 0;
+        let bal = Array.isArray(rows) && rows[0] ? Math.floor(Number(rows[0].points_balance || 0)) : 0;
+        if (!Number.isFinite(bal) || bal < 0) bal = 0;
+        if (cartAttemptId) {
+          const openRsv = await findOpenAttemptPointsReservations(sbCtxPre, ogUser.id, cartAttemptId);
+          if (!openRsv.ok) {
+            return jsonResponse(safeErrorPayload('loyalty_unavailable', 'Unable to verify reward points balance right now.'), 503, origin);
+          }
+          bal += openRsv.totalPoints;
+        }
         if (bal >= POINTS_PER_DOLLAR_REDEEM) {
           const availableDollars = Math.floor(bal / POINTS_PER_DOLLAR_REDEEM);
           const reqRaw = Number(body.redeemPointsAmount ?? body.pointsToRedeem ?? body.redeemPoints);
@@ -389,15 +411,6 @@ export async function handlePaypalCreateOrder(
     signingSecret
   );
 
-  const rawAttemptKey = typeof body.attemptKey === 'string'
-    ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
-    : '';
-  const dbHeadersPre = {
-    apikey: serviceRoleKey,
-    Authorization: `Bearer ${serviceRoleKey}`,
-    'Content-Type': 'application/json'
-  };
-  const sbCtxPre = { supabaseUrl, dbHeaders: dbHeadersPre, fetchImpl };
   let attemptHash = '';
   let attemptOpKey: string | null = null;
   let attemptRetrySeq = 1;
@@ -673,7 +686,8 @@ export async function handlePaypalCreateOrder(
         total_cents: totalCents,
         points_redeemed: pointsRedeemed,
         points_discount_cents: pointsDiscountCents,
-        oilgate_user_id: verifiedOgUserId
+        oilgate_user_id: verifiedOgUserId,
+        ...(cartAttemptId ? { claim_key: cartAttemptId } : {})
       }
     }
   );

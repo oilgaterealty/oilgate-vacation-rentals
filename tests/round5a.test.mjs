@@ -1415,3 +1415,210 @@ test('Item 7b: client retries 409 checkout_in_progress on both create-payment-in
     env.restore();
   }
 });
+
+// ============================================================================
+// Item 5: Loyalty points counted & moved within same attempt across card/PayPal
+// ============================================================================
+
+test('Item 5a: same-attempt open points count as available on card re-create & PayPal switch and deduct only once on PayPal capture', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const userId = 'og-user-item5';
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: userId, guest_email: 'u5@example.com', referral_code: 'REFITEM5', points_balance: 20000 }]
+    }
+  });
+  const orders = new Map();
+  let piCount = 0;
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u === `${OGID_SUPABASE_URL}/auth/v1/user`) {
+      return new Response(JSON.stringify({ id: userId, email: 'u5@example.com' }), { status: 200 });
+    }
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      piCount += 1;
+      return new Response(JSON.stringify({ id: `pi_i5_${piCount}`, client_secret: `cs_i5_${piCount}` }), { status: 200 });
+    }
+    if (u.includes('/v1/payment_intents/pi_i5_') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ id: 'pi_i5_1', status: 'requires_payment_method', client_secret: 'cs_i5_1' }), { status: 200 });
+    }
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP-ITEM5-ORD', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      orders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-ITEM5-ORD') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(orders.get('PP-ITEM5-ORD')), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-ITEM5-ORD/capture') && init?.method === 'POST') {
+      const ord = orders.get('PP-ITEM5-ORD');
+      ord.status = 'COMPLETED';
+      ord.payer = { name: { given_name: 'Pts', surname: 'Guest' }, email_address: 'u5@example.com' };
+      ord.purchase_units[0].payments.captures = [{ id: 'CAP-I5', status: 'COMPLETED', amount: { currency_code: 'USD', value: '510.94' } }];
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking')) return new Response('85005', { status: 200 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  // 1. Card reserves 20,000 pts -> DB balance drops to 0
+  const c1 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-5' },
+      body: JSON.stringify({
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        guests: 2, redeemPoints: 20000, expectedTotalCents: 51094, attemptKey: 'att-item5-shared'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(c1.status, 200);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // 2. Re-calling create-payment-intent (saveCard toggled) for SAME attempt sees 20,000 pts as available
+  const c2 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-5' },
+      body: JSON.stringify({
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        guests: 2, saveCard: true, redeemPoints: 20000, expectedTotalCents: 51094, attemptKey: 'att-item5-shared'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(c2.status, 200);
+  const j2 = await c2.json();
+  assert.equal(j2.pointsRedeemed, 20000, 're-calling card for same attempt must keep 20,000 pts available');
+  assert.equal(j2.quote.totalCents, 51094);
+
+  // 3. Switching to PayPal with SAME attemptKey sees 20,000 pts as available & charges $510.94
+  const p1 = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-5' },
+      body: JSON.stringify({
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        guests: 2, redeemPoints: 20000, expectedTotalCents: 51094, attemptKey: 'att-item5-shared'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(p1.status, 200, 'PayPal create with same attemptKey must count open card points reservation as available');
+  const pj1 = await p1.json();
+  assert.equal(pj1.quote.pointsRedeemed, 20000);
+  assert.equal(pj1.quote.totalCents, 51094);
+
+  // 4. Capturing PayPal moves reservation from card booking_ref -> PayPal booking_ref and finalizes ONCE (balance stays 0)
+  const cap = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-5' },
+      body: JSON.stringify({
+        orderId: pj1.orderId, mode: 'stay_with_deposit', propertyId: '603326',
+        arrival: '2027-02-01', departure: '2027-02-04', guests: 2, attemptKey: 'att-item5-shared'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(cap.status, 200, 'PayPal capture must move same-attempt open reservation instead of failing 409 insufficient');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0, 'total points deducted must be 20,000 once');
+});
+
+test('Item 5b: client shares attemptKey between card & PayPal, keeps reserved points on account event, and recreates PI when redeemRewards toggles', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  const cpiBodies = [];
+  const ppBodies = [];
+  let ppCb = null;
+  let guestAcctBalance = 20000;
+  let piSeq = 0;
+
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    paypalCreateOrderEndpoint: 'https://fake.local/paypal-create-order',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: true, venmo: false },
+    paypalVenmo: { enabled: true, clientId: 'pp_client_fake' }
+  };
+  const env = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    oilgateAccount: {
+      getState: () => ({ signedIn: true, profile: { fullName: 'Pts Guest', email: 'u5@example.com', phone: '3305550155' } }),
+      getToken: async () => 'tok-5b'
+    },
+    stripe: () => ({ elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }) }),
+    paypal: { FUNDING: { PAYPAL: 'paypal' }, Buttons: (opts) => { ppCb = opts; return { isEligible: () => true, render: async () => {} }; } },
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('guest-account')) {
+        return new Response(JSON.stringify({ loyalty: { points_balance: guestAcctBalance } }), { status: 200 });
+      }
+      if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+      if (u.includes('create-payment-intent')) {
+        const b = JSON.parse(String(init?.body || '{}'));
+        cpiBodies.push(b);
+        piSeq += 1;
+        const pts = Number(b.redeemPoints || 0);
+        if (pts > 0) guestAcctBalance = 0; // simulate reservation dropping raw DB balance to 0
+        return new Response(JSON.stringify({
+          clientSecret: `cs_${piSeq}`, paymentIntentId: `pi_5b_${piSeq}`,
+          pointsRedeemed: pts, pointsDiscountCents: Math.round((pts / 2000) * 100),
+          quote: { ...quoteOk, pointsRedeemed: pts, pointsDiscountCents: Math.round((pts / 2000) * 100), totalCents: 52094 - Math.round((pts / 2000) * 100) }
+        }), { status: 200 });
+      }
+      if (u.includes('paypal-create-order')) {
+        const b = JSON.parse(String(init?.body || '{}'));
+        ppBodies.push(b);
+        return new Response(JSON.stringify({ ok: true, orderId: 'PP-5B-1' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    await new Promise((r) => setTimeout(r, 30));
+    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-guest-name').value = 'Pts Guest';
+    env.bySelector.get('#up-guest-email').value = 'u5@example.com';
+    env.bySelector.get('#up-guest-phone').value = '3305550155';
+    env.bySelector.get('#up-terms').checked = true;
+
+    // Tick Rewards -> recreates PI with 20,000 pts and $510.94
+    const toggle = env.bySelector.get('#up-redeem-rewards');
+    toggle.checked = true;
+    await toggle.dispatchEvent('change');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(cpiBodies.length >= 2, 'ticking redeemRewards must recreate Stripe PI');
+    assert.equal(cpiBodies[cpiBodies.length - 1].expectedTotalCents, 51094);
+    assert.equal(env.bySelector.get('[data-up-total]').textContent, '$510.94');
+
+    // Account refresh event returns DB balance 0 -> must KEEP redeemRewards checked & $510.94 shown!
+    await env.window.dispatchEvent({ type: 'og-account:changed', detail: { signedIn: true, profile: { fullName: 'Pts Guest', email: 'u5@example.com', phone: '3305550155' } } });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(env.bySelector.get('#up-redeem-rewards').checked, true, 'account refresh with DB balance 0 must NOT untick active attempt points');
+    assert.equal(env.bySelector.get('[data-up-total]').textContent, '$510.94');
+
+    // PayPal createOrder must share the SAME attemptKey as card!
+    await ppCb.createOrder({}, {});
+    assert.equal(ppBodies.length, 1);
+    assert.equal(ppBodies[0].attemptKey, cpiBodies[cpiBodies.length - 1].attemptKey, 'card and PayPal must share the same attemptKey');
+    assert.equal(ppBodies[0].expectedTotalCents, 51094);
+  } finally {
+    env.restore();
+  }
+});

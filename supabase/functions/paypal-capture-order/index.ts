@@ -22,8 +22,8 @@ import {
 } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
-import { readOp, transitionOp } from '../_shared/op-journal.ts';
-import { finalizePointsRedemption, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
+import { readOp, sha256Hex, transitionOp } from '../_shared/op-journal.ts';
+import { finalizePointsRedemption, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -815,15 +815,31 @@ export async function handlePaypalCaptureOrder(
       if (verifiedUserId !== boundOwnerId) {
         return jsonResponse(safeErrorPayload('account_mismatch', 'This order belongs to a different Oilgate account. No payment was taken.'), 403, origin);
       }
+      const targetBookingRef = String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef);
+      const rawAttemptKey = typeof body.attemptKey === 'string'
+        ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
+        : '';
+      const cartAttemptId = (opSummary?.claim_key ? String(opSummary.claim_key) : '')
+        || (rawAttemptKey ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32) : '');
+      if (cartAttemptId) {
+        const moved = await moveAttemptPointsReservations(
+          { supabaseUrl, dbHeaders, fetchImpl },
+          { oilgateUserId: boundOwnerId, attemptId: cartAttemptId, targetBookingRef, nowIso }
+        );
+        if (!moved.ok) {
+          return jsonResponse(safeErrorPayload('points_move_failed', 'Unable to move your reward points reservation. No payment was taken.'), 503, origin);
+        }
+      }
       const rsv = await reservePoints(
         { supabaseUrl, dbHeaders, fetchImpl },
         {
-          bookingRef: String(pendingBookingRow?.booking_ref || derivedRefs.bookingRef),
+          bookingRef: targetBookingRef,
           oilgateUserId: boundOwnerId,
           points: preCapPts,
           discountCents: pointsDiscountCents,
           paymentId: `paypal-order:${orderId}`,
           provider: 'paypal',
+          attemptId: cartAttemptId || null,
           nowIso
         }
       );
