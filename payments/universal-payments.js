@@ -2403,24 +2403,40 @@ export async function mountUniversalCheckout({
       rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} value · 2,000 pts = $1, up to 100% of stay subtotal; refundable deposit stays separate).`;
     }
   };
-  const fetchGuestRewardsBalance = async () => {
-    try {
-      const token = await window.OilgateAccount?.getToken?.();
-      if (!token) { state.pointsBalance = 0; syncRewardsBox(); return; }
-      const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
-      if (!res.ok) return;
-      const data = await res.json().catch(() => ({}));
-      const rawBal = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
-      // Item 5: keep points reserved by this same active attempt visible on account refreshes.
-      state.pointsBalance = rawBal + (state.redeemRewards ? Math.max(0, state.reservedPointsForAttempt || 0) : 0);
-      syncRewardsBox();
-      renderQuote();
-    } catch (_) {}
+  let lastOgSignedIn = false;
+  let rewardsGeneration = 0;
+  const fetchGuestRewardsBalance = async (generation) => {
+    const current = () => lastOgSignedIn && generation === rewardsGeneration;
+    for (const delay of [0, 150, 300]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (!current()) return;
+      try {
+        const token = await window.OilgateAccount?.getToken?.();
+        if (!current()) return;
+        if (!token) continue;
+        const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
+        const data = res.ok ? await res.json() : null;
+        if (!current()) return;
+        const raw = data?.loyalty?.points_balance;
+        if (raw == null || raw === '' || !Number.isSafeInteger(Number(raw)) || Number(raw) < 0) continue;
+        const balance = Number(raw);
+        const reserved = state.redeemRewards ? state.reservedPointsForAttempt : 0;
+        // Restore only the drop from the pre-reservation balance. A stale response
+        // that still includes this hold must never increase the spendable amount.
+        const missing = Math.max(0, state.pointsBalance - balance);
+        state.pointsBalance = balance + Math.min(reserved, missing);
+        syncRewardsBox();
+        renderQuote();
+        return;
+      } catch { /* Account startup can precede token and balance readiness. */ }
+    }
   };
 
-  let lastOgSignedIn = false;
   const applyOilgateAccountState = (acct, allowReinit = false) => {
     const signedIn = Boolean(acct?.signedIn);
+    const changedAuth = signedIn !== lastOgSignedIn;
+    lastOgSignedIn = signedIn;
+    const generation = ++rewardsGeneration;
     const prof = acct?.profile;
     if (signedIn) {
       if (ogidStatusEl) {
@@ -2429,7 +2445,7 @@ export async function mountUniversalCheckout({
       }
       if (ogidSigninBtn) ogidSigninBtn.hidden = true;
       if (saveCardWrap) saveCardWrap.hidden = (state.selectedMethod || 'card') !== 'card';
-      if (saveCardInput && !lastOgSignedIn) {
+      if (saveCardInput && changedAuth) {
         saveCardInput.checked = true;
         state.saveCard = true;
       }
@@ -2445,20 +2461,20 @@ export async function mountUniversalCheckout({
         phoneInput.value = prof.phone;
         state.guestPhone = prof.phone;
       }
-      fetchGuestRewardsBalance();
+      if (!isDepositOnly) fetchGuestRewardsBalance(generation);
     } else {
       if (ogidStatusEl) ogidStatusEl.textContent = 'Have an Oilgate ID? Sign in to pre-fill details & save your card.';
       if (ogidSigninBtn) ogidSigninBtn.hidden = false;
       if (saveCardWrap) saveCardWrap.hidden = true;
       state.saveCard = false;
       state.pointsBalance = 0;
+      state.reservedPointsForAttempt = 0;
+      if (rewardsSubEl) rewardsSubEl.textContent = '';
       state.redeemRewards = false;
       if (rewardsBoxEl) rewardsBoxEl.hidden = true;
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
       renderQuote();
     }
-    const changedAuth = signedIn !== lastOgSignedIn;
-    lastOgSignedIn = signedIn;
     if (allowReinit && changedAuth && validation.readyForStripe) {
       initializeStripeElements();
     }

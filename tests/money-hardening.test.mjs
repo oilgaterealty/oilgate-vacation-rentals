@@ -8,7 +8,8 @@ test('universal-payments.js refreshes stale Stripe PI and never fakes checkout',
   const src = read('payments/universal-payments.js');
   assert.match(src, /initializeStripeElements/);
   assert.doesNotMatch(src, /previewBtn\.click\(\)/);
-  assert.match(src, /if \(!res\.ok\)[\s\S]{0,400}return;/);
+  assert.match(src, /if \(!response\.ok \|\| !data\.clientSecret\)\s*\{\s*throw new Error/);
+  assert.match(src, /if \(myGen !== stripeInitGen\) return;/);
   assert.match(src, /function normalizeGuestName\(/);
   assert.match(src, /latestQuote\.totalCents/);
   assert.match(src, /res\.ok/);

@@ -45,27 +45,30 @@ test('Finding 22a: stage-site.mjs --dry-run excludes all .md, dotfiles, tests, s
   assert.match(dryOut, /DRY RUN ONLY/);
   assert.match(dryOut, /Staged public files:/);
   assert.match(dryOut, /Checkout asset version: 20261227r8/);
-  assert.match(dryOut, /Functions changed \(7\)/);
-  assert.match(dryOut, /ovr-auto-refund-deposits\.yml/);
+  assert.match(dryOut, /Functions changed \(5\)/);
+  assert.match(dryOut, /Stage plan \(base 373e5f2\)/);
+  assert.doesNotMatch(dryOut, /Separate workflow change: .*ovr-auto-refund-deposits\.yml/);
 });
 
-test('Finding 22b: RELEASE.md and UNDO.md document safe order, all 7 functions, and in-flight SQL checks', () => {
+test('Finding 22b: RELEASE.md and UNDO.md document safe order, all affected functions, and in-flight SQL checks', () => {
   const rel = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/RELEASE.md'), 'utf8');
   const undo = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/UNDO.md'), 'utf8');
 
   const fns = [
-    'stay-quote',
+    'didit-create-session',
     'create-payment-intent',
     'stripe-webhook',
     'paypal-create-order',
     'paypal-capture-order',
-    'refund-security-deposit',
     'auto-refund-deposits'
   ];
   for (const fn of fns) {
     assert.ok(rel.includes(`supabase functions deploy ${fn} --no-verify-jwt`), `RELEASE.md must deploy ${fn} with --no-verify-jwt`);
   }
   assert.match(rel, /FIRST/i);
+  assert.ok(rel.indexOf('deploy auto-refund-deposits') < rel.indexOf('deploy paypal-capture-order'));
+  assert.ok(undo.indexOf('deploy auto-refund-deposits') > undo.indexOf('deploy paypal-capture-order'));
+  assert.match(undo, /op_paypal:watch/);
   assert.match(rel, /stage-site\.mjs/);
   for (const doc of [rel, undo]) {
     assert.match(doc, /refund\.failed/);

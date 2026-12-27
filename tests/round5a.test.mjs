@@ -555,6 +555,38 @@ test('R8-2 Didit resolves paid contact privately and returns nullable server cen
   }
 });
 
+test('R8-5 rewards appear on first refresh despite delayed token and reply, ignore sign-out races', async () => {
+  const mount = await loadMountUniversalCheckout();
+  let tokens = 0, reads = 0, finish;
+  const env = createFakeCheckoutEnv({
+    search: '?preview_confirmed=',
+    oilgateAccount: { getState: () => ({ signedIn: true }), getToken: async () => ++tokens === 1 ? null : 'fake' },
+    fetchImpl: async url => {
+      if (!url.includes('guest-account')) return Response.json({});
+      reads++;
+      if (reads === 1) return Response.json({}, { status: 503 });
+      if (reads === 2) return Response.json({ loyalty: { points_balance: 6000 } });
+      return new Promise(r => { finish = r; });
+    }
+  });
+  const box = env.bySelector.get('[data-up-rewards-box]');
+  box.hidden = true;
+  try {
+    await mount({ root: env.root, config: { enabled: false, wallets: { cards: true } }, pricesData: {} });
+    for (let i = 0; i < 30 && box.hidden; i++) await new Promise(r => setTimeout(r, 30));
+    assert.equal(box.hidden, false);
+    assert.equal(tokens, 3);
+    assert.match(env.bySelector.get('[data-up-rewards-sub]').textContent, /6,000 pts/);
+    const auth = signedIn => env.window.dispatchEvent({ type: 'og-account:changed', detail: { signedIn } });
+    await auth(true);
+    await auth(false);
+    finish(Response.json({ loyalty: { points_balance: 9000 } }));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(box.hidden, true);
+    assert.doesNotMatch(env.bySelector.get('[data-up-rewards-sub]').textContent, /9,000/);
+  } finally { env.restore(); }
+});
+
 for (const status of ['succeeded', 'requires_payment_method', 'read_failed']) {
   test(`R7-B12 refresh checks the stored payment before quoting: ${status}`, async () => {
     const mount = await loadMountUniversalCheckout();
@@ -1801,6 +1833,13 @@ test('Item 5b: client shares attemptKey between card & PayPal, keeps reserved po
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(env.bySelector.get('#up-redeem-rewards').checked, true, 'account refresh with DB balance 0 must NOT untick active attempt points');
     assert.equal(env.bySelector.get('[data-up-total]').textContent, '$510.94');
+    for (const balance of [20000, 0, 0]) {
+      guestAcctBalance = balance;
+      await env.window.dispatchEvent({ type: 'og-account:changed', detail: { signedIn: true } });
+      await new Promise(r => setTimeout(r, 20));
+      assert.match(env.bySelector.get('[data-up-rewards-sub]').textContent, /^20,000 pts/);
+      assert.equal(env.bySelector.get('[data-up-total]').textContent, '$510.94');
+    }
 
     // PayPal createOrder must share the SAME attemptKey as card!
     await ppCb.createOrder({}, {});
