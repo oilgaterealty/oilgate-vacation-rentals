@@ -60,6 +60,59 @@ function signStripeEvent(payload, secret = WEBHOOK_SECRET, ts = 1799582400) {
   return { raw, header: `t=${ts},v1=${sig}` };
 }
 
+function r7Post(handler, h, data, headers = {}) {
+  return handler(new Request('https://example.test/checkout', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data)
+  }), h);
+}
+
+function r7Cart(deposit = false) {
+  return {
+    propertyId: '603326', departure: '2027-02-13', guests: 2, attemptKey: 'r7-checkout-retry',
+    guestName: 'Test Guest', guestEmail: 'guest@example.com', guestPhone: '3305550101',
+    ...(deposit
+      ? { checkoutMode: 'security_deposit_only', lodgifyReservationId: 'RES-R7', expectedTotalCents: 10000 }
+      : { checkoutMode: 'stay_with_deposit', arrival: '2027-02-10', expectedTotalCents: 43675 })
+  };
+}
+
+async function r7Webhook(h, pi, status) {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const event = signStripeEvent({ id: 'evt_r7_' + status, type: 'payment_intent.' + status, data: { object: pi } });
+  return handleStripeWebhook(new Request('https://example.test/stripe-webhook', {
+    method: 'POST', headers: { 'stripe-signature': event.header }, body: event.raw
+  }), h);
+}
+
+for (const deposit of [false, true]) {
+  test('R7-A1 decline, retry same card intent and collect once, deposit only ' + deposit, async () => {
+    const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+    const h = createJoinedHarness();
+    const cart = r7Cart(deposit);
+    const res = await r7Post(create, h, cart);
+    assert.equal(res.status, 200);
+    const { paymentIntentId } = await res.json();
+    const pi = h.stripe.pis.get(paymentIntentId);
+    const prepare = () => r7Post(create, h, { ...cart, paymentIntentId, action: 'prepare_confirm' });
+    assert.equal((await prepare()).status, 200);
+    assert.equal((await r7Webhook(h, pi, 'payment_failed')).status, 200);
+    const { ovr_bookings: bookings, ovr_security_deposits: deposits } = h.db.tables;
+    assert.equal(deposits[0].deposit_status, 'failed');
+    if (!deposit) assert.equal(bookings[0].payment_status, 'failed');
+    assert.equal((await prepare()).status, 200);
+    Object.assign(pi, { status: 'succeeded', amount_received: pi.amount, latest_charge: 'ch_r7' });
+    assert.equal((await r7Webhook(h, pi, 'succeeded')).status, 200);
+    assert.equal(h.stripe.pis.size, 1);
+    assert.equal(deposits.length, 1);
+    assert.equal(deposits[0].deposit_status, 'collected');
+    assert.equal(bookings.length, deposit ? 0 : 1);
+    if (!deposit) {
+      assert.equal(bookings[0].payment_status, 'paid');
+      assert.equal(bookings[0].deposit_status, 'collected');
+    }
+  });
+}
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);

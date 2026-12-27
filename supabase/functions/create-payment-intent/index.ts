@@ -740,7 +740,7 @@ export async function handleCreatePaymentIntent(
     }
     if (prepDepositCents > 0) {
       const depPatchRes = await fetchImpl(
-        `${requiredDbUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&deposit_status=eq.pending`,
+        `${requiredDbUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&deposit_status=in.(pending,failed)`,
         {
           method: 'PATCH',
           headers: { ...prepDbHdrs, Prefer: 'return=representation' },
