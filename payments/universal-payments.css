@@ -481,6 +481,14 @@
   font-size: 14.5px;
 }
 
+.up-breakdown > div[hidden] {
+  display: none;
+}
+
+[hidden] {
+  display: none !important;
+}
+
 .up-breakdown dt {
   color: var(--muted, #535c67);
 }

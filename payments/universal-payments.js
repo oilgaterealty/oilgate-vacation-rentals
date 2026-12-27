@@ -20,14 +20,18 @@ import {
   buildStripeAppearance,
   buildPaymentElementOptions,
   buildExpressCheckoutOptions,
-  buildLodgifyFallbackUrl
-} from './payments-core.js?v=20261218dep2';
+  buildLodgifyFallbackUrl,
+  getAkronTodayIso,
+  formatStayNightsLabel
+} from './payments-core.js?v=20261227r7';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
 
+const PRICE_UNAVAILABLE_MESSAGE = "We can't load your price right now. Please try again.";
+
 const DEPOSIT_POLICY_FALLBACK_NOTE =
-  'Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) is released after checkout inspection (bank posting times vary, typically up to 7 days).';
+  'Refundable security deposit ($100 for 1\u20136 nights, $500 for 7\u201327 nights, $1,000 for 28+ nights) is released after checkout inspection (deposits come back in 7 to 10 days, depending on your card).';
 
 function formatWholeOrUsd(cents) {
   if (!Number.isInteger(cents) || cents <= 0) return '$0';
@@ -55,7 +59,7 @@ function normalizeGuestName(raw) {
 function formatDepositPolicyNote(depositCents, depositRule) {
   const amt = formatWholeOrUsd(depositCents);
   const label = depositRule?.label && depositRule?.tier !== 'override' ? ` (${depositRule.label})` : '';
-  return `Refundable ${amt} security deposit${label} is released after checkout inspection (bank posting times vary, typically up to 7 days).`;
+  return `Refundable ${amt} security deposit${label} is released after checkout inspection (deposits come back in 7 to 10 days, depending on your card).`;
 }
 
 function formatDepositRowLabel(depositRule) {
@@ -84,6 +88,8 @@ const METHOD_DISPLAY_NAMES = Object.freeze({
 });
 
 function loadExternalScript(src, cacheRef) {
+  if (cacheRef === 'stripe' && typeof window !== 'undefined' && window.Stripe) return Promise.resolve(window.Stripe);
+  if (cacheRef === 'paypal' && typeof window !== 'undefined' && window.paypal) return Promise.resolve(window.paypal);
   if (cacheRef === 'stripe' && stripeScriptPromise) return stripeScriptPromise;
   if (cacheRef === 'paypal' && paypalScriptPromise) return paypalScriptPromise;
 
@@ -125,12 +131,10 @@ function addDaysIso(isoDate, days) {
 }
 
 function defaultDates() {
-  const now = new Date();
-  const inDt = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 14));
-  const outDt = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 17));
+  const todayAkron = getAkronTodayIso();
   return {
-    arrival: inDt.toISOString().slice(0, 10),
-    departure: outDt.toISOString().slice(0, 10)
+    arrival: addDaysIso(todayAkron, 14),
+    departure: addDaysIso(todayAkron, 17)
   };
 }
 
@@ -255,13 +259,25 @@ function renderMethodButtons(wallets) {
     .join('');
 }
 
+function checkoutReturnUrl(page, state) {
+  const url = new URL(page, typeof window === 'undefined' ? undefined : window.location.href);
+  url.hash = '';
+  url.search = new URLSearchParams({
+    stay: state.propertyId, checkin: state.arrival, checkout: state.departure,
+    guests: String(state.guests), mode: state.checkoutMode, reservation: state.lodgifyReservationId,
+    channel: state.channelSource, booking_ref: state.activeBookingRef || state.activeDepositRef || ''
+  }).toString();
+  return url.href;
+}
+
 export async function mountUniversalCheckout({
   root,
   config = null,
   pricesData = null,
   initialSelection = null,
   brandTokens = null,
-  quoteResolver = null
+  quoteResolver = null,
+  quoteFetcher = null
 } = {}) {
   if (!root) throw new Error('Checkout container element is required.');
 
@@ -283,10 +299,12 @@ export async function mountUniversalCheckout({
   const validation = validatePaymentsConfig(resolvedConfig);
   const urlParams = new URLSearchParams(window.location.search);
   const urlMode = parseCheckoutUrlMode(window.location.search);
-  const fallbackDates = defaultDates();
 
   const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
   const isDepositOnly = checkoutMode === 'security_deposit_only';
+  const stripeReturnSecret = urlParams.get('payment_intent_client_secret');
+  const stripeReturn = Boolean(stripeReturnSecret);
+  const fallbackDates = isDepositOnly || stripeReturn ? { arrival: '', departure: '' } : defaultDates();
   const includeDeposit =
     checkoutMode !== 'stay_only' && resolvedConfig?.securityDeposit?.enabled !== false;
 
@@ -306,21 +324,31 @@ export async function mountUniversalCheckout({
     checkoutMode,
     propertyId:
       urlMode.propertyId ||
-      (PROPERTIES[initialSelection?.propertyId] ? initialSelection.propertyId : '603326'),
-    arrival: urlMode.arrival || initialSelection?.arrival || fallbackDates.arrival,
-    departure: urlMode.departure || initialSelection?.departure || fallbackDates.departure,
-    guests: Number(urlMode.guests || initialSelection?.guests || 2),
+      (PROPERTIES[initialSelection?.propertyId] ? initialSelection.propertyId : stripeReturn ? '' : '603326'),
+    arrival: urlMode.invalidArrival
+      ? (urlMode.rawArrival || '')
+      : (urlMode.arrival || initialSelection?.arrival || fallbackDates.arrival),
+    departure: urlMode.invalidDeparture
+      ? (urlMode.rawDeparture || '')
+      : (urlMode.departure || initialSelection?.departure || fallbackDates.departure),
+    guests: urlMode.invalidGuests
+      ? Number(urlMode.rawGuests || 0)
+      : Number(urlMode.guests || initialSelection?.guests || (stripeReturn ? 0 : 2)),
+    urlParamError: urlMode.hasInvalidParams ? (urlMode.paramErrors[0] || 'Please check your dates and guest count.') : '',
+    serverQuote: null,
+    quoteStatus: 'idle',
+    quoteError: '',
+    quoteRequestGen: 0,
+    priceChangeNotice: '',
     lodgifyReservationId: urlMode.lodgifyReservationId || initialSelection?.lodgifyReservationId || '',
     channelSource:
       urlMode.channelSource ||
       initialSelection?.channelSource ||
       (isDepositOnly ? 'lodgify' : 'direct'),
     explicitDepositAmountCents:
-      urlMode.depositAmountCents ||
       initialSelection?.depositAmountCents ||
       null,
     depositAmountCents:
-      urlMode.depositAmountCents ||
       initialSelection?.depositAmountCents ||
       defaultDepositCents,
     autoRefundDelayHours,
@@ -334,8 +362,10 @@ export async function mountUniversalCheckout({
     redeemRewards: false,
     redeemPoints: 0,
     pointsDiscountCents: 0,
+    reservedPointsForAttempt: 0,
     submitting: false,
     stripeReady: false,
+    pendingPriceConfirmation: false,
     selectedMethod: 'card',
     expressAvailable: false,
     expressMethods: null,
@@ -348,17 +378,82 @@ export async function mountUniversalCheckout({
     elements: null,
     paymentElement: null,
     activeBookingRef: null,
-    activeDepositRef: null
+    activeDepositRef: null,
+    activePaymentIntentId: null
   };
 
-  if (!Number.isInteger(state.guests) || state.guests < 1 || state.guests > 6) {
-    state.guests = 2;
-  }
-  if (state.departure <= state.arrival) {
-    state.departure = addDaysIso(state.arrival, 3);
-  }
-
   const OVR_REFERRAL_KEY = 'ovr_referral_code';
+  const OVR_ATTEMPT_KEY = 'ovr_checkout_attempt_v1';
+  let memoryCheckoutAttempt = null;
+  const readCheckoutAttempt = () => {
+    try {
+      const raw = window.localStorage?.getItem(OVR_ATTEMPT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (_) {}
+    return memoryCheckoutAttempt;
+  };
+  const writeCheckoutAttempt = (rec) => {
+    memoryCheckoutAttempt = rec;
+    try {
+      if (rec) window.localStorage?.setItem(OVR_ATTEMPT_KEY, JSON.stringify(rec));
+      else window.localStorage?.removeItem(OVR_ATTEMPT_KEY);
+    } catch (_) {}
+  };
+  const getOrUpdateCheckoutAttempt = (cartSig) => {
+    const prev = readCheckoutAttempt();
+    if (prev && prev.cartSig === cartSig && prev.attemptKey) {
+      return { attemptKey: prev.attemptKey, previousPaymentIntentId: prev.previousPaymentIntentId || '' };
+    }
+    const rnd = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    const next = {
+      cartSig,
+      attemptKey: `att-${rnd}`,
+      paymentIntentId: '',
+      previousPaymentIntentId: (prev && prev.paymentIntentId) ? String(prev.paymentIntentId) : ''
+    };
+    writeCheckoutAttempt(next);
+    return { attemptKey: next.attemptKey, previousPaymentIntentId: next.previousPaymentIntentId };
+  };
+  const rememberCheckoutPaymentIntent = (cartSig, paymentIntentId, { previousCanceled = true } = {}) => {
+    if (!paymentIntentId) return;
+    const prev = readCheckoutAttempt() || { cartSig, attemptKey: '' };
+    writeCheckoutAttempt({
+      ...prev,
+      cartSig,
+      paymentIntentId: String(paymentIntentId),
+      // Item 6: keep previousPaymentIntentId until cancel is confirmed.
+      previousPaymentIntentId: previousCanceled ? '' : String(prev.previousPaymentIntentId || prev.paymentIntentId || '')
+    });
+  };
+  const stashPreviousPaymentIntent = (piId) => {
+    if (!piId) return;
+    const prev = readCheckoutAttempt() || { cartSig: '', attemptKey: '' };
+    writeCheckoutAttempt({
+      ...prev,
+      previousPaymentIntentId: String(piId)
+    });
+  };
+  const clearCheckoutAttempt = () => {
+    state.reservedPointsForAttempt = 0;
+    try { window.sessionStorage?.removeItem(OVR_ATTEMPT_KEY); } catch (_) {}
+    writeCheckoutAttempt(null);
+  };
+  const checkoutSignature = () => [
+    state.checkoutMode || 'stay_with_deposit', state.propertyId || '', state.arrival || '',
+    state.departure || '', Number(state.guests || 2), state.lodgifyReservationId || ''
+  ].join('|');
+  const savedAttempt = (() => {
+    try {
+      const tab = JSON.parse(window.sessionStorage?.getItem(OVR_ATTEMPT_KEY) || 'null');
+      const saved = tab || readCheckoutAttempt();
+      return saved?.cartSig === checkoutSignature() ? saved : null;
+    } catch { return null; }
+  })();
   const sanitizeRef = (raw) => String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
   try {
     const fromUrl = sanitizeRef(urlMode.referralCode || urlParams.get('ref') || urlParams.get('referral') || '');
@@ -392,9 +487,19 @@ export async function mountUniversalCheckout({
       return quoteResolver({ ...state, pricesData: resolvedPrices });
     }
     if (isDepositOnly) {
+      if (state.quoteStatus === 'loading') {
+        return { ok: false, code: 'quote_loading', error: 'Checking deposit amount...' };
+      }
+      if (state.quoteError) {
+        return { ok: false, code: state.quoteStatus || 'price_unavailable', error: state.quoteError };
+      }
+      const serverDepCents = Number(state.serverQuote?.depositAmountCents);
+      const resolvedDepOverride = Number.isInteger(serverDepCents) && serverDepCents > 0
+        ? serverDepCents
+        : (state.explicitDepositAmountCents || undefined);
       return calculateDepositQuote({
         propertyId: state.propertyId,
-        depositAmountCents: state.explicitDepositAmountCents || undefined,
+        depositAmountCents: resolvedDepOverride,
         lodgifyReservationId: state.lodgifyReservationId,
         channelSource: state.channelSource,
         arrival: state.arrival,
@@ -404,15 +509,24 @@ export async function mountUniversalCheckout({
         autoRefundDelayHours: state.autoRefundDelayHours
       });
     }
+    if (state.urlParamError && !isDepositOnly) {
+      return { ok: false, code: 'invalid_url_params', error: state.urlParamError };
+    }
+    if (!isDepositOnly && state.quoteStatus === 'loading') {
+      return { ok: false, code: 'quote_loading', error: 'Checking live price\u2026' };
+    }
+    if (!isDepositOnly && state.quoteError) {
+      return { ok: false, code: state.quoteStatus || 'price_unavailable', error: state.quoteError };
+    }
     return calculateStayQuote({
       propertyId: state.propertyId,
       arrival: state.arrival,
       departure: state.departure,
       guests: state.guests,
-      pricesData: resolvedPrices,
       includeDeposit,
       depositTiers: activeDepositTiers,
-      autoRefundDelayHours: state.autoRefundDelayHours
+      autoRefundDelayHours: state.autoRefundDelayHours,
+      serverQuote: state.serverQuote
     });
   };
 
@@ -462,7 +576,8 @@ export async function mountUniversalCheckout({
                 <div class="up-fields-two">
                   <div class="up-field">
                     <label for="up-arrival">Check in</label>
-                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}"${isDepositOnly ? '' : ' required'}>
+                    <p class="up-field-error" id="up-err-arrival" hidden></p>
                   </div>
                   <div class="up-field">
                     <label for="up-departure">Check out</label>
@@ -478,8 +593,10 @@ export async function mountUniversalCheckout({
             </div>
 
             <dl class="up-breakdown" data-up-breakdown>
-              <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>3 nights</dt><dd data-up-subtotal>$0.00</dd></div>
+              <div data-up-rate-row ${isDepositOnly ? 'hidden' : ''}><dt data-up-rate-label>Room rate</dt><dd data-up-subtotal>$0.00</dd></div>
+              <div data-up-discount-row hidden><dt data-up-discount-label>Discount</dt><dd class="up-free" data-up-discount>-$0.00</dd></div>
               <div><dt>Cleaning fee</dt><dd class="up-free">$0.00</dd></div>
+              <div data-up-fees-row hidden><dt data-up-fees-label>Property &amp; booking fees</dt><dd data-up-fees>$0.00</dd></div>
               <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
               <div data-up-points-row hidden>
                 <dt data-up-points-label>Oilgate ID Rewards</dt>
@@ -591,7 +708,7 @@ export async function mountUniversalCheckout({
                 </div>
               </div>
 
-              <div class="up-preview-box" data-up-preview-box>
+              <div class="up-preview-box" data-up-preview-box ${resolvedConfig.mode === 'live' ? 'hidden' : ''}>
                 <p class="up-preview-title">Test checkout mode</p>
                 <p class="up-preview-copy">
                   ${
@@ -664,8 +781,10 @@ export async function mountUniversalCheckout({
     } catch { return null; }
   }
 
-  function savePendingBookingContext(overrideRef) {
+  function savePendingBookingContext(overrideRef, capturedCents) {
     try {
+      const quote = computeQuote();
+      const totalCents = Number(capturedCents ?? state.effectiveTotalCents ?? quote?.totalCents ?? 0);
       const ctx = {
         bookingRef: overrideRef || state.activeBookingRef || state.activeDepositRef || '',
         guestName: state.guestName || '',
@@ -677,9 +796,9 @@ export async function mountUniversalCheckout({
         departure: state.departure || '',
         guests: Number(state.guests || 2),
         nights: calcNightsIso(state.arrival, state.departure),
-        totalCents: Number(computeQuote()?.totalCents || 0),
-        totalDisplay: computeQuote()?.formatted?.total || '',
-        depositCents: Number(computeQuote()?.depositAmountCents || 0),
+        totalCents,
+        totalDisplay: totalCents > 0 ? formatUsd(totalCents) : '',
+        depositCents: Number(quote?.depositAmountCents || 0),
         isDepositOnly: Boolean(isDepositOnly),
         savedAt: new Date().toISOString()
       };
@@ -759,6 +878,7 @@ export async function mountUniversalCheckout({
     return {
       propertyName: model.propertyName || prop?.name || (propId ? 'Home #' + propId : 'Oilgate Vacation Rentals'),
       streetAddress: model.streetAddress || prop?.streetAddress || '',
+      guestName: normalizeGuestName(model.guestName || saved.guestName || ''),
       arrival, departure, nights, guests, totalDisplay, depositCents, depositStatus, depositReleasedAt, lodgifyBookingId,
       hasDates: Boolean(arrival && departure)
     };
@@ -788,7 +908,7 @@ export async function mountUniversalCheckout({
     const hasDep = stay.depositCents !== null && stay.depositCents !== undefined;
     const depAmt = depCents > 0 ? (depCents % 100 === 0 ? '$' + (depCents / 100).toLocaleString('en-US') : formatUsd(depCents)) : '$0';
     const depNote = hasDep ? (depCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)') : '';
-    const guestLine = model.guestName ? '<div><dt>Guest</dt><dd>' + escapeHtml(normalizeGuestName(model.guestName)) + '</dd></div>' : '';
+    const guestLine = stay.guestName ? '<div><dt>Guest</dt><dd>' + escapeHtml(normalizeGuestName(stay.guestName)) + '</dd></div>' : '';
     const totalLine = showTotal && stay.totalDisplay
       ? '<div><dt>Total paid</dt><dd>' + escapeHtml(stay.totalDisplay) + (depNote ? ' <span class="up-conf-sub">' + escapeHtml(depNote) + '</span>' : '') + '</dd></div>' : '';
     const addrLine = showStreetAddress && stay.streetAddress
@@ -939,8 +1059,34 @@ export async function mountUniversalCheckout({
     }
   }
 
+  function showDatesUnderReview() {
+    if (form) form.hidden = true;
+    if (diditCardEl) diditCardEl.hidden = true;
+    if (summaryAsideEl) summaryAsideEl.hidden = true;
+    returnStatusEl.hidden = false;
+    returnStatusEl.className = 'up-status-banner is-info';
+    returnStatusEl.textContent = 'We have your payment and are checking your dates. Please do not pay again.';
+    const title = document.querySelector('[data-checkout-hero-title]');
+    if (title) title.textContent = 'Payment received';
+  }
+
+  async function checkPaidStay(bookingRef, paymentIntentId) {
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 1000));
+      const res = await fetch(resolvedConfig.paymentIntentEndpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'booking_status', bookingRef, paymentIntentId })
+      }).catch(() => null);
+      const data = res?.ok ? await res.json().catch(() => null) : null;
+      if (data?.status !== 'pending') return data?.status;
+    }
+    return 'pending';
+  }
+
   async function triggerDiditVerification(bookingCtx = {}) {
-    const saved = loadPendingBookingContext() || {};
+    if (isDepositOnly) return;
+    const previous = loadPendingBookingContext() || {};
+    const saved = !bookingCtx.bookingRef || bookingCtx.bookingRef === previous.bookingRef ? previous : {};
     const bookingRef = String(bookingCtx.bookingRef || saved.bookingRef || state.activeBookingRef || '').trim();
     const guestName = String(bookingCtx.guestName || saved.guestName || state.guestName || '').trim();
     const guestEmail = String(bookingCtx.guestEmail || saved.guestEmail || state.guestEmail || '').trim();
@@ -948,15 +1094,21 @@ export async function mountUniversalCheckout({
     const oilgateUserId = String(bookingCtx.oilgateUserId || saved.oilgateUserId || getCurrentOilgateUserId() || '').trim();
     const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
     const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
-    let totalDisplay = '';
+    let totalDisplay = bookingCtx.totalCents > 0 ? formatUsd(bookingCtx.totalCents) : saved.totalDisplay || '';
     let liveDepositCents = 0;
     try {
       const liveQ = computeQuote();
-      totalDisplay = liveQ?.formatted?.total || '';
+      if (!totalDisplay && state.effectiveTotalCents > 0) totalDisplay = formatUsd(state.effectiveTotalCents);
       liveDepositCents = Number(liveQ?.depositAmountCents || 0);
     } catch {}
     const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
-    renderDiditCard({ bookingRef, guestPhone, propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId, arrival: bookingCtx.arrival || saved.arrival || state.arrival, departure: bookingCtx.departure || saved.departure || state.departure, guests: bookingCtx.guests || saved.guests || state.guests, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    const stayContext = {
+      propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId,
+      arrival: bookingCtx.arrival || saved.arrival || state.arrival,
+      departure: bookingCtx.departure || saved.departure || state.departure,
+      guests: bookingCtx.guests || saved.guests || state.guests
+    };
+    renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
     try {
       const res = await fetch(getDiditEndpoint(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -967,13 +1119,13 @@ export async function mountUniversalCheckout({
         try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
       renderDiditCard({
-        bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
+        ...stayContext, bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
         status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
         note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
       });
     } catch {
-      renderDiditCard({ bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
+      renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
@@ -989,7 +1141,7 @@ export async function mountUniversalCheckout({
   const paymentMountEl = root.querySelector('#up-payment-element');
   const paypalSlotEl = root.querySelector('#up-paypal-venmo-slot');
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getAkronTodayIso();
   if (arrivalInput) arrivalInput.min = todayIso;
   if (departureInput) departureInput.min = addDaysIso(todayIso, 1);
 
@@ -1165,28 +1317,58 @@ export async function mountUniversalCheckout({
 
     if (!quote.ok) {
       if (!isDepositOnly) {
-        root.querySelector('[data-up-rate-label]').textContent = 'Select valid dates';
-        root.querySelector('[data-up-subtotal]').textContent = '\u2014';
-        root.querySelector('[data-up-tax]').textContent = '\u2014';
+        const rateLabelEl = root.querySelector('[data-up-rate-label]');
+        const subtotalEl = root.querySelector('[data-up-subtotal]');
+        const discountRowEl = root.querySelector('[data-up-discount-row]');
+        const feesRowEl = root.querySelector('[data-up-fees-row]');
+        const taxEl = root.querySelector('[data-up-tax]');
+        if (rateLabelEl) rateLabelEl.textContent = quote.code === 'quote_loading' ? 'Checking live price\u2026' : 'Select valid dates';
+        if (subtotalEl) subtotalEl.textContent = '\u2014';
+        if (discountRowEl) discountRowEl.hidden = true;
+        if (feesRowEl) feesRowEl.hidden = true;
+        if (taxEl) taxEl.textContent = '\u2014';
       }
-      root.querySelector('[data-up-deposit]').textContent = '\u2014';
-      root.querySelector('[data-up-total]').textContent = '\u2014';
+      const depEl = root.querySelector('[data-up-deposit]');
+      const totEl = root.querySelector('[data-up-total]');
+      if (depEl) depEl.textContent = '\u2014';
+      if (totEl) totEl.textContent = '\u2014';
       if (btnTotal) btnTotal.textContent = '';
-      if (!isDepositOnly || state.lodgifyReservationId) {
+      setPaymentControlsDisabled(true);
+      if (quote.code === 'quote_loading') {
+        msgEl.className = 'up-form-msg';
+        msgEl.textContent = quote.error;
+      } else if (!isDepositOnly || state.lodgifyReservationId) {
         msgEl.className = 'up-form-msg is-error';
         msgEl.textContent = quote.error;
       }
       return quote;
     }
 
-    if (msgEl.classList.contains('is-error')) {
+    if (state.priceChangeNotice) {
+      msgEl.className = 'up-form-msg is-error';
+      msgEl.textContent = state.priceChangeNotice;
+    } else if (msgEl.classList.contains('is-error')) {
       msgEl.textContent = '';
       msgEl.className = 'up-form-msg';
     }
 
     if (!isDepositOnly) {
-      root.querySelector('[data-up-rate-label]').textContent = `${quote.formatted.nightlyRate} \u00d7 ${quote.nights} ${quote.nights === 1 ? 'night' : 'nights'}`;
-      root.querySelector('[data-up-subtotal]').textContent = quote.formatted.lodgingSubtotal;
+      root.querySelector('[data-up-rate-label]').textContent = formatStayNightsLabel(quote);
+      root.querySelector('[data-up-subtotal]').textContent = quote.formatted.roomRate || quote.formatted.lodgingSubtotal;
+      const discountRowEl = root.querySelector('[data-up-discount-row]');
+      const discountLabelEl = root.querySelector('[data-up-discount-label]');
+      const discountValEl = root.querySelector('[data-up-discount]');
+      const hasDiscount = Number(quote.discountCents || 0) < 0;
+      if (discountRowEl) discountRowEl.hidden = !hasDiscount;
+      if (hasDiscount) {
+        if (discountLabelEl) discountLabelEl.textContent = quote.discountName || 'Discount';
+        if (discountValEl) discountValEl.textContent = quote.formatted.discount || formatUsd(quote.discountCents);
+      }
+      const feesRowEl = root.querySelector('[data-up-fees-row]');
+      const feesValEl = root.querySelector('[data-up-fees]');
+      const feesCents = Math.max(0, Number(quote.feesCents || 0));
+      if (feesRowEl) feesRowEl.hidden = feesCents <= 0;
+      if (feesValEl) feesValEl.textContent = quote.formatted?.fees || formatUsd(feesCents);
       root.querySelector('[data-up-tax]').textContent = quote.formatted.estimatedTax;
     }
 
@@ -1209,21 +1391,42 @@ export async function mountUniversalCheckout({
     const pointsRow = root.querySelector('[data-up-points-row]');
     const pointsLabel = root.querySelector('[data-up-points-label]');
     const pointsDiscountEl = root.querySelector('[data-up-points-discount]');
+    const staySubtotalCents = Number(quote.stayTotalCents || 0);
+    const depositCents = Number(quote.depositAmountCents || 0);
+    const baseTotalCents = Number(quote.totalCents || (staySubtotalCents + depositCents));
     let appliedDiscountCents = 0;
     let appliedPoints = 0;
-    if (!isDepositOnly && state.redeemRewards && state.pointsBalance >= 2000) {
-      const maxCentsFromPts = Math.floor((state.pointsBalance * 100) / 2000);
-      const staySubtotalCents = Number(quote.stayTotalCents || 0);
-      appliedDiscountCents = Math.min(staySubtotalCents, maxCentsFromPts);
-      appliedPoints = Math.min(state.pointsBalance, Math.ceil((appliedDiscountCents * 2000) / 100));
+    let effectiveTotalCents = baseTotalCents;
+    if (!isDepositOnly && state.redeemRewards) {
+      if (
+        state.serverQuote &&
+        Number.isInteger(state.serverQuote.pointsDiscountCents) &&
+        Number.isInteger(state.serverQuote.pointsRedeemed) &&
+        state.serverQuote.pointsDiscountCents > 0
+      ) {
+        appliedDiscountCents = state.serverQuote.pointsDiscountCents;
+        appliedPoints = state.serverQuote.pointsRedeemed;
+        effectiveTotalCents = Number.isInteger(state.serverQuote.totalCents)
+          ? state.serverQuote.totalCents
+          : Math.max(50, staySubtotalCents - appliedDiscountCents + depositCents);
+      } else if (state.pointsBalance >= 2000) {
+        const availableDollars = Math.floor(state.pointsBalance / 2000);
+        const maxAllowableDiscountCents = depositCents >= 50 ? staySubtotalCents : Math.max(0, staySubtotalCents - 50);
+        const effectiveDollars = Math.min(availableDollars, Math.floor(maxAllowableDiscountCents / 100));
+        if (effectiveDollars > 0) {
+          appliedDiscountCents = effectiveDollars * 100;
+          appliedPoints = effectiveDollars * 2000;
+          effectiveTotalCents = Math.max(50, staySubtotalCents - appliedDiscountCents + depositCents);
+        }
+      }
     }
     state.pointsDiscountCents = appliedDiscountCents;
+    state.effectiveTotalCents = effectiveTotalCents;
     state.redeemPoints = appliedPoints;
     if (pointsRow) pointsRow.hidden = appliedDiscountCents <= 0;
     if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
     if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
 
-    const effectiveTotalCents = Math.max(0, Number(quote.totalCents || 0) - appliedDiscountCents);
     const effectiveTotalStr = formatUsd(effectiveTotalCents);
     root.querySelector('[data-up-total]').textContent = effectiveTotalStr;
     if (btnTotal) btnTotal.textContent = effectiveTotalStr;
@@ -1243,6 +1446,20 @@ export async function mountUniversalCheckout({
     state.termsAccepted = termsInput.checked;
 
     let firstInvalid = null;
+
+    if (arrivalInput) {
+      state.arrival = arrivalInput.value.trim();
+      const todayAkron = getAkronTodayIso();
+      if (!isDepositOnly && !state.arrival) {
+        setFieldError(arrivalInput, 'up-err-arrival', 'Select your check-in date.');
+        firstInvalid ||= arrivalInput;
+      } else if (!isDepositOnly && state.arrival < todayAkron) {
+        setFieldError(arrivalInput, 'up-err-arrival', 'Check-in date cannot be in the past.');
+        firstInvalid ||= arrivalInput;
+      } else {
+        setFieldError(arrivalInput, 'up-err-arrival', '');
+      }
+    }
 
     if (departureInput) {
       state.departure = departureInput.value.trim();
@@ -1302,26 +1519,270 @@ export async function mountUniversalCheckout({
   let stripeInitGen = 0;
   let stayRefreshTimer = null;
 
-  const setPaymentControlsDisabled = (disabled) => {
-    if (payBtn) payBtn.disabled = Boolean(disabled);
+  const setStripeControlsDisabled = (disabled) => {
+    const isOff = Boolean(disabled);
+    if (payBtn) payBtn.disabled = isOff;
     if (expressWrapEl) {
-      expressWrapEl.style.pointerEvents = disabled ? 'none' : '';
-      expressWrapEl.style.opacity = disabled ? '0.55' : '';
-      expressWrapEl.setAttribute('aria-busy', disabled ? 'true' : 'false');
+      expressWrapEl.style.pointerEvents = isOff ? 'none' : '';
+      expressWrapEl.style.opacity = isOff ? '0.55' : '';
+      expressWrapEl.setAttribute('aria-busy', isOff ? 'true' : 'false');
+    }
+  };
+
+  const setPaypalControlsDisabled = (disabled) => {
+    const isOff = Boolean(disabled);
+    if (paypalSlotEl) {
+      paypalSlotEl.style.pointerEvents = isOff ? 'none' : '';
+      paypalSlotEl.style.opacity = isOff ? '0.55' : '';
+      paypalSlotEl.setAttribute('aria-disabled', isOff ? 'true' : 'false');
+    }
+  };
+
+  const setPaymentControlsDisabled = (disabled) => {
+    setStripeControlsDisabled(disabled);
+    setPaypalControlsDisabled(disabled);
+  };
+
+  const fetchStayQuote = async () => {
+    if (typeof quoteResolver === 'function') return renderQuote();
+    const myGen = ++state.quoteRequestGen;
+    state.priceChangeNotice = '';
+
+    if (state.urlParamError) {
+      state.serverQuote = null;
+      state.quoteStatus = 'error';
+      state.quoteError = state.urlParamError;
+      return renderQuote();
+    }
+
+    if (isDepositOnly) {
+      if (!state.departure) {
+        state.serverQuote = null;
+        state.quoteStatus = 'error';
+        state.quoteError = 'A valid check-out date is required for security deposit links.';
+        return renderQuote();
+      }
+      if (state.arrival && state.departure <= state.arrival) {
+        state.serverQuote = null;
+        state.quoteStatus = 'error';
+        state.quoteError = 'Check-out date must be after check-in date.';
+        return renderQuote();
+      }
+      const quoteEndpoint = resolvedConfig.stayQuoteEndpoint || 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/stay-quote';
+      state.serverQuote = null;
+      state.quoteStatus = 'loading';
+      state.quoteError = '';
+      renderQuote();
+      const depQs = new URLSearchParams({
+        propertyId: String(state.propertyId),
+        departure: String(state.departure),
+        mode: 'security_deposit_only'
+      });
+      if (state.arrival) depQs.set('arrival', String(state.arrival));
+      try {
+        const doFetch = typeof quoteFetcher === 'function' ? quoteFetcher : fetch;
+        const res = await doFetch(`${quoteEndpoint}?${depQs.toString()}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' }
+        });
+        const data = await res.json().catch(() => null);
+        if (myGen !== state.quoteRequestGen) return renderQuote();
+        if (!res.ok || !data?.ok || !Number.isInteger(Number(data.depositAmountCents)) || Number(data.depositAmountCents) <= 0) {
+          state.serverQuote = null;
+          state.quoteStatus = 'error';
+          state.quoteError = data?.error || PRICE_UNAVAILABLE_MESSAGE;
+          return renderQuote();
+        }
+        state.serverQuote = data;
+        state.quoteStatus = 'ready';
+        state.quoteError = '';
+        return renderQuote();
+      } catch {
+        if (myGen !== state.quoteRequestGen) return renderQuote();
+        state.serverQuote = null;
+        state.quoteStatus = 'error';
+        state.quoteError = PRICE_UNAVAILABLE_MESSAGE;
+        return renderQuote();
+      }
+    }
+
+    const todayAkron = getAkronTodayIso();
+    if (!state.arrival || !state.departure) {
+      state.serverQuote = null;
+      state.quoteStatus = 'error';
+      state.quoteError = 'Select valid check-in and check-out dates.';
+      return renderQuote();
+    }
+    if (state.arrival < todayAkron) {
+      state.serverQuote = null;
+      state.quoteStatus = 'error';
+      state.quoteError = 'Check-in date cannot be in the past.';
+      return renderQuote();
+    }
+    if (state.departure <= state.arrival) {
+      state.serverQuote = null;
+      state.quoteStatus = 'error';
+      state.quoteError = 'Check-out date must be after check-in date.';
+      return renderQuote();
+    }
+    if (!Number.isInteger(state.guests) || state.guests < 1 || state.guests > 6) {
+      state.serverQuote = null;
+      state.quoteStatus = 'error';
+      state.quoteError = 'Guest count must be between 1 and 6.';
+      return renderQuote();
+    }
+
+    const quoteEndpoint = resolvedConfig.stayQuoteEndpoint || 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/stay-quote';
+    state.serverQuote = null;
+    state.quoteStatus = 'loading';
+    state.quoteError = '';
+    renderQuote();
+
+    const qs = new URLSearchParams({
+      propertyId: String(state.propertyId),
+      arrival: String(state.arrival),
+      departure: String(state.departure),
+      guests: String(state.guests),
+      mode: String(state.checkoutMode || 'stay_with_deposit')
+    });
+
+    try {
+      const doFetch = typeof quoteFetcher === 'function' ? quoteFetcher : fetch;
+      const res = await doFetch(`${quoteEndpoint}?${qs.toString()}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' }
+      });
+      const data = await res.json().catch(() => null);
+      if (myGen !== state.quoteRequestGen) return renderQuote();
+
+      if (!res.ok || !data?.ok) {
+        state.serverQuote = null;
+        if (res.status === 409 && data?.code === 'dates_unavailable') {
+          state.quoteStatus = 'unavailable';
+          state.quoteError = data.error || 'Selected dates are no longer available. Please choose different dates.';
+        } else {
+          state.quoteStatus = 'error';
+          state.quoteError = PRICE_UNAVAILABLE_MESSAGE;
+        }
+        return renderQuote();
+      }
+
+      if (
+        String(data.propertyId || '') !== String(state.propertyId) ||
+        String(data.arrival || '') !== String(state.arrival) ||
+        String(data.departure || '') !== String(state.departure) ||
+        Number(data.guests) !== Number(state.guests)
+      ) {
+        return renderQuote();
+      }
+
+      state.serverQuote = data;
+      state.quoteStatus = 'ready';
+      state.quoteError = '';
+      if (Array.isArray(data.tiers) && data.tiers.length > 0) {
+        activeDepositTiers = data.tiers;
+      }
+      return renderQuote();
+    } catch {
+      if (myGen !== state.quoteRequestGen) return renderQuote();
+      state.serverQuote = null;
+      state.quoteStatus = 'error';
+      state.quoteError = PRICE_UNAVAILABLE_MESSAGE;
+      return renderQuote();
     }
   };
 
   const scheduleStripeRefresh = (delayMs = 300) => {
-    if (!validation.readyForStripe) return;
     if (stayRefreshTimer) clearTimeout(stayRefreshTimer);
     state.stripeReady = false;
     setPaymentControlsDisabled(true);
-    msgEl.className = 'up-form-msg';
-    msgEl.textContent = 'Updating payment total...';
-    stayRefreshTimer = setTimeout(() => {
+    if (!isDepositOnly) {
+      state.serverQuote = null;
+      state.quoteStatus = 'loading';
+      state.quoteError = '';
+      renderQuote();
+    }
+    stayRefreshTimer = setTimeout(async () => {
       stayRefreshTimer = null;
-      initializeStripeElements();
+      const q = await fetchStayQuote();
+      if (!q?.ok) return;
+      if (validation.capabilities.paypalSdkReady) {
+        setPaypalControlsDisabled(false);
+        mountPaypalVenmoButtons(renderQuote());
+      }
+      if (validation.readyForStripe) {
+        initializeStripeElements();
+      }
     }, delayMs);
+  };
+
+  const isStripeCanceledError = (error) => {
+    if (!error || typeof error !== 'object') return false;
+    if (String(error.payment_intent?.status || '').toLowerCase() === 'canceled') return true;
+    const msg = String(error.message || '').toLowerCase();
+    return msg.includes('status canceled') || (error.code === 'payment_intent_unexpected_state' && msg.includes('cancel'));
+  };
+
+  const runPreConfirmCheck = async (quoteObj, overrides = {}) => {
+    if (!resolvedConfig.paymentIntentEndpoint || !state.activePaymentIntentId) {
+      return { ok: false, error: 'Payment session is not ready. Please wait a moment and try again.' };
+    }
+    const reqHeaders = { 'Content-Type': 'application/json' };
+    try {
+      const authToken = await window.OilgateAccount?.getToken?.();
+      if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
+    } catch (_) {}
+    const expectedTotal = isDepositOnly
+      ? Number(quoteObj?.depositAmountCents || 0)
+      : Number(quoteObj?.totalCents || 0);
+    let res = null;
+    let data = null;
+    try {
+      res = await fetch(resolvedConfig.paymentIntentEndpoint, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify({
+          action: 'prepare_confirm',
+          paymentIntentId: state.activePaymentIntentId,
+          checkoutMode: state.checkoutMode || 'stay_with_deposit',
+          propertyId: state.propertyId,
+          arrival: state.arrival,
+          departure: state.departure,
+          checkinDate: state.arrival,
+          checkoutDate: state.departure,
+          guests: Number(state.guests || 2),
+          guestName: normalizeGuestName(overrides.guestName || state.guestName),
+          guestEmail: String(overrides.guestEmail || state.guestEmail || '').trim().toLowerCase(),
+          guestPhone: String(overrides.guestPhone || state.guestPhone || ''),
+          referralCode: state.referralCode || null,
+          saveCard: Boolean(state.saveCard),
+          expectedTotalCents: expectedTotal,
+          attemptKey: readCheckoutAttempt()?.attemptKey || ''
+        })
+      });
+      data = await res.json().catch(() => null);
+    } catch {
+      return { ok: false, error: 'Unable to verify availability right now. Please try again.' };
+    }
+    if (res.status === 409 && data?.code === 'price_changed' && data?.quote) {
+      state.serverQuote = data.quote;
+      state.quoteStatus = 'ready';
+      state.quoteError = '';
+      state.priceChangeNotice = data.error || 'Your stay price just updated. Please review the new total and confirm again.';
+      state.pendingPriceConfirmation = true;
+      renderQuote();
+      return { ok: false, code: 'price_changed', error: state.priceChangeNotice };
+    }
+    if (res.status === 409 && (data?.code === 'consent_rebuild_required' || data?.code === 'payment_canceled')) {
+      if (data.code === 'payment_canceled') clearCheckoutAttempt();
+      state.activePaymentIntentId = null;
+      await initializeStripeElements();
+      return { ok: false, code: data.code, error: data.error || 'We refreshed your payment form. Please confirm again.' };
+    }
+    if (!res.ok || data?.ok === false) {
+      return { ok: false, code: data?.code || 'preconfirm_refused', error: data?.error || 'Unable to confirm availability right now. Please try again.' };
+    }
+    return { ok: true, data };
   };
 
   const initializeStripeElements = async () => {
@@ -1334,9 +1795,23 @@ export async function mountUniversalCheckout({
       return;
     }
 
+    if (isDepositOnly && !state.lodgifyReservationId) {
+      state.stripeReady = false;
+      state.pendingPriceConfirmation = false;
+      setStripeControlsDisabled(true);
+      stripeArea.hidden = false;
+      if (stripeSubmitRow) stripeSubmitRow.hidden = false;
+      if (resolvedConfig.mode === 'live') previewBox.hidden = true;
+      msgEl.className = 'up-form-msg';
+      msgEl.textContent = 'Enter your reservation ID above to unlock payment.';
+      return;
+    }
+
     state.stripeReady = false;
-    setPaymentControlsDisabled(true);
+    state.pendingPriceConfirmation = false;
+    setStripeControlsDisabled(true);
     stripeArea.hidden = false;
+    if (paymentMountEl) paymentMountEl.hidden = false;
     stripeSubmitRow.hidden = false;
     previewBox.hidden = true;
     msgEl.className = 'up-form-msg';
@@ -1346,31 +1821,6 @@ export async function mountUniversalCheckout({
       const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
       const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
       state.stripeInstance = stripe;
-
-      const returnedClientSecret = urlParams.get('payment_intent_client_secret');
-      if (returnedClientSecret) {
-        const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecret);
-        if (paymentIntent) {
-          returnStatusEl.hidden = false;
-          if (paymentIntent.status === 'succeeded') {
-            returnStatusEl.className = 'up-status-banner is-success';
-            returnStatusEl.textContent = isDepositOnly
-              ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
-              : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
-            const savedCtx = loadPendingBookingContext() || {};
-            triggerDiditVerification({
-              ...savedCtx,
-              bookingRef: savedCtx.bookingRef || paymentIntent.id
-            });
-          } else if (paymentIntent.status === 'processing') {
-            returnStatusEl.className = 'up-status-banner is-info';
-            returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly.';
-          } else {
-            returnStatusEl.className = 'up-status-banner is-error';
-            returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
-          }
-        }
-      }
 
       const payload = buildPaymentIntentPayload({
         checkoutMode: state.checkoutMode,
@@ -1390,25 +1840,83 @@ export async function mountUniversalCheckout({
         redeemPoints: state.redeemRewards ? state.redeemPoints : 0,
         depositAmountCents: quote.depositAmountCents,
         lodgifyReservationId: state.lodgifyReservationId,
-        channelSource: state.channelSource
+        channelSource: state.channelSource,
+        expectedTotalCents: isDepositOnly ? quote.depositAmountCents : quote.totalCents,
+        expectedStayTotalCents: isDepositOnly ? null : quote.stayTotalCents
       });
+      const stripeCartSig = checkoutSignature();
+      const stripeAttempt = getOrUpdateCheckoutAttempt(stripeCartSig);
+      payload.attemptKey = stripeAttempt.attemptKey;
+      if (stripeAttempt.previousPaymentIntentId) {
+        payload.previousPaymentIntentId = stripeAttempt.previousPaymentIntentId;
+      }
 
       let authToken = null;
       try { authToken = await window.OilgateAccount?.getToken?.(); } catch (_) {}
       const reqHeaders = { 'Content-Type': 'application/json' };
       if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
 
-      const response = await fetch(resolvedConfig.paymentIntentEndpoint, {
-        method: 'POST',
-        headers: reqHeaders,
-        body: JSON.stringify(payload)
-      });
-
-      const data = await response.json().catch(() => ({}));
-      if (myGen !== stripeInitGen) return;
-      if (!response.ok || !data.clientSecret) {
-        throw new Error(data.error || 'Unable to initialize online payment.');
+      const busyRetryDelayRaw = Number(resolvedConfig.checkoutInProgressRetryDelayMs);
+      const busyRetryDelayMs = Number.isFinite(busyRetryDelayRaw) && busyRetryDelayRaw >= 0 ? busyRetryDelayRaw : 1200;
+      let response = null;
+      let data = {};
+      for (let busyTry = 1; busyTry <= 4; busyTry += 1) {
+        response = await fetch(resolvedConfig.paymentIntentEndpoint, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: JSON.stringify(payload)
+        });
+        data = await response.json().catch(() => ({}));
+        if (myGen !== stripeInitGen) {
+          // Item 6: stale-gen response arrived after a rapid toggle -> cancel abandoned PI so points return.
+          if (data?.paymentIntentId && String(data.paymentIntentId) !== String(state.activePaymentIntentId || '')) {
+            const abandonedId = String(data.paymentIntentId);
+            fetch(resolvedConfig.paymentIntentEndpoint, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: JSON.stringify({ action: 'cancel_intent', paymentIntentId: abandonedId })
+            }).catch(() => { stashPreviousPaymentIntent(abandonedId); });
+          }
+          return;
+        }
+        if (response.status === 409 && data?.code === 'checkout_in_progress' && busyTry < 4) {
+          await new Promise((r) => setTimeout(r, busyRetryDelayMs));
+          if (myGen !== stripeInitGen) return;
+          continue;
+        }
+        break;
       }
+      if (response.status === 409 && data?.code === 'price_changed' && data?.quote) {
+        state.serverQuote = data.quote;
+        state.quoteStatus = 'ready';
+        state.quoteError = '';
+        state.priceChangeNotice = data.error || 'Your stay price just updated. Please review the new total and confirm again.';
+        state.pendingPriceConfirmation = true;
+        state.stripeReady = false;
+        renderQuote();
+        if (payBtn) payBtn.disabled = false;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = false;
+        setPaypalControlsDisabled(false);
+        msgEl.className = 'up-form-msg is-error';
+        msgEl.textContent = state.priceChangeNotice;
+        return;
+      }
+      if (!response.ok || !data.clientSecret) {
+        throw new Error(data.error || PRICE_UNAVAILABLE_MESSAGE);
+      }
+      if (data.paymentIntentId) {
+        const prevCanceled = data.previousPaymentIntentCanceled !== false;
+        state.activePaymentIntentId = String(data.paymentIntentId);
+        rememberCheckoutPaymentIntent(stripeCartSig, data.paymentIntentId, { previousCanceled: prevCanceled });
+        // Retain only the current tab's intent for a refresh. Never persist its secret in localStorage.
+        try {
+          window.sessionStorage?.setItem(OVR_ATTEMPT_KEY, JSON.stringify({
+            cartSig: stripeCartSig, paymentIntentId: data.paymentIntentId, clientSecret: data.clientSecret,
+            bookingRef: data.bookingRef || data.depositRef, pointsRedeemed: data.pointsRedeemed || 0
+          }));
+        } catch (_) {}
+      }
+      state.reservedPointsForAttempt = Math.max(0, Math.floor(Number(data.pointsRedeemed || 0)));
 
       try { state.paymentElement?.unmount?.(); } catch (_) {}
       try {
@@ -1424,10 +1932,14 @@ export async function mountUniversalCheckout({
       state.activeBookingRef = data.bookingRef || null;
       state.activeDepositRef = data.depositRef || null;
       const appearance = buildStripeAppearance(brandTokens || {});
-      const elements = stripe.elements({
+      const elementsOpts = {
         clientSecret: data.clientSecret,
-        appearance
-      });
+        appearance,
+        ...(lastOgSignedIn && authToken && data.customerSessionClientSecret
+          ? { customerSessionClientSecret: data.customerSessionClientSecret }
+          : {})
+      };
+      const elements = stripe.elements(elementsOpts);
       state.elements = elements;
 
       const mountTargetedExpress = (targetWallet, mountSelector, readyKey) => {
@@ -1487,11 +1999,21 @@ export async function mountUniversalCheckout({
             msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
             return;
           }
+          const prepRes = await runPreConfirmCheck(renderQuote(), {
+            guestName: evName || state.guestName,
+            guestEmail: evEmail || state.guestEmail,
+            guestPhone: evPhone || state.guestPhone
+          });
+          if (!prepRes.ok) {
+            msgEl.className = 'up-form-msg is-error';
+            msgEl.textContent = prepRes.error;
+            return;
+          }
           savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
-          const { error } = await stripe.confirmPayment({
+          const { error, paymentIntent } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
-              return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+              return_url: checkoutReturnUrl(resolvedConfig.returnUrl || window.location.href, state),
               payment_method_data: {
                 billing_details: {
                   name: evName || state.guestName,
@@ -1502,8 +2024,24 @@ export async function mountUniversalCheckout({
             }
           });
           if (error) {
-            msgEl.className = 'up-form-msg is-error';
-            msgEl.textContent = error.message || 'Payment could not be completed.';
+            if (isStripeCanceledError(error)) {
+              clearCheckoutAttempt();
+              state.activePaymentIntentId = null;
+              await initializeStripeElements();
+              msgEl.className = 'up-form-msg is-info';
+              msgEl.textContent = 'Your previous checkout session was updated in another tab. We refreshed your payment form. Please confirm again.';
+            } else {
+              msgEl.className = 'up-form-msg is-error';
+              msgEl.textContent = error.message || 'Payment could not be completed.';
+            }
+          } else if (paymentIntent?.status === 'processing') {
+            clearCheckoutAttempt();
+            if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+            if (paypalSlotEl) paypalSlotEl.hidden = true;
+            if (expressWrapEl) expressWrapEl.hidden = true;
+            if (methodGrid) methodGrid.hidden = true;
+            msgEl.className = 'up-form-msg is-info';
+            msgEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
           }
         });
         expressEl.mount(mountEl);
@@ -1540,16 +2078,31 @@ export async function mountUniversalCheckout({
     } catch (err) {
       if (myGen !== stripeInitGen) return;
       state.stripeReady = false;
-      setPaymentControlsDisabled(true);
-      stripeArea.hidden = true;
-      stripeSubmitRow.hidden = true;
-      previewBox.hidden = false;
+      setStripeControlsDisabled(true);
+      const paypalAvailable = Boolean(state.paypalMounted || validation.capabilities.paypalSdkReady);
+      if (paypalAvailable) {
+        if (paymentMountEl) paymentMountEl.hidden = true;
+        if (expressWrapEl) expressWrapEl.hidden = true;
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+        stripeArea.hidden = false;
+        setPaypalControlsDisabled(false);
+        if (paypalSlotEl) paypalSlotEl.hidden = false;
+      } else {
+        stripeArea.hidden = true;
+        stripeSubmitRow.hidden = true;
+      }
+      if (resolvedConfig.mode === 'live') {
+        previewBox.hidden = true;
+      } else {
+        previewBox.hidden = false;
+      }
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = sanitizeUserError(err, 'Online checkout is temporarily unavailable. Use partner checkout below.');
     }
   };
 
   const mountPaypalVenmoButtons = async (quote) => {
+    if (state.paypalMounted) return;
     const slot = root.querySelector('#up-paypal-venmo-slot');
     if (!slot || !resolvedConfig?.paypalVenmo?.clientId) return;
     try {
@@ -1560,21 +2113,71 @@ export async function mountUniversalCheckout({
       const sharedPaypalConfig = {
         style: { shape: 'rect', height: 46 },
         onClick: (_data, actions) => {
+          if (!isDepositOnly && state.quoteStatus !== 'ready') return actions.reject();
           if (!validateGuestInputs()) return actions.reject();
           return actions.resolve();
         },
-        createOrder: (_data, actions) => {
-          if (!validateGuestInputs()) return Promise.reject(new Error('Complete guest details first.'));
+        createOrder: async (_data, _actions) => {
+          if (!validateGuestInputs()) throw new Error('Complete guest details first.');
           const latestQuote = renderQuote();
-          if (!latestQuote?.ok) return Promise.reject(new Error(latestQuote?.error || 'Invalid stay selection.'));
-          return actions.order.create({
-            purchase_units: [{
-              description: isDepositOnly
-                ? `Refundable security deposit - ${latestQuote.property.name} (${latestQuote.lodgifyReservationId})`
-                : `${latestQuote.property.name} (${latestQuote.arrival} to ${latestQuote.departure})`,
-              amount: { currency_code: 'USD', value: (latestQuote.totalCents / 100).toFixed(2) }
-            }]
-          });
+          if (!latestQuote?.ok) throw new Error(latestQuote?.error || PRICE_UNAVAILABLE_MESSAGE);
+          const createEndpoint = resolvedConfig.paypalCreateOrderEndpoint || 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-create-order';
+          const reqHeaders = { 'Content-Type': 'application/json' };
+          try {
+            const authToken = await window.OilgateAccount?.getToken?.();
+            if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
+          } catch (_) {}
+          const ppExpected = isDepositOnly ? Number(latestQuote.depositAmountCents || 0) : Number(latestQuote.totalCents || 0);
+          const ppRedeem = state.redeemRewards ? Number(state.redeemPoints || 0) : 0;
+          const ppCartSig = [
+            state.checkoutMode || 'stay_with_deposit',
+            String(state.propertyId || latestQuote.property?.id || ''),
+            state.arrival || latestQuote.arrival || '',
+            state.departure || latestQuote.departure || '',
+            Number(state.guests || 2),
+            state.lodgifyReservationId || ''
+          ].join('|');
+          const ppAttempt = getOrUpdateCheckoutAttempt(ppCartSig);
+          const ppBusyDelayRaw = Number(resolvedConfig.checkoutInProgressRetryDelayMs);
+          const ppBusyDelayMs = Number.isFinite(ppBusyDelayRaw) && ppBusyDelayRaw >= 0 ? ppBusyDelayRaw : 1200;
+          let orderRes = null;
+          let orderData = null;
+          for (let busyTry = 1; busyTry <= 4; busyTry += 1) {
+            orderRes = await fetch(createEndpoint, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: JSON.stringify({
+                propertyId: String(state.propertyId || latestQuote.property?.id || ''),
+                mode: state.checkoutMode || 'stay_with_deposit',
+                arrival: state.arrival || latestQuote.arrival || '',
+                departure: state.departure || latestQuote.departure || '',
+                guests: Number(state.guests || 2),
+                channelSource: state.channelSource || 'direct',
+                lodgifyReservationId: state.lodgifyReservationId || null,
+                redeemPoints: ppRedeem,
+                expectedTotalCents: ppExpected,
+                attemptKey: ppAttempt.attemptKey
+              })
+            });
+            orderData = await orderRes.json().catch(() => null);
+            if (orderRes.status === 409 && orderData?.code === 'checkout_in_progress' && busyTry < 4) {
+              await new Promise((r) => setTimeout(r, ppBusyDelayMs));
+              continue;
+            }
+            break;
+          }
+          if (orderRes.status === 409 && orderData?.code === 'price_changed' && orderData?.quote) {
+            state.serverQuote = orderData.quote;
+            state.quoteStatus = 'ready';
+            state.quoteError = '';
+            state.priceChangeNotice = orderData.error || 'Your stay price just updated. Please review the new total and confirm again.';
+            renderQuote();
+            throw new Error(state.priceChangeNotice);
+          }
+          if (!orderRes.ok || !orderData?.orderId) {
+            throw new Error(orderData?.error || PRICE_UNAVAILABLE_MESSAGE);
+          }
+          return String(orderData.orderId);
         },
         onApprove: async (data, actions) => {
           const latestQuote = renderQuote();
@@ -1594,40 +2197,110 @@ export async function mountUniversalCheckout({
             if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
           } catch (_) {}
 
+          const hideAllPaymentMethodsForPending = (message) => {
+            const safeMsg = message || 'We are confirming your payment with PayPal. Please do not pay again.';
+            returnStatusEl.hidden = false;
+            returnStatusEl.className = 'up-status-banner is-info';
+            returnStatusEl.textContent = safeMsg;
+            msgEl.className = 'up-form-msg is-info';
+            msgEl.textContent = safeMsg;
+            setPaymentControlsDisabled(true);
+            const ppSlot = root.querySelector('#up-paypal-btn-slot');
+            const vmSlot = root.querySelector('#up-venmo-btn-slot');
+            const methodGrid = root.querySelector('[data-up-method-grid]');
+            if (ppSlot) ppSlot.hidden = true;
+            if (vmSlot) vmSlot.hidden = true;
+            if (paypalSlotEl) paypalSlotEl.hidden = true;
+            if (stripeArea) stripeArea.hidden = true;
+            if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+            if (expressWrapEl) expressWrapEl.hidden = true;
+            if (methodGrid) methodGrid.hidden = true;
+            if (previewBox) previewBox.hidden = true;
+          };
+
+          const retryDelayRaw = Number(resolvedConfig.paypalCaptureRetryDelayMs);
+          const retryDelayMs = Number.isFinite(retryDelayRaw) && retryDelayRaw >= 0 ? retryDelayRaw : 1500;
+          const maxAttempts = 4; // initial + 3 retries with the SAME orderId
+          const captureBody = JSON.stringify({
+            orderId,
+            propertyId: String(state.propertyId || latestQuote.property?.id || ''),
+            mode: state.checkoutMode || 'stay_with_deposit',
+            arrival: state.arrival || latestQuote.arrival || '',
+            departure: state.departure || latestQuote.departure || '',
+            guests: Number(state.guests || 2),
+            guestName: normalizeGuestName(state.guestName),
+            guestEmail: String(state.guestEmail || '').trim().toLowerCase(),
+            guestPhone: state.guestPhone || '',
+            fundingSource: String(data?.paymentSource || 'paypal').toLowerCase(),
+            oilgateUserId: getCurrentOilgateUserId() || null,
+            lodgifyReservationId: state.lodgifyReservationId || null,
+            referralCode: state.referralCode || null,
+            redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
+            totalCents: Number(latestQuote.totalCents || 0),
+            depositAmountCents: Number(latestQuote.depositAmountCents || 0),
+            attemptKey: readCheckoutAttempt()?.attemptKey || ''
+          });
+
           let captureData = null;
           let captureOk = false;
           let captureErrMsg = '';
-          try {
-            const captureRes = await fetch(captureEndpoint, {
-              method: 'POST',
-              headers: reqHeaders,
-              body: JSON.stringify({
-                orderId,
-                propertyId: String(state.propertyId || latestQuote.property?.id || ''),
-                mode: state.checkoutMode || 'stay_with_deposit',
-                arrival: state.arrival || latestQuote.arrival || '',
-                departure: state.departure || latestQuote.departure || '',
-                guests: Number(state.guests || 2),
-                guestName: normalizeGuestName(state.guestName),
-                guestEmail: String(state.guestEmail || '').trim().toLowerCase(),
-                guestPhone: state.guestPhone || '',
-                fundingSource: String(data?.paymentSource || 'paypal').toLowerCase(),
-                oilgateUserId: getCurrentOilgateUserId() || null,
-                lodgifyReservationId: state.lodgifyReservationId || null,
-                referralCode: state.referralCode || null,
-                redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
-                totalCents: Number(latestQuote.totalCents || 0),
-                depositAmountCents: Number(latestQuote.depositAmountCents || 0)
-              })
-            });
-            captureData = await captureRes.json().catch(() => null);
-            if (!captureRes.ok || captureData?.ok === false) {
-              captureErrMsg = captureData?.error || `Payment verification failed (HTTP ${captureRes.status}). Please try again.`;
-            } else {
+          let pendingAfterCapture = false;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            try {
+              const captureRes = await fetch(captureEndpoint, {
+                method: 'POST',
+                headers: reqHeaders,
+                body: captureBody
+              });
+              captureData = await captureRes.json().catch(() => null);
+              if (
+                captureRes.status === 422 &&
+                (captureData?.code === 'instrument_declined' || captureData?.restart === true)
+              ) {
+                const declinedMsg = captureData?.error || 'Your payment method was declined. Nothing was charged. Please choose another funding source.';
+                returnStatusEl.hidden = false;
+                returnStatusEl.className = 'up-status-banner is-error';
+                returnStatusEl.textContent = declinedMsg;
+                msgEl.className = 'up-form-msg is-error';
+                msgEl.textContent = declinedMsg;
+                if (typeof actions?.restart === 'function') {
+                  return actions.restart();
+                }
+                return;
+              }
+              if (
+                captureRes.status === 202 ||
+                captureData?.pending ||
+                captureData?.status === 'processing' ||
+                (captureRes.status >= 500 && captureData?.captureStarted !== false)
+              ) {
+                pendingAfterCapture = true;
+                hideAllPaymentMethodsForPending(captureData?.message || 'We are confirming your payment with PayPal. Please do not pay again.');
+                if (attempt < maxAttempts) {
+                  await new Promise((r) => setTimeout(r, retryDelayMs));
+                  continue;
+                }
+                return;
+              }
+              if (!captureRes.ok || captureData?.ok === false) {
+                if (pendingAfterCapture) {
+                  hideAllPaymentMethodsForPending('We are confirming your payment with PayPal. Please do not pay again.');
+                  return;
+                }
+                captureErrMsg = captureData?.error || `Payment verification failed (HTTP ${captureRes.status}). Please try again.`;
+                break;
+              }
               captureOk = true;
+              break;
+            } catch (_syncErr) {
+              pendingAfterCapture = true;
+              hideAllPaymentMethodsForPending('We are confirming your payment with PayPal. Please do not pay again.');
+              if (attempt < maxAttempts) {
+                await new Promise((r) => setTimeout(r, retryDelayMs));
+                continue;
+              }
+              return;
             }
-          } catch (syncErr) {
-            captureErrMsg = sanitizeUserError(syncErr, 'Unable to verify PayPal / Venmo payment right now. Please try again.');
           }
 
           if (!captureOk) {
@@ -1649,9 +2322,15 @@ export async function mountUniversalCheckout({
             : `Payment and refundable security deposit received via PayPal/Venmo (${finalOrderId}). Check your email for arrival details.`;
           msgEl.className = 'up-form-msg is-success';
           msgEl.textContent = 'Payment captured cleanly.';
-          savePendingBookingContext(bookingRef);
+          clearCheckoutAttempt();
+          if (!isDepositOnly && captureData?.lodgifySync?.action === 'needs_review') {
+            showDatesUnderReview();
+            return;
+          }
+          savePendingBookingContext(bookingRef, captureData?.totalCents);
           triggerDiditVerification({
             bookingRef,
+            totalCents: captureData?.totalCents,
             guestName: normalizeGuestName(state.guestName),
             guestEmail: state.guestEmail,
             guestPhone: state.guestPhone,
@@ -1716,7 +2395,7 @@ export async function mountUniversalCheckout({
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
       return;
     }
-    const dollarVal = formatUsd(Math.floor((state.pointsBalance * 100) / 2000));
+    const dollarVal = formatUsd(Math.floor(state.pointsBalance / 2000) * 100);
     if (rewardsSubEl) {
       rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} value · 2,000 pts = $1, up to 100% of stay subtotal; refundable deposit stays separate).`;
     }
@@ -1728,7 +2407,9 @@ export async function mountUniversalCheckout({
       const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
       if (!res.ok) return;
       const data = await res.json().catch(() => ({}));
-      state.pointsBalance = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
+      const rawBal = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
+      // Item 5: keep points reserved by this same active attempt visible on account refreshes.
+      state.pointsBalance = rawBal + (state.redeemRewards ? Math.max(0, state.reservedPointsForAttempt || 0) : 0);
       syncRewardsBox();
       renderQuote();
     } catch (_) {}
@@ -1791,8 +2472,21 @@ export async function mountUniversalCheckout({
   if (rewardsToggleInput) {
     rewardsToggleInput.addEventListener('change', () => {
       state.redeemRewards = Boolean(rewardsToggleInput.checked);
+      if (state.activePaymentIntentId) {
+        stashPreviousPaymentIntent(state.activePaymentIntentId);
+      }
+      if (state.serverQuote && typeof state.serverQuote === 'object') {
+        const baseStay = Number(state.serverQuote.stayTotalCents || 0);
+        const baseDep = Number(state.serverQuote.depositAmountCents || 0);
+        state.serverQuote = {
+          ...state.serverQuote,
+          pointsRedeemed: 0,
+          pointsDiscountCents: 0,
+          totalCents: baseStay + baseDep
+        };
+      }
       renderQuote();
-      if (validation.readyForStripe && lastOgSignedIn) {
+      if (validation.readyForStripe) {
         initializeStripeElements();
       }
     });
@@ -1820,65 +2514,68 @@ export async function mountUniversalCheckout({
     referralInput.addEventListener('change', () => syncReferral(true));
   }
 
-  if (window.OilgateAccount?.getState) {
-    applyOilgateAccountState(window.OilgateAccount.getState(), false);
-  }
-  window.addEventListener('og-account:changed', (ev) => {
-    applyOilgateAccountState(ev.detail, true);
-  });
-
   // Event wiring for live stay & deposit updates
   staySelect.addEventListener('change', () => {
     state.propertyId = staySelect.value;
-    renderQuote();
+    state.urlParamError = '';
+    state.priceChangeNotice = '';
     scheduleStripeRefresh(300);
   });
 
   if (arrivalInput) {
-    arrivalInput.addEventListener('change', () => {
-      if (arrivalInput.value) {
-        state.arrival = arrivalInput.value;
+    const onArrivalChange = () => {
+      state.arrival = String(arrivalInput.value || '').trim();
+      state.urlParamError = '';
+      state.priceChangeNotice = '';
+      if (state.arrival && departureInput) {
         const nextIso = addDaysIso(state.arrival, 1);
-        if (departureInput) {
-          departureInput.min = nextIso;
-          if (!departureInput.value || departureInput.value <= state.arrival) {
-            state.departure = nextIso;
-            departureInput.value = nextIso;
-          }
+        departureInput.min = nextIso;
+        if (!isDepositOnly && departureInput.value && departureInput.value <= state.arrival) {
+          state.departure = nextIso;
+          departureInput.value = nextIso;
         }
       }
-      renderQuote();
       scheduleStripeRefresh(300);
-    });
+    };
+    arrivalInput.addEventListener('change', onArrivalChange);
+    arrivalInput.addEventListener('input', onArrivalChange);
   }
 
   if (departureInput) {
-    departureInput.addEventListener('change', () => {
-      if (departureInput.value) state.departure = departureInput.value;
-      renderQuote();
+    const onDepartureChange = () => {
+      state.departure = String(departureInput.value || '').trim();
+      state.urlParamError = '';
+      state.priceChangeNotice = '';
       scheduleStripeRefresh(300);
-    });
+    };
+    departureInput.addEventListener('change', onDepartureChange);
+    departureInput.addEventListener('input', onDepartureChange);
   }
 
   if (guestsSelect) {
     guestsSelect.addEventListener('change', () => {
-      state.guests = Number(guestsSelect.value) || 2;
-      renderQuote();
+      state.guests = Number(guestsSelect.value);
+      state.urlParamError = '';
+      state.priceChangeNotice = '';
       scheduleStripeRefresh(300);
     });
   }
 
   if (reservationInput) {
-    reservationInput.addEventListener('input', () => {
+    const onReservationChange = () => {
       state.lodgifyReservationId = reservationInput.value.trim();
       renderQuote();
-    });
+      if (isDepositOnly) scheduleStripeRefresh(300);
+    };
+    reservationInput.addEventListener('input', onReservationChange);
+    reservationInput.addEventListener('change', onReservationChange);
   }
 
   if (channelSelect) {
     channelSelect.addEventListener('change', () => {
       state.channelSource = channelSelect.value;
       renderQuote();
+      if (isDepositOnly) scheduleStripeRefresh(300);
     });
   }
 
@@ -1911,10 +2608,26 @@ export async function mountUniversalCheckout({
     if (!validateGuestInputs()) return;
     const quote = renderQuote();
     if (!quote.ok) return;
+    if (state.pendingPriceConfirmation) {
+      state.pendingPriceConfirmation = false;
+      state.priceChangeNotice = '';
+      await initializeStripeElements();
+      return;
+    }
     if (!state.stripeReady || !state.stripeInstance || !state.elements) {
-      setPaymentControlsDisabled(true);
+      setStripeControlsDisabled(true);
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = 'Secure card payment is currently unavailable or refreshing. Please wait a moment or try another payment method.';
+      return;
+    }
+
+    msgEl.className = 'up-form-msg';
+    msgEl.textContent = 'Checking availability\u2026';
+    const prepRes = await runPreConfirmCheck(quote);
+    if (!prepRes.ok) {
+      msgEl.className = 'up-form-msg is-error';
+      msgEl.textContent = prepRes.error;
+      payBtn.disabled = false;
       return;
     }
 
@@ -1925,10 +2638,10 @@ export async function mountUniversalCheckout({
 
     savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
     try {
-      const { error } = await state.stripeInstance.confirmPayment({
+      const { error, paymentIntent } = await state.stripeInstance.confirmPayment({
         elements: state.elements,
         confirmParams: {
-          return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+          return_url: checkoutReturnUrl(resolvedConfig.returnUrl || window.location.href, state),
           payment_method_data: {
             billing_details: {
               name: normalizeGuestName(state.guestName),
@@ -1939,8 +2652,24 @@ export async function mountUniversalCheckout({
         }
       });
       if (error) {
-        msgEl.className = 'up-form-msg is-error';
-        msgEl.textContent = error.message || 'Check your payment details and try again.';
+        if (isStripeCanceledError(error)) {
+          clearCheckoutAttempt();
+          state.activePaymentIntentId = null;
+          await initializeStripeElements();
+          msgEl.className = 'up-form-msg is-info';
+          msgEl.textContent = 'Your previous checkout session was updated in another tab. We refreshed your payment form. Please confirm again.';
+        } else {
+          msgEl.className = 'up-form-msg is-error';
+          msgEl.textContent = error.message || 'Check your payment details and try again.';
+        }
+      } else if (paymentIntent?.status === 'processing') {
+        clearCheckoutAttempt();
+        if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+        if (paypalSlotEl) paypalSlotEl.hidden = true;
+        if (expressWrapEl) expressWrapEl.hidden = true;
+        if (methodGrid) methodGrid.hidden = true;
+        msgEl.className = 'up-form-msg is-info';
+        msgEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
       }
     } catch (err) {
       msgEl.className = 'up-form-msg is-error';
@@ -1951,9 +2680,13 @@ export async function mountUniversalCheckout({
     }
   });
 
-  renderQuote();
+  const returnedClientSecretEarly = stripeReturnSecret || savedAttempt?.clientSecret;
+  const isDiditReturn = urlParams.get('didit_return') === '1';
+  if (!returnedClientSecretEarly) {
+    renderQuote();
+  }
   const policyTiersEndpoint = resolvedConfig?.securityDeposit?.policyTiersEndpoint || '';
-  if (policyTiersEndpoint && typeof fetch === 'function') {
+  if (!returnedClientSecretEarly && policyTiersEndpoint && typeof fetch === 'function') {
     fetch(policyTiersEndpoint, { headers: { Accept: 'application/json' } })
       .then((res) => (res.ok ? res.json() : null))
       .then((payload) => {
@@ -1968,13 +2701,13 @@ export async function mountUniversalCheckout({
   }
   selectPaymentMethod(state.selectedMethod || 'card');
   const previewConfirmed = String(urlParams.get('preview_confirmed') || '').trim().toLowerCase();
-  const isDiditReturn = urlParams.get('didit_return') === '1';
   if (previewConfirmed === 'pending' || previewConfirmed === 'verified') {
     const q = computeQuote();
     renderDiditCard({
       bookingRef: urlParams.get('booking_ref') || 'OVR-PREVIEW-2026', guestPhone: '(330) 555-0199',
+      guestName: urlParams.get('guest_name') || 'Preview Guest',
       propertyId: state.propertyId, arrival: state.arrival, departure: state.departure, guests: state.guests,
-      totalDisplay: q?.formatted?.total || '$424.00', depositCents: q?.depositAmountCents ?? 10000,
+      totalDisplay: q?.formatted?.total || '$520.94', depositCents: q?.depositAmountCents ?? 10000,
       depositStatus: (q?.depositAmountCents ?? 10000) > 0 ? 'held' : 'none',
       status: previewConfirmed === 'verified' ? 'approved' : 'pending',
       verificationUrl: previewConfirmed === 'pending' ? '#verify-photo-id-preview' : '', configured: true, showStaySummary: true
@@ -1984,12 +2717,95 @@ export async function mountUniversalCheckout({
     const returnSessionId = urlParams.get('verificationSessionId') || urlParams.get('sessionId') || '';
     const returnStatus = urlParams.get('status') || '';
     pollDiditStatus(returnRef, { autoPoll: true, sessionId: returnSessionId, urlStatus: returnStatus });
-  }
-  if (validation.readyForStripe && !isDiditReturn && previewConfirmed !== 'pending' && previewConfirmed !== 'verified') {
-    await initializeStripeElements();
+  } else {
+    // Item 2: check Stripe return payment_intent_client_secret FIRST before any quote or new payment.
+    let stopForStripeReturn = false;
+    if (returnedClientSecretEarly && resolvedConfig.stripePublishableKey) {
+      try {
+        const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
+        const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
+        state.stripeInstance = stripe;
+        const { paymentIntent } = await stripe.retrievePaymentIntent(returnedClientSecretEarly);
+        if (!paymentIntent) throw new Error('Unable to verify payment');
+        if (paymentIntent) {
+          const hideReturnControls = () => {
+            setPaymentControlsDisabled(true);
+            const methodGrid = root.querySelector('[data-up-method-grid]');
+            if (stripeArea) stripeArea.hidden = true;
+            if (stripeSubmitRow) stripeSubmitRow.hidden = true;
+            if (paypalSlotEl) paypalSlotEl.hidden = true;
+            if (expressWrapEl) expressWrapEl.hidden = true;
+            if (methodGrid) methodGrid.hidden = true;
+            if (previewBox) previewBox.hidden = true;
+          };
+          if (paymentIntent.status === 'succeeded') {
+            returnStatusEl.hidden = false;
+            returnStatusEl.className = 'up-status-banner is-success';
+            returnStatusEl.textContent = isDepositOnly
+              ? `Refundable security deposit received (${paymentIntent.id}). Check your email for confirmation.`
+              : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
+            clearCheckoutAttempt();
+            hideReturnControls();
+            const bookingRef = urlParams.get('booking_ref') ||
+              (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.bookingRef) ||
+              loadPendingBookingContext()?.bookingRef || paymentIntent.id;
+            if (!isDepositOnly && bookingRef !== paymentIntent.id && (await checkPaidStay(bookingRef, paymentIntent.id)) === 'needs_review') {
+              showDatesUnderReview();
+            } else {
+              await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
+            }
+            stopForStripeReturn = true;
+          } else if (paymentIntent.status === 'processing') {
+            returnStatusEl.hidden = false;
+            returnStatusEl.className = 'up-status-banner is-info';
+            returnStatusEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
+            clearCheckoutAttempt();
+            hideReturnControls();
+            stopForStripeReturn = true;
+          } else {
+            if (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.pointsRedeemed > 0) {
+              stashPreviousPaymentIntent(paymentIntent.id);
+            }
+            if (stripeReturn) {
+              returnStatusEl.hidden = false;
+              returnStatusEl.className = 'up-status-banner is-error';
+              returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
+              if (!state.propertyId || !state.departure || (!isDepositOnly && (!state.arrival || !state.guests))) {
+                returnStatusEl.textContent = 'Payment was not completed. Reopen your original checkout link to try again.';
+                hideReturnControls();
+                stopForStripeReturn = true;
+              }
+            }
+          }
+        }
+      } catch {
+        returnStatusEl.hidden = false;
+        returnStatusEl.className = 'up-status-banner is-error';
+        returnStatusEl.textContent = 'We could not confirm your payment status yet. Please check your email before paying again.';
+        stopForStripeReturn = true;
+      }
+    }
+    if (!stopForStripeReturn) {
+      if (window.OilgateAccount?.getState) applyOilgateAccountState(window.OilgateAccount.getState(), false);
+      window.addEventListener('og-account:changed', (ev) => applyOilgateAccountState(ev.detail, true));
+      if (returnedClientSecretEarly) renderQuote();
+      let initialQuoteOk = true;
+      let initialQuote = null;
+      if (typeof quoteResolver !== 'function') {
+        initialQuote = await fetchStayQuote();
+        initialQuoteOk = Boolean(initialQuote?.ok);
+      }
+      if (validation.capabilities.paypalSdkReady && initialQuoteOk) {
+        setPaypalControlsDisabled(false);
+        await mountPaypalVenmoButtons(initialQuote || renderQuote());
+      }
+      if (validation.readyForStripe && initialQuoteOk) {
+        await initializeStripeElements();
+      }
+    }
   }
 
-  return { state, validation, computeQuote };
+  return { state, validation, computeQuote, fetchStayQuote, renderQuote };
 }
 
 // Auto-mount if page includes [data-universal-checkout]

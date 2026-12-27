@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Refundable Security Deposit | Oilgate Vacation Rentals</title>
+<meta name="description" content="Complete your refundable security deposit for Oilgate Vacation Rentals in Akron, Ohio using Stripe (Card, Apple Pay, Google Pay), PayPal, Cash App, or Venmo. Zelle is not accepted.">
+<meta property="og:title" content="Refundable Security Deposit | Oilgate Vacation Rentals">
+<meta property="og:description" content="One link for every accepted Oilgate Vacation Rentals deposit method: Stripe, PayPal, Cash App, and Venmo. Zelle is not accepted.">
+<meta property="og:image" content="https://vacationrentals.oilgaterealty.com/v5-preview/img/experience-oakdale-exterior.webp">
+<link rel="icon" href="favicon.ico?v=6" sizes="any"><link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png?v=6"><link rel="icon" type="image/png" sizes="48x48" href="assets/favicon-48.png?v=6"><link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png?v=6"><link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png?v=6"><meta name="theme-color" content="#012342">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="v5-preview/assets/v5.css?v=20261216fix4">
+<link rel="stylesheet" href="deposit.css?v=20261227r7">
+<script src="deposit.js?v=20261226v1" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="top-inner">
+    <a class="plate" href="index.html" aria-label="Oilgate Vacation Rentals home"><img src="previews/img/ovr-primary.webp" width="720" height="181" alt="Oilgate Vacation Rentals"></a>
+    <p class="top-location">Akron<span class="loc-comma">,</span> Ohio</p>
+    <nav aria-label="Main"><ul><li><a href="index.html#rentals">Rentals</a></li><li><a href="index.html#experience">Experience</a></li><li><a href="index.html#pricing">Pricing</a></li><li><a href="direct/index.html">Reserve direct</a></li></ul></nav>
+  </div>
+</header>
+<main id="main">
+  <section class="hero hero--compact dep-hero" aria-labelledby="dep-hero-title">
+    <img class="hero-bg" src="v3-preview/img/akron-evening-skyline.webp" width="1400" height="647" alt="Downtown Akron skyline illuminated at golden hour" fetchpriority="high">
+    <div class="c">
+      <p class="dep-eyebrow">Oilgate Vacation Rentals &middot; Guest Deposit Portal</p>
+      <h1 id="dep-hero-title">Refundable Security Deposit</h1>
+      <p class="l">Choose any accepted payment method below &mdash; one link, simple 1-tap steps.</p>
+    </div>
+  </section>
+  <section class="dep-shell" aria-label="Deposit summary and payment methods">
+    <div class="dep-container">
+      <article class="dep-card dep-summary" aria-labelledby="dep-summary-title">
+        <div class="dep-summary-top">
+          <div><p class="dep-label" id="dep-summary-title">Deposit Due</p><p class="dep-greeting" id="dep-greeting" hidden></p></div>
+          <div class="dep-amount-wrap"><span class="dep-amount" id="dep-amount">$100.00</span><span class="dep-amount-meta">USD &middot; Refundable</span></div>
+        </div>
+        <dl class="dep-meta-grid" id="dep-meta-grid" hidden>
+          <div class="dep-meta-item" id="dep-meta-unit" hidden><dt>Property</dt><dd id="dep-unit-val"></dd></div>
+          <div class="dep-meta-item" id="dep-meta-dates" hidden><dt>Stay Dates</dt><dd id="dep-dates-val"></dd></div>
+          <div class="dep-meta-item" id="dep-meta-booking" hidden><dt>Booking Ref</dt><dd id="dep-booking-val"></dd></div>
+        </dl>
+        <div class="dep-memo-bar" id="dep-memo-bar" hidden>
+          <div class="dep-memo-text"><span class="dep-memo-label">Suggested memo for PayPal, Cash App, or Venmo</span><code id="dep-memo-val"></code></div>
+          <button type="button" class="dep-btn-copy" data-copy-target="dep-memo-val" aria-label="Copy suggested payment memo">Copy memo</button>
+        </div>
+        <div class="dep-tier-note">Standard refundable deposit tiers: <strong>$100</strong> (1&ndash;6 nights) &middot; <strong>$500</strong> (7&ndash;27 nights) &middot; <strong>$1,000</strong> (28+ nights).</div>
+      </article>
+      <aside class="dep-alert dep-alert--lock" role="note" aria-label="Smart lock access reminder">
+        <div class="dep-alert-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+        <div><strong>Door-code reminder:</strong> Your exterior keypad door code stays inactive until your refundable security deposit is received and cleared.</div>
+      </aside>
+      <section aria-labelledby="dep-methods-title" class="dep-methods-section">
+        <div class="dep-section-head">
+          <h2 id="dep-methods-title">Select a payment method</h2>
+          <p>Tap any option below to pay right away.</p>
+        </div>
+        <div class="dep-methods">
+          <article class="dep-method dep-method--featured" id="method-stripe">
+            <div class="dep-method-head">
+              <div class="dep-method-icon dep-icon-stripe" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg></div>
+              <div class="dep-method-title-wrap">
+                <div class="dep-method-title-row"><h3>Stripe Checkout</h3><span class="dep-badge">Recommended</span></div>
+                <p class="dep-method-sub">Credit / Debit Card, Apple Pay, or Google Pay</p>
+              </div>
+            </div>
+            <div class="dep-method-actions">
+              <a class="dep-btn-primary" id="stripe-pay-btn" href="#" target="_blank" rel="noopener noreferrer" hidden>Pay with Card / Apple Pay / Google Pay</a>
+              <p class="dep-fallback" id="stripe-fallback">No direct card link is attached to this page yet. Use PayPal, Cash App, or Venmo below, or email <a href="mailto:oilgaterealty@gmail.com?subject=Security%20Deposit%20Card%20Link">oilgaterealty@gmail.com</a> for a one-time Stripe card link.</p>
+            </div>
+          </article>
+          <article class="dep-method" id="method-paypal">
+            <div class="dep-method-head">
+              <div class="dep-method-icon dep-icon-paypal" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M7.076 21.337H2.47a.641.641 0 0 1-.633-.74L4.944.901C5.026.382 5.474 0 5.998 0h7.46c2.57 0 4.578.543 5.69 1.81 1.01 1.15 1.304 2.42 1.012 4.287-.023.143-.047.288-.077.437-.983 5.05-4.349 6.797-8.647 6.797h-2.19c-.524 0-.968.382-1.05.9l-1.12 7.106zm14.146-14.42a3.35 3.35 0 0 0-.607-.541c-.013.076-.026.175-.041.254-.93 4.778-4.005 7.201-9.138 7.201h-2.19a.563.563 0 0 0-.556.479l-1.187 7.527h-.506l-.24 1.516a.56.56 0 0 0 .554.647h3.882c.46 0 .85-.334.922-.788.06-.26.76-4.852.816-5.09a.932.932 0 0 1 .923-.788h.58c3.76 0 6.705-1.528 7.565-5.946.36-1.847.174-3.388-.777-4.471z"/></svg></div>
+              <div class="dep-method-title-wrap">
+                <h3>PayPal</h3>
+                <p class="dep-method-sub">Send to <strong id="paypal-email">oilgaterealty@gmail.com</strong></p>
+              </div>
+            </div>
+            <div class="dep-method-actions dep-actions-row">
+              <a class="dep-btn-secondary dep-btn-paypal" href="https://www.paypal.com/myaccount/transfer/homepage/pay" target="_blank" rel="noopener noreferrer">Open PayPal to Send</a>
+              <button type="button" class="dep-btn-copy" data-copy-value="oilgaterealty@gmail.com" aria-label="Copy PayPal email oilgaterealty@gmail.com">Copy email</button>
+            </div>
+            <p class="dep-hint">Paste <strong>oilgaterealty@gmail.com</strong> in PayPal, enter <span class="dep-inline-amount">$100.00</span>, and include your booking reference in the note.</p>
+          </article>
+          <article class="dep-method" id="method-cashapp">
+            <div class="dep-method-head">
+              <div class="dep-method-icon dep-icon-cashapp" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="22"/><path d="M17 6.5C17 4.5 14.8 3.5 12 3.5S7 4.8 7 7c0 4.5 10 3 10 8 0 2.5-2.2 4-5 4s-5-1.2-5-3.2"/></svg></div>
+              <div class="dep-method-title-wrap">
+                <h3>Cash App</h3>
+                <p class="dep-method-sub">Send to <strong id="cashapp-handle">$oilgaterealty</strong></p>
+              </div>
+            </div>
+            <div class="dep-method-actions dep-actions-row">
+              <a class="dep-btn-secondary dep-btn-cashapp" id="cashapp-pay-btn" href="https://cash.app/$oilgaterealty/100" target="_blank" rel="noopener noreferrer">Pay $100.00 on Cash App</a>
+              <button type="button" class="dep-btn-copy" data-copy-value="$oilgaterealty" aria-label="Copy Cash App handle $oilgaterealty">Copy $cashtag</button>
+            </div>
+          </article>
+          <article class="dep-method" id="method-venmo">
+            <div class="dep-method-head">
+              <div class="dep-method-icon dep-icon-venmo" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M19.3 2.5c.8 1.3 1.1 2.7 1.1 4.4 0 5.5-4.7 12.6-8.5 17.6H5.6L3 3.4l5.8-.6 1.4 11.4c1.3-2.1 2.9-5.5 2.9-7.8 0-1.6-.3-2.7-.7-3.6l6.9-.3z"/></svg></div>
+              <div class="dep-method-title-wrap">
+                <h3>Venmo</h3>
+                <p class="dep-method-sub">Send to <strong id="venmo-handle">@oilgaterealty</strong></p>
+              </div>
+            </div>
+            <div class="dep-method-actions dep-actions-row">
+              <a class="dep-btn-secondary dep-btn-venmo" id="venmo-pay-btn" href="https://venmo.com/oilgaterealty?txn=pay&amount=100" target="_blank" rel="noopener noreferrer">Pay $100.00 on Venmo</a>
+              <button type="button" class="dep-btn-copy" data-copy-value="@oilgaterealty" aria-label="Copy Venmo handle @oilgaterealty">Copy @handle</button>
+            </div>
+          </article>
+        </div>
+        <aside class="dep-no-zelle" role="note" aria-label="Zelle not accepted">
+          <span class="dep-no-zelle-pill">Not Accepted</span>
+          <span><strong>Zelle is NOT accepted</strong> for Oilgate Vacation Rentals security deposits. Please use Stripe, PayPal, Cash App, or Venmo above.</span>
+        </aside>
+      </section>
+      <section class="dep-card dep-policy" aria-labelledby="dep-policy-title">
+        <h2 id="dep-policy-title">Refund Timing &amp; Policy</h2>
+        <p>Your refundable security deposit is released after checkout inspection as long as house rules are followed. <strong>Initiating a refund does not mean instant receipt &mdash; deposits come back in 7 to 10 days, depending on your card</strong> for funds to post back to your account.</p>
+        <p class="dep-help-line">Questions or already paid? Reply to your booking message thread or email <a href="mailto:oilgaterealty@gmail.com">oilgaterealty@gmail.com</a> with your payment confirmation and booking reference so we can activate your door code promptly.</p>
+      </section>
+    </div>
+  </section>
+</main>
+<footer class="site-footer" id="contact">
+  <img class="footer-bg" src="samples/img/akron-canalway-skyline.webp" width="1400" height="398" alt="Panorama of the downtown Akron skyline from the Ohio and Erie Canalway" loading="lazy" decoding="async">
+  <div class="wrap">
+    <div><span class="plate"><img src="previews/img/ovr-secondary.webp" width="720" height="198" alt="Oilgate Vacation Rentals"></span><p style="margin-top:12px">Private 3-bedroom stays in Akron, Ohio.</p></div>
+    <div><h2>Rentals</h2><p><a href="unit-1-at-oilgate-at-oakdale.html">Oakdale / Unit 1</a></p><p><a href="unit-2-at-oilgate-at-oakdale.html">Oakdale / Unit 2</a></p><p><a href="oilgate-at-parkgate.html">Oilgate at Parkgate</a></p><p><a href="direct/index.html">Reserve direct</a></p></div>
+    <div><h2>Contact</h2><p><a href="mailto:oilgaterealty@gmail.com">oilgaterealty@gmail.com</a></p><p><a href="https://oilgaterealty.com/en/privacy-policy" target="_blank" rel="noopener noreferrer">Privacy policy</a></p><p>&copy; 2026 Oilgate Realty</p></div>
+  </div>
+  <div class="footer-bottom-bar">
+    <div class="footer-logos" aria-label="Oilgate Crew, Oilgate Realty, and Oilgate AI">
+      <img class="logo-crew" src="v5-preview/img/logo-crew.webp" width="159" height="360" alt="Oilgate Crew" loading="lazy" decoding="async"><span class="footer-x" aria-hidden="true">&times;</span>
+      <img class="logo-realty" src="v5-preview/img/logo-realty.webp" width="367" height="360" alt="Oilgate Realty" loading="lazy" decoding="async"><span class="footer-x" aria-hidden="true">&times;</span>
+      <img class="logo-ai" src="v5-preview/img/logo-ai.webp" width="355" height="360" alt="Oilgate AI" loading="lazy" decoding="async">
+    </div>
+    <p class="footer-credits">Akron photography via Wikimedia Commons: <a href="https://commons.wikimedia.org/wiki/File:Akron,_Ohio,_Evening_Skyline.jpg" target="_blank" rel="noopener noreferrer">Evening Skyline (Dillguy9, CC0)</a> &middot; <a href="https://commons.wikimedia.org/wiki/File:Downtown_skyline_panorama_as_seen_from_Ohio_%26_Erie_Canalway,_Akron,_Ohio_-_20200530.jpg" target="_blank" rel="noopener noreferrer">Canalway Skyline (Andre Carrotflower, CC BY-SA 4.0)</a>.</p>
+  </div>
+</footer>
+<div class="dep-toast" id="dep-toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

@@ -208,7 +208,7 @@ test('12. Pepper multi-turn stay/date parsing & pre-filled one-click Reserve CTA
   assert.equal(t2.stay.checkout, '2026-12-19');
   assert.equal(t2.stay.nights, 1);
   const r2 = core.buildStayReply(t2.stay, pricing);
-  assert.match(r2.text, /115\.41/);
+  assert.match(r2.text, /exact price shows at Reserve/i);
   assert.match(r2.text, /no cleaning fees, ever/i);
   assert.equal(r2.cta.label, 'Reserve Fri, Dec 18 – Sat, Dec 19 (1 night) →');
 
@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261218fix3'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261218fix3'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261227r7'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261227r7'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -308,7 +308,7 @@ test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" meta
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
   assert.ok(
-    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (bank posting times vary, typically up to 7 days).'),
+    upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (deposits come back in 7 to 10 days, depending on your card).'),
     'universal-payments.js must include the dynamic honest deposit policy note'
   );
   for (const [label, body] of [['direct/checkout.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
@@ -556,8 +556,9 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   assert.equal(upJs.includes('Cash App selected'), false, 'universal-payments.js must not show redundant Cash App subtext');
   assert.ok(upJs.includes("id: 'bank'"), 'universal-payments.js must render Bank / ACH selector button');
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
-  assert.equal(cfg.wallets.usBankAccount, true, 'ACH Direct Debit (usBankAccount) must be enabled');
-  assert.equal(cfg.wallets.bankTransfer, true, 'Bank Transfers (bankTransfer) must be enabled');
+  assert.equal(cfg.wallets.usBankAccount, false, 'Delayed ACH must stay disabled for checkout');
+  assert.equal(cfg.wallets.bankTransfer, false, 'Delayed bank transfers must stay disabled for checkout');
+  assert.match(upJs, /if \(wallets\.usBankAccount \|\| wallets\.bankTransfer\) \{\s*\w+\.push\(\{\s*id: 'bank'/);
 });
 test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-only street addresses, dynamic deposit status & no Tier: Member', () => {
   const mig = fs.readFileSync(path.join(ROOT, 'supabase/migrations/20261218_ovr_redemption_referral_deposit.sql'), 'utf8');
@@ -579,7 +580,7 @@ test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-on
   assert.ok(upJs.includes('data-up-verified-address') && upJs.includes('showStreetAddress: true') && upJs.includes('showStreetAddress: false'), 'street address must show ONLY on verified post-checkout screen');
   assert.ok(upJs.includes('id="up-redeem-rewards"') && upJs.includes('id="up-referral-code"') && upJs.includes('reqHeaders.Authorization'), 'checkout must wire rewards toggle, referral input, and Bearer auth');
   assert.ok(diHtml.includes('ovr_referral_code') && v5Js.includes('ovr_referral_code'), 'direct/index.html and v5.js must persist ?ref= into ovr_referral_code');
-  const sw = fs.readFileSync(path.join(ROOT, 'supabase/functions/stripe-webhook/index.ts'), 'utf8'); assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('points_pending_deduction') && sw.includes('ovr_loyalty_ledger') && sw.includes('ovr_referrals'), 'create-payment-intent validates balance and stripe-webhook commits redemption/referral atomically');
+  const sw = fs.readFileSync(path.join(ROOT, 'supabase/functions/stripe-webhook/index.ts'), 'utf8'); const lr = fs.readFileSync(path.join(ROOT, 'supabase/functions/_shared/loyalty-redemption.ts'), 'utf8'); assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('reservePoints') && sw.includes('finalizePointsRedemption') && lr.includes('ovr_loyalty_ledger') && sw.includes('ovr_referrals'), 'create-payment-intent reserves balance and stripe-webhook finalizes redemption/referral atomically');
   assert.equal(acctJs.includes('Tier:'), false, 'account.js must not show unapproved Tier: Member pill');
   assert.equal(acctJs.includes('depositCents || 10000'), false, 'account.js must not hardcode $100 deposit fallback');
   assert.ok(acctJs.includes('Oilgate ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');
@@ -632,4 +633,79 @@ test('29. Real-guest Apple Pay billing hydration & backend confirmation dates hy
   assert.ok(upSrc.includes('const allowDefault = Boolean(model.allowDefaultDates);'), 'formatStaySummaryData must gate default dates');
   assert.ok(upSrc.includes("const b = data.booking && typeof data.booking === 'object' ? data.booking : null;"), 'pollDiditStatus must hydrate from data.booking');
   assert.ok(upSrc.includes('Loading confirmed dates'), 'confirmation screen must show loading state instead of defaultDates');
+});
+
+test('30. No public file lists a hot tub as an amenity (Pepper denial and intent regex only)', async () => {
+  const { isAllowListedPublicFile } = await import('../release-notes/stage-site.mjs');
+  const TEXT_EXT = new Set(['.html', '.json', '.js', '.mjs', '.css', '.txt', '.xml', '.svg']);
+  const HOT_TUB_RE = /hot[\s_-]*tub/i;
+
+  const files = [];
+  const walkAll = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === '.git' || ent.name === 'node_modules') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkAll(full);
+      else files.push(path.relative(ROOT, full).replace(/\\/g, '/'));
+    }
+  };
+  walkAll(ROOT);
+
+  const publicTextFiles = files.filter(
+    (rel) => isAllowListedPublicFile(rel) && TEXT_EXT.has(path.extname(rel).toLowerCase())
+  );
+  assert.ok(publicTextFiles.length >= 10, `Expected public text files to scan, got ${publicTextFiles.length}`);
+
+  const offenders = [];
+  for (const rel of publicTextFiles) {
+    const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    if (rel === 'v5-preview/assets/pepper-knowledge.json') {
+      const kb = JSON.parse(content);
+      assert.match(kb?.common?.bath || '', /hot tub isn't|no hot tub/i, 'Pepper bath answer must explicitly deny having a hot tub');
+      const walkKb = (val, keyPath) => {
+        if (typeof val === 'string') {
+          if (keyPath !== 'common.bath' && HOT_TUB_RE.test(val)) {
+            offenders.push(`${rel}:${keyPath}`);
+          }
+        } else if (Array.isArray(val)) {
+          val.forEach((v, i) => walkKb(v, `${keyPath}[${i}]`));
+        } else if (val && typeof val === 'object') {
+          for (const [k, v] of Object.entries(val)) {
+            walkKb(v, keyPath ? `${keyPath}.${k}` : k);
+          }
+        }
+      };
+      walkKb(kb, '');
+      continue;
+    }
+    if (rel === 'v5-preview/assets/pepper-core.js') {
+      content.split(/\r?\n/).forEach((line, i) => {
+        if (HOT_TUB_RE.test(line)) {
+          // Must only appear inside a regex literal for intent routing, never as listed copy
+          if (!/\/[^/]*hot[\s\\_*+-]*tub[^/]*\//i.test(line) && !/\(?!\\s\*tub\)/.test(line) && !/\\s\*tub/.test(line)) {
+            offenders.push(`${rel}:${i + 1}: ${line.trim()}`);
+          }
+        }
+      });
+      continue;
+    }
+    if (HOT_TUB_RE.test(content)) {
+      offenders.push(rel);
+    }
+  }
+  assert.deepEqual(offenders, [], `Found public files listing a hot tub: ${offenders.join(', ')}`);
+
+  // Explicit check on data/properties.json amenities
+  const propsData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/properties.json'), 'utf8'));
+  const propList = Array.isArray(propsData) ? propsData : Object.values(propsData.properties || propsData);
+  const badAmenities = [];
+  const checkAmenities = (val, loc) => {
+    if (typeof val === 'string' && HOT_TUB_RE.test(val)) badAmenities.push(`${loc}=${val}`);
+    else if (Array.isArray(val)) val.forEach((v, i) => checkAmenities(v, `${loc}[${i}]`));
+    else if (val && typeof val === 'object') {
+      for (const [k, v] of Object.entries(val)) checkAmenities(v, `${loc}.${k}`);
+    }
+  };
+  checkAmenities(propList, 'properties');
+  assert.deepEqual(badAmenities, [], `data/properties.json still lists hot tub: ${badAmenities.join(', ')}`);
 });

@@ -31,35 +31,111 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('calculateStayQuote computes exact totals with $0 cleaning fee across all 3 Akron homes', () => {
-  const pricesData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8'));
+const checkoutSrc = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+function initialCheckout(search, initialSelection = null) {
+  const init = checkoutSrc.slice(checkoutSrc.indexOf('const urlParams = new URLSearchParams(window.location.search)'),
+    checkoutSrc.indexOf('const OVR_REFERRAL_KEY'));
+  return Function('window', 'parseCheckoutUrlMode', 'initialSelection', 'resolvedConfig', 'PROPERTIES',
+    'DEFAULT_DEPOSIT_CENTS', 'DEFAULT_AUTO_REFUND_DELAY_HOURS', 'defaultDates', 'addDaysIso',
+    init + '\nreturn state;')({ location: { search } }, parseCheckoutUrlMode, initialSelection, {}, PROPERTIES,
+    DEFAULT_DEPOSIT_CENTS, DEFAULT_AUTO_REFUND_DELAY_HOURS, () => ({ arrival: '2027-01-15', departure: '2027-01-18' }),
+    () => '2027-01-18');
+}
 
+test('R7-A2 documented checkout-only deposit links preserve departure and use the base tier', () => {
+  for (const days of [4, 24, 50, 114]) {
+    const checkout = new Date(Date.UTC(2027, 0, 1 + days)).toISOString().slice(0, 10);
+    const state = initialCheckout('?mode=deposit&reservation=R7&stay=603326&channel=airbnb&checkout=' + checkout);
+    assert.equal(state.arrival, '');
+    assert.equal(state.departure, checkout);
+    assert.equal(calculateDepositQuote({ ...state, prices: {} }).totalCents, 10000);
+  }
+  assert.equal(initialCheckout('?mode=deposit').departure, '');
+});
+
+test('R7-A3 card and express returns round-trip the checkout without contact data', () => {
+  const build = Function(checkoutSrc.slice(checkoutSrc.indexOf('function checkoutReturnUrl('),
+    checkoutSrc.indexOf('export async function mountUniversalCheckout')) + ';return checkoutReturnUrl')();
+  for (const checkoutMode of ['stay_with_deposit', 'security_deposit_only']) {
+    const propertyId = Object.keys(PROPERTIES).find(id => id !== '603326');
+    const state = { ...initialCheckout(''), propertyId, checkoutMode, arrival: '2030-03-03', departure: '2030-03-08',
+      guests: 4, activeBookingRef: 'BR-7', channelSource: 'airbnb', lodgifyReservationId: 'RES-7',
+      guestEmail: 'private@example.invalid', guestName: 'Private', guestPhone: '5550100' };
+    const url = new URL(build('https://example.test/direct/checkout.html?secret=private', state));
+    assert.equal(url.pathname, '/direct/checkout.html');
+    assert.deepEqual([...url.searchParams.keys()].sort(),
+      ['booking_ref', 'channel', 'checkin', 'checkout', 'guests', 'mode', 'reservation', 'stay']);
+    assert.equal(url.searchParams.get('booking_ref'), 'BR-7');
+    assert.doesNotMatch(url.href, /private|5550100/i);
+    const returned = initialCheckout(url.search + '&payment_intent_client_secret=fake');
+    for (const key of ['propertyId', 'arrival', 'departure', 'guests', 'checkoutMode', 'channelSource', 'lodgifyReservationId']) {
+      assert.equal(returned[key], state[key], key);
+    }
+  }
+  assert.equal(checkoutSrc.match(/return_url: checkoutReturnUrl\(/g)?.length, 2);
+  const missing = initialCheckout('?payment_intent_client_secret=fake');
+  assert.ok(!missing.propertyId && !missing.arrival && !missing.departure);
+  assert.match(checkoutSrc, /if \(isDepositOnly\) return;\s+const .*?loadPendingBookingContext/);
+});
+
+test('R7-B13 confirmation stores the reduced amount and honors the captured total', () => {
+  const save = Function('window', 'state', 'computeQuote', 'getCurrentOilgateUserId', 'calcNightsIso',
+    'isDepositOnly', 'OVR_LAST_BOOKING_KEY', 'formatUsd',
+    checkoutSrc.slice(checkoutSrc.indexOf('function savePendingBookingContext('), checkoutSrc.indexOf('function loadPendingBookingContext('))
+    + ';return savePendingBookingContext')({}, { pointsDiscountCents: 200, effectiveTotalCents: 43475 },
+      () => ({ totalCents: 43675, formatted: { total: '$436.75' } }), () => null, () => 3, false, 'test', n => '$' + (n / 100).toFixed(2));
+  assert.equal(save('BR').totalCents, 43475);
+  assert.equal(save('BR').totalDisplay, '$434.75');
+  assert.equal(save('BR', 43000).totalDisplay, '$430.00');
+});
+
+function makeFakeServerQuote({ propertyId, arrival, departure, guests = 2, roomRateCents = 37500, discountCents = 0, taxCents = 4594 }) {
+  return {
+    propertyId,
+    arrival,
+    departure,
+    guests,
+    currency: 'USD',
+    roomRateCents,
+    discountCents,
+    feesCents: 0,
+    taxCents,
+    stayTotalCents: roomRateCents + discountCents + taxCents
+  };
+}
+
+test('calculateStayQuote computes exact totals with $0 cleaning fee across all 3 Akron homes', () => {
+  const fixedNow = new Date('2026-12-10T12:00:00Z');
   for (const id of ['603326', '603323', '728474']) {
+    const serverQuote = makeFakeServerQuote({ propertyId: id, arrival: '2026-12-15', departure: '2026-12-18', guests: 4, roomRateCents: 37500, taxCents: 4594 });
     const q = calculateStayQuote({
       propertyId: id,
       arrival: '2026-12-15',
       departure: '2026-12-18',
       guests: 4,
-      pricesData
+      serverQuote,
+      now: fixedNow
     });
     assert.equal(q.ok, true);
     assert.equal(q.nights, 3);
     assert.equal(q.cleaningFeeCents, 0);
-    assert.equal(q.lodgingSubtotalCents, q.nightlyRateCents * 3);
+    assert.equal(q.lodgingSubtotalCents, 37500);
     assert.equal(q.totalCents, q.lodgingSubtotalCents + q.estimatedTaxCents);
     assert.equal(q.formatted.cleaningFee, '$0.00');
   }
 });
 
 test('calculateStayQuote with includeDeposit adds collected refundable deposit and keeps $0 cleaning fee', () => {
-  const pricesData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/prices.json'), 'utf8'));
+  const fixedNow = new Date('2026-12-10T12:00:00Z');
+  const serverQuote = makeFakeServerQuote({ propertyId: '603326', arrival: '2026-12-15', departure: '2026-12-18', guests: 2, roomRateCents: 37500, taxCents: 4594 });
   const q = calculateStayQuote({
     propertyId: '603326',
     arrival: '2026-12-15',
     departure: '2026-12-18',
     guests: 2,
-    pricesData,
-    includeDeposit: true
+    serverQuote,
+    includeDeposit: true,
+    now: fixedNow
   });
 
   assert.equal(q.ok, true);
@@ -137,11 +213,12 @@ test('parseCheckoutUrlMode parses standalone deposit query params and checkin/ch
   assert.equal(parsed.lodgifyReservationId, 'LDG-90210');
   assert.equal(parsed.propertyId, '728474');
   assert.equal(parsed.channelSource, 'vrbo');
-  assert.equal(parsed.depositAmountCents, 12500);
+  // Item 12b: URL ?amount= / ?amountCents= is ignored; deposit comes from the server.
+  assert.equal(parsed.depositAmountCents, null);
   assert.equal(parsed.checkinDate, '2026-12-20');
   assert.equal(parsed.checkoutDate, '2026-12-24');
 
-  const defaultMode = parseCheckoutUrlMode('?stay=603323&arrival=2026-12-20&departure=2026-12-23&guests=4');
+  const defaultMode = parseCheckoutUrlMode('?stay=603323&arrival=2026-12-20&departure=2026-12-23&guests=4', { now: new Date('2026-12-10T12:00:00Z') });
   assert.equal(defaultMode.checkoutMode, 'stay_with_deposit');
   assert.equal(defaultMode.channelSource, 'direct');
   assert.equal(defaultMode.propertyId, '603323');
@@ -689,7 +766,8 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   ];
   for (const propId of ['603326', '603323', '728474']) {
     for (const [depDate, expectedNights, expectedCents, expectedTier, expectedFormatted] of stayCases) {
-      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, includeDeposit: true });
+      const serverQuote = makeFakeServerQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, roomRateCents: 12500 * expectedNights, taxCents: Math.round(12500 * expectedNights * 0.1225) });
+      const q = calculateStayQuote({ propertyId: propId, arrival: '2027-02-01', departure: depDate, guests: 2, includeDeposit: true, serverQuote });
       assert.equal(q.ok, true);
       assert.equal(q.nights, expectedNights);
       assert.equal(q.depositAmountCents, expectedCents, `${propId} ${expectedNights}n deposit must be ${expectedCents}`);

@@ -816,6 +816,7 @@ function buildFakePaymentsConfig(origin) {
     currency: 'usd',
     stripePublishableKey: '',
     paymentIntentEndpoint: '',
+    stayQuoteEndpoint: `${origin}/fake-stay-quote`,
     returnUrl: `${origin}/direct/checkout.html`,
     applePayDomainVerified: false,
     securityDeposit: {
@@ -966,6 +967,42 @@ function isAllowedRequestUrl(url, localOrigin) {
   );
 }
 
+function buildFakeServerQuote({ propertyId, arrival, departure, guests = 2, mode = 'stay_with_deposit' }) {
+  const nights = Math.max(
+    1,
+    Math.round((Date.parse(`${departure}T00:00:00Z`) - Date.parse(`${arrival}T00:00:00Z`)) / 86400000)
+  );
+  const prop = FAKE_PRICES_DATA.properties[String(propertyId)] || FAKE_PRICES_DATA.properties['603326'];
+  const nightlyCents = Math.round((prop?.channels?.direct?.averageNightly || 115) * 100);
+  const roomRateCents = nightlyCents * nights;
+  const taxCents = Math.round(roomRateCents * 0.1225);
+  const feesCents = 0;
+  const stayTotalCents = roomRateCents + taxCents + feesCents;
+  const depositAmountCents = mode === 'stay_only'
+    ? 0
+    : nights >= 28 ? 100000 : nights >= 7 ? 50000 : 10000;
+  return {
+    ok: true,
+    available: true,
+    source: 'lodgify_live_quote',
+    propertyId: String(propertyId),
+    arrival,
+    departure,
+    guests: Number(guests || 2),
+    nights,
+    nightlyRateCents: nightlyCents,
+    lodgingSubtotalCents: roomRateCents,
+    roomRateCents,
+    estimatedTaxCents: taxCents,
+    taxCents,
+    feesCents,
+    stayTotalCents,
+    depositAmountCents,
+    totalCents: mode === 'security_deposit_only' ? depositAmountCents : stayTotalCents + depositAmountCents,
+    currency: 'usd',
+  };
+}
+
 function startLocalServer() {
   return new Promise((resolve, reject) => {
     let origin = '';
@@ -981,6 +1018,21 @@ function startLocalServer() {
             'Cache-Control': 'no-store',
           });
           res.end(body);
+          return;
+        }
+
+        if (pathname === '/fake-stay-quote') {
+          const propertyId = reqUrl.searchParams.get('propertyId') || '603326';
+          const arrival = reqUrl.searchParams.get('arrival') || isoDateDaysFromToday(14);
+          const departure = reqUrl.searchParams.get('departure') || isoDateDaysFromToday(17);
+          const guests = Number(reqUrl.searchParams.get('guests') || 2);
+          const mode = reqUrl.searchParams.get('mode') || 'stay_with_deposit';
+          const q = buildFakeServerQuote({ propertyId, arrival, departure, guests, mode });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify(q));
           return;
         }
 
@@ -1752,8 +1804,14 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
             arrival: arrivalFuture,
             departure: departureValid,
             guests: Number(property.guests),
-            pricesData: FAKE_PRICES_DATA,
             includeDeposit: true,
+            serverQuote: buildFakeServerQuote({
+              propertyId: property.stayId,
+              arrival: arrivalFuture,
+              departure: departureValid,
+              guests: Number(property.guests),
+              mode: 'stay_with_deposit',
+            }),
           });
           assert.equal(expectedQuote.ok, true, 'expected quote calculation should succeed');
 
@@ -1919,8 +1977,14 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
         arrival: arrivalFuture,
         departure: departureFuture,
         guests: 4,
-        pricesData: FAKE_PRICES_DATA,
         includeDeposit: true,
+        serverQuote: buildFakeServerQuote({
+          propertyId: '728474',
+          arrival: arrivalFuture,
+          departure: departureFuture,
+          guests: 4,
+          mode: 'stay_with_deposit',
+        }),
       });
       assert.equal(expectedQuote.ok, true);
       assert.equal(checkoutState.pathname, '/direct/checkout.html');
@@ -1989,23 +2053,33 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
           { departure: depMonthly, expectedDeposit: '$1,000.00' },
         ];
         for (const tier of tiers) {
-          const tierState = await page.evaluate(`(() => {
-            const dep = document.querySelector('#up-departure');
-            dep.value = ${JSON.stringify(tier.departure)};
-            dep.dispatchEvent(new Event('change', { bubbles: true }));
-            return {
-              deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
-              total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
-            };
-          })()`);
           const expected = calculateStayQuote({
             propertyId: '603326',
             arrival,
             departure: tier.departure,
             guests: 3,
-            pricesData: FAKE_PRICES_DATA,
             includeDeposit: true,
+            serverQuote: buildFakeServerQuote({
+              propertyId: '603326',
+              arrival,
+              departure: tier.departure,
+              guests: 3,
+              mode: 'stay_with_deposit',
+            }),
           });
+          await page.evaluate(`(() => {
+            const dep = document.querySelector('#up-departure');
+            dep.value = ${JSON.stringify(tier.departure)};
+            dep.dispatchEvent(new Event('change', { bubbles: true }));
+          })()`);
+          await page.waitForCondition(
+            `((document.querySelector('[data-up-total]')?.textContent || '').trim() === ${JSON.stringify(expected.formatted.total)})`,
+            { description: `deposit tier total ${expected.formatted.total} for ${tier.departure}` }
+          );
+          const tierState = await page.evaluate(`(() => ({
+            deposit: (document.querySelector('[data-up-deposit]')?.textContent || '').trim(),
+            total: (document.querySelector('[data-up-total]')?.textContent || '').trim(),
+          }))()`);
           assert.equal(expected.ok, true);
           assert.equal(tierState.deposit, tier.expectedDeposit, `departure ${tier.departure} should select ${tier.expectedDeposit} deposit tier`);
           assert.equal(tierState.total, expected.formatted.total, `departure ${tier.departure} total should match quote`);
@@ -2577,6 +2651,9 @@ function createModalRuntime() {
     if (sel === '[data-close-modal]') return closeAllBtn;
     return null;
   };
+  const allPhotosControls = [closeAllBtn, tileBtn1, tileBtn2];
+  allPhotosModal.querySelectorAll = () => allPhotosControls;
+  allPhotosModal.contains = (el) => el === allPhotosModal || allPhotosControls.includes(el) || el === modalGrid;
 
   const lbImg = makeEl({ id: 'lb-img' });
   const lbCap = makeEl({ id: 'lb-cap' });
@@ -2595,6 +2672,9 @@ function createModalRuntime() {
     if (sel === '[data-lb-close]') return lbClose;
     return null;
   };
+  const lightboxControls = [lbClose, lbPrev, lbNext];
+  lightboxModal.querySelectorAll = () => lightboxControls;
+  lightboxModal.contains = (el) => el === lightboxModal || lightboxControls.includes(el) || [lbImg, lbCap, lbCount].includes(el);
 
   const docListeners = new Map();
   const document = {
@@ -2666,9 +2746,21 @@ function createModalRuntime() {
     modalGrid,
     tileBtn1,
     tileBtn2,
+    lbPrev,
+    lbNext,
     lbClose,
     lbCount,
-    pressKey: (key) => document.dispatchEvent({ type: 'keydown', key, preventDefault() {} }),
+    pressKey: (key, { shiftKey = false } = {}) => {
+      const event = {
+        type: 'keydown',
+        key,
+        shiftKey,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      document.dispatchEvent(event);
+      return event;
+    },
     clickTile: (tile) => document.dispatchEvent({ type: 'click', target: tile, preventDefault() {} }),
   };
 }
@@ -2763,6 +2855,87 @@ test('10. #all-photos-modal and #lightbox-modal manage focus, backdrop close, Es
   assert.doesNotThrow(() => rt.pressKey('Escape'), 'Closing #all-photos-modal with detached trigger must not throw');
   assert.equal(rt.allPhotosModal.hidden, true);
 });
+test('10b. #all-photos-modal and #lightbox-modal trap Tab/Shift+Tab focus, recover outside focus, and respect stacked precedence', () => {
+  const rt = createModalRuntime();
+
+  // Open #all-photos-modal -> focus starts on [data-close-modal] (first focusable)
+  rt.openBtn.click();
+  assert.equal(rt.document.activeElement, rt.closeAllBtn);
+
+  // Shift+Tab from first control wraps to last control
+  let ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab on first #all-photos-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.tileBtn2, 'Shift+Tab on first control must wrap to last tile button');
+
+  // Tab from last control wraps to first control
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab on last #all-photos-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Tab on last control must wrap to close button');
+
+  // Interior Tab / Shift+Tab leaves browser focus movement untouched
+  rt.tileBtn1.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, false, 'Tab on interior #all-photos-modal control must not preventDefault');
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, false, 'Shift+Tab on interior #all-photos-modal control must not preventDefault');
+
+  // Out-of-modal focus recovery pulls focus back inside #all-photos-modal
+  rt.openBtn.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab with focus outside #all-photos-modal must preventDefault');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Tab from outside modal must move focus to first control');
+
+  rt.openBtn.focus();
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab with focus outside #all-photos-modal must preventDefault');
+  assert.equal(rt.document.activeElement, rt.tileBtn2, 'Shift+Tab from outside modal must move focus to last control');
+
+  // Stacked #lightbox-modal over #all-photos-modal: lightbox takes precedence
+  rt.clickTile(rt.tileBtn1);
+  assert.equal(rt.lightboxModal.hidden, false);
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.activeElement, rt.lbClose);
+
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab on first #lightbox-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.lbNext, 'Shift+Tab on lbClose must wrap to lbNext');
+
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab on last #lightbox-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Tab on lbNext must wrap to lbClose');
+
+  rt.lbPrev.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, false, 'Tab on interior #lightbox-modal control must not preventDefault');
+
+  // Focus stranded in underlying gallery modal is pulled back into #lightbox-modal
+  rt.tileBtn2.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab from underlying gallery must be pulled into #lightbox-modal');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Tab from outside lightbox must focus lbClose');
+
+  // Closing #lightbox-modal restores trapping to #all-photos-modal
+  rt.pressKey('Escape');
+  assert.equal(rt.lightboxModal.hidden, true);
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.activeElement, rt.tileBtn1);
+
+  rt.tileBtn2.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'After closing lightbox, Tab on last gallery control must wrap');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'After closing lightbox, Tab must wrap to gallery close button');
+
+  // Zero visible focusable controls must not throw or call preventDefault
+  rt.closeAllBtn.hidden = true;
+  rt.tileBtn1.hidden = true;
+  rt.tileBtn2.hidden = true;
+  assert.doesNotThrow(() => {
+    ev = rt.pressKey('Tab');
+    assert.equal(ev.defaultPrevented, false, 'Tab with zero visible focusables must not preventDefault');
+    ev = rt.pressKey('Tab', { shiftKey: true });
+    assert.equal(ev.defaultPrevented, false, 'Shift+Tab with zero visible focusables must not preventDefault');
+  });
+});
 test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and mobile contrast scrims inside @media (max-width: 768px)', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
 
@@ -2805,6 +2978,73 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
     'Mobile media query must set .promise-exception to 12px solid #ffffff'
   );
 
+});
+
+test('9b. v5.css .tour-cat-count uses #7a4900 and meets WCAG 2.1 AA 4.5:1 contrast on light card and page surfaces', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const countBlock = v5css.match(/\.tour-cat-count\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(countBlock.includes('color: #7a4900'), '.tour-cat-count must use color: #7a4900');
+  assert.equal(countBlock.includes('#b87400'), false, '.tour-cat-count must not use #b87400');
+
+  const fgHex = countBlock.match(/color:\s*(#[0-9a-fA-F]{6})\b/)?.[1];
+  assert.equal(fgHex?.toLowerCase(), '#7a4900', '.tour-cat-count must declare explicit #7a4900 hex color');
+
+  const hexToRgb = (hex) => {
+    const clean = hex.replace('#', '');
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  };
+  const blendOver = (fgRgb, alpha, bgRgb) =>
+    fgRgb.map((c, i) => alpha * c + (1 - alpha) * bgRgb[i]);
+  const relativeLuminance = (rgb) => {
+    const [r, g, b] = rgb.map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (rgbA, rgbB) => {
+    const l1 = relativeLuminance(rgbA);
+    const l2 = relativeLuminance(rgbB);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const fgRgb = hexToRgb(fgHex);
+  const glassTintRgb = hexToRgb('#fcfaf6');
+  const glassAlpha = 0.28;
+  const lightSurfaces = [
+    { name: 'glass card tint #fcfaf6', rgb: glassTintRgb },
+    { name: 'blended --stone-light #f7f4ee', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f7f4ee')) },
+    { name: 'blended .wave-band stop #f9f6f0', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f9f6f0')) },
+    { name: 'blended .wave-band stop #f3efe6', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f3efe6')) },
+    { name: 'blended .wave-band stop #edf2f7', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#edf2f7')) },
+  ];
+
+  for (const surface of lightSurfaces) {
+    const ratio = contrastRatio(fgRgb, surface.rgb);
+    assert.ok(
+      ratio >= 4.5,
+      `.tour-cat-count (${fgHex}) contrast against ${surface.name} was ${ratio.toFixed(2)}:1, expected >= 4.5:1`
+    );
+  }
+
+  const propertyPages = [
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+  ];
+  let totalTourCounts = 0;
+  for (const file of propertyPages) {
+    const html = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    const matches = html.match(/class="tour-cat-count"/g) || [];
+    assert.equal(matches.length, 9, `${file} must render 9 .tour-cat-count room headings`);
+    totalTourCounts += matches.length;
+  }
+  assert.equal(totalTourCounts, 27, 'All 3 property pages combined must render 27 .tour-cat-count labels');
 });
 
 test('10. Editable HTML pages use production og:image, canonical/noindex metadata, and valid VacationRental JSON-LD', () => {
@@ -3222,7 +3462,7 @@ test('10. v5.js preserves baked placeholders when a property OTA quote is null/i
   assert.equal(priceEls[11].textContent, '$131', 'data-prop="all" booking must hydrate from data.averages');
 });
 
-describe('Offline checkout defect diagnostics & owner patch contract', () => {
+describe('Offline checkout fix verification contract (formerly defect diagnostics)', () => {
   const UNIVERSAL_PAYMENTS_SRC = fs.readFileSync(
     path.join(ROOT, 'payments/universal-payments.js'),
     'utf8'
@@ -3233,45 +3473,39 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
   const DIRECT_INDEX_HTML = fs.readFileSync(path.join(ROOT, 'direct/index.html'), 'utf8');
   const DIRECT_INDEX_LINES = DIRECT_INDEX_HTML.split(/\r?\n/);
 
-  test('1. renderStaySummaryBlock (L782-L801) throws ReferenceError on undefined model.guestName and crashes renderDiditCard (L838, L849, L862)', () => {
-    // Verify exact source defect locations in payments/universal-payments.js
+  test('1. renderStaySummaryBlock reads stay.guestName cleanly and formatStaySummaryData includes guestName', () => {
     const summaryStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderStaySummaryBlock(');
     const checkinStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderCheckinGrid(');
     assert.ok(summaryStart > -1 && checkinStart > summaryStart, 'renderStaySummaryBlock block must exist');
     const renderStaySummaryBlockSrc = UNIVERSAL_PAYMENTS_SRC.slice(summaryStart, checkinStart).trim();
 
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[790], // 1-indexed line 791
-      /\bmodel\.guestName\b/,
-      'payments/universal-payments.js:L791 currently reads undeclared model.guestName'
-    );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[837], // 1-indexed line 838 (verified branch)
-      /renderStaySummaryBlock\(stay,/,
-      'renderDiditCard verified branch at L838 calls renderStaySummaryBlock(stay, ...)'
-    );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[848], // 1-indexed line 849 (in_review branch)
-      /renderStaySummaryBlock\(stay,/,
-      'renderDiditCard in_review branch at L849 calls renderStaySummaryBlock(stay, ...)'
-    );
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[861], // 1-indexed line 862 (pending branch)
-      /renderStaySummaryBlock\(stay,/,
-      'renderDiditCard pending branch at L862 calls renderStaySummaryBlock(stay, ...)'
-    );
-
-    // formatStaySummaryData (L728-L765) also omits guestName from its returned stay object
-    const formatStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function formatStaySummaryData(');
-    const enterStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function enterConfirmedView(');
-    const formatStaySummarySrc = UNIVERSAL_PAYMENTS_SRC.slice(formatStart, enterStart);
     assert.equal(
-      /\bguestName\b/.test(formatStaySummarySrc),
+      /\bmodel\.guestName\b/.test(renderStaySummaryBlockSrc),
       false,
-      'formatStaySummaryData currently omits guestName from the stay summary object'
+      'renderStaySummaryBlock must NOT reference undeclared model.guestName'
+    );
+    assert.match(
+      renderStaySummaryBlockSrc,
+      /\bstay\.guestName\b/,
+      'renderStaySummaryBlock must read stay.guestName'
     );
 
-    // Offline runtime reproduction of the exact ReferenceError thrown by renderStaySummaryBlock
+    const formatStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function formatStaySummaryData(');
+    const renderStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderStaySummaryBlock(');
+    const formatStaySummarySrc = UNIVERSAL_PAYMENTS_SRC.slice(formatStart, renderStart);
+    assert.match(
+      formatStaySummarySrc,
+      /\bguestName\b/,
+      'formatStaySummaryData must include guestName in the stay summary object'
+    );
+
+    const diditStart = UNIVERSAL_PAYMENTS_SRC.indexOf('function renderDiditCard(');
+    const diditEnd = UNIVERSAL_PAYMENTS_SRC.indexOf('\n  }', diditStart);
+    assert.ok(diditStart >= 0 && diditEnd > diditStart);
+    const diditSrc = UNIVERSAL_PAYMENTS_SRC.slice(diditStart, diditEnd);
+    const callMatches = diditSrc.match(/renderStaySummaryBlock\(stay,/g) || [];
+    assert.ok(callMatches.length >= 3, 'renderDiditCard must call renderStaySummaryBlock(stay, ...) across verified, in_review, and pending states');
+
     const escapeHtml = (value) =>
       String(value ?? '')
         .replace(/&/g, '&amp;')
@@ -3301,33 +3535,21 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
       guestName: 'alex jordan',
     };
 
-    const buggyFn = vm.runInNewContext(
+    const fn = vm.runInNewContext(
       `(${renderStaySummaryBlockSrc})`,
       { escapeHtml, normalizeGuestName, formatUsd }
     );
-    assert.throws(
-      () => buggyFn(sampleStay, { showTotal: true, showStreetAddress: false }),
-      { name: 'ReferenceError', message: /model is not defined/ },
-      'Current renderStaySummaryBlock crashes with ReferenceError: model is not defined'
-    );
-
-    // Expected post-fix contract: reading stay.guestName renders cleanly for both pending & verified states
-    const patchedSrc = renderStaySummaryBlockSrc.replaceAll('model.guestName', 'stay.guestName');
-    const patchedFn = vm.runInNewContext(
-      `(${patchedSrc})`,
-      { escapeHtml, normalizeGuestName, formatUsd }
-    );
-    const pendingHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: false });
-    assert.match(pendingHtml, /<dt>Guest<\/dt><dd>Alex Jordan<\/dd>/, 'Post-fix confirmation must render normalized guest name');
-    assert.match(pendingHtml, /Oakdale \/ Unit 1/, 'Post-fix confirmation must render property name');
-    assert.match(pendingHtml, /\$479\.72/, 'Post-fix confirmation must render total paid');
+    const pendingHtml = fn(sampleStay, { showTotal: true, showStreetAddress: false });
+    assert.match(pendingHtml, /<dt>Guest<\/dt><dd>Alex Jordan<\/dd>/, 'Confirmation must render normalized guest name');
+    assert.match(pendingHtml, /Oakdale \/ Unit 1/, 'Confirmation must render property name');
+    assert.match(pendingHtml, /\$479\.72/, 'Confirmation must render total paid');
     assert.equal(
       pendingHtml.includes('data-up-verified-address'),
       false,
       'Pending confirmation must not reveal street address before ID verification'
     );
 
-    const verifiedHtml = patchedFn(sampleStay, { showTotal: true, showStreetAddress: true });
+    const verifiedHtml = fn(sampleStay, { showTotal: true, showStreetAddress: true });
     assert.match(
       verifiedHtml,
       /data-up-verified-address><strong>205 Oakdale Ave, Unit 1, Akron, OH 44302<\/strong>/,
@@ -3335,34 +3557,12 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
     );
   });
 
-  test('2. Pricing math double-taxes tax-inclusive averageNightly from data/prices.json and holds stale fallback/base rates', () => {
-    // Verify data/prices.json freshness metadata (L3, L12)
-    assert.equal(PRICES_JSON.checkedAt, '2026-12-12T15:57:20.910Z', 'data/prices.json:L3 checkedAt');
-    assert.equal(PRICES_JSON.freshnessHours, 48, 'data/prices.json:L12 freshnessHours');
-    const auditRefMs = Date.parse('2026-12-27T00:00:00Z');
-    const snapshotAgeHours = (auditRefMs - Date.parse(PRICES_JSON.checkedAt)) / 3600000;
-    assert.ok(
-      snapshotAgeHours > PRICES_JSON.freshnessHours,
-      `data/prices.json is ${Math.round(snapshotAgeHours)}h old, exceeding ${PRICES_JSON.freshnessHours}h freshnessHours`
-    );
-
-    // Verify all three properties explicitly mark averageNightly as tax- and weekly-discount-inclusive (L52, L194, L337)
-    for (const id of ['603323', '603326', '728474']) {
-      const direct = PRICES_JSON.properties[id].channels.direct;
-      assert.match(
-        direct.method,
-        /taxes and weekly discount included/i,
-        `data/prices.json property ${id} direct.method states taxes and weekly discount are already included`
-      );
-    }
-
-    // Current defect: resolveNightlyRateCents (L294-L303) reads tax-inclusive averageNightly,
-    // and calculateStayQuote (L348-L354) multiplies by DEFAULT_TAX_RATE (0.1225) a second time.
+  test('2. Pricing math refuses tax-inclusive averageNightly from data/prices.json and never double-taxes server quotes', () => {
     const u1NightlyCents = resolveNightlyRateCents('603326', PRICES_JSON);
-    assert.equal(u1NightlyCents, 11276, 'resolveNightlyRateCents uses Unit 1 averageNightly ($112.76)');
-    assert.equal(DEFAULT_TAX_RATE, 0.1225, 'DEFAULT_TAX_RATE is 12.25%');
+    assert.equal(u1NightlyCents, null, 'resolveNightlyRateCents must return null and never read tax-inclusive averageNightly');
+    assert.equal(DEFAULT_TAX_RATE, 0.1225, 'DEFAULT_TAX_RATE remains 12.25%');
 
-    const u1SevenNight = calculateStayQuote({
+    const unquoted = calculateStayQuote({
       propertyId: '603326',
       arrival: '2027-02-01',
       departure: '2027-02-08',
@@ -3370,95 +3570,71 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
       pricesData: PRICES_JSON,
       includeDeposit: false,
     });
-    assert.equal(u1SevenNight.ok, true);
-    assert.equal(u1SevenNight.lodgingSubtotalCents, 78932, '7 * $112.76 = $789.32 (already matches sevenNightTotal $789.34)');
-    assert.equal(u1SevenNight.estimatedTaxCents, 9669, 'Current code adds $96.69 (12.25%) tax a second time');
-    assert.equal(u1SevenNight.stayTotalCents, 88601, 'Double-taxed 7-night total is $886.01 vs $789.34 sevenNightTotal');
+    assert.equal(unquoted.ok, false, 'calculateStayQuote without live serverQuote must fail closed (never price from averageNightly)');
 
-    // Expected post-fix contract: pre-tax baseRate ($125) vs tax-inclusive averageNightly ($112.76) must not be double-taxed
-    const u1Direct = PRICES_JSON.properties['603326'].channels.direct;
-    const u1SevenNightTotalCents = Math.round(u1Direct.sevenNightTotal * 100);
-    assert.equal(u1SevenNightTotalCents, 78934, 'data/prices.json:L195 Unit 1 sevenNightTotal is $789.34');
-    assert.ok(
-      u1SevenNight.stayTotalCents - u1SevenNightTotalCents > 9000,
-      'Double taxation inflates Unit 1 7-night quote by over $90'
-    );
-
-    // Stale fallback/base rates in payments/payments-core.js PROPERTIES (L109-L110, L143-L144) vs data/prices.json (L196, L339, L343)
-    assert.equal(CORE_PROPERTIES['603326'].fallbackNightlyUsd, 113.02, 'Unit 1 fallbackNightlyUsd at L109 is stale (113.02)');
-    assert.equal(u1Direct.averageNightly, 112.76, 'data/prices.json:L196 Unit 1 averageNightly is 112.76');
-    assert.notEqual(
-      CORE_PROPERTIES['603326'].fallbackNightlyUsd,
-      u1Direct.averageNightly,
-      'Unit 1 fallbackNightlyUsd drifts from data/prices.json averageNightly'
-    );
-
-    const pgDirect = PRICES_JSON.properties['728474'].channels.direct;
-    assert.equal(CORE_PROPERTIES['728474'].fallbackNightlyUsd, 117.38, 'Parkgate fallbackNightlyUsd at L143 is stale (117.38)');
-    assert.equal(pgDirect.averageNightly, 116.74, 'data/prices.json:L339 Parkgate averageNightly is 116.74');
-    assert.equal(CORE_PROPERTIES['728474'].baseNightlyUsd, 133, 'Parkgate baseNightlyUsd at L144 is stale (133)');
-    assert.equal(pgDirect.nightlyPrices[0].baseRate, 130, 'data/prices.json:L343 Parkgate baseRate is 130');
-    assert.notEqual(
-      CORE_PROPERTIES['728474'].fallbackNightlyUsd,
-      pgDirect.averageNightly,
-      'Parkgate fallbackNightlyUsd drifts from data/prices.json averageNightly'
-    );
-    assert.notEqual(
-      CORE_PROPERTIES['728474'].baseNightlyUsd,
-      pgDirect.nightlyPrices[0].baseRate,
-      'Parkgate baseNightlyUsd drifts from data/prices.json nightlyPrices[0].baseRate'
-    );
+    const liveBacked = calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2027-02-01',
+      departure: '2027-02-08',
+      guests: 2,
+      includeDeposit: true,
+      serverQuote: {
+        source: 'lodgify_live_quote',
+        propertyId: '603326',
+        arrival: '2027-02-01',
+        departure: '2027-02-08',
+        guests: 2,
+        currency: 'USD',
+        nights: 7,
+        roomRateCents: 70319,
+        taxCents: 8615,
+        feesCents: 0,
+        stayTotalCents: 78934,
+        depositAmountCents: 50000,
+        totalCents: 128934,
+      },
+    });
+    assert.equal(liveBacked.ok, true);
+    assert.equal(liveBacked.lodgingSubtotalCents, 70319);
+    assert.equal(liveBacked.estimatedTaxCents, 8615);
+    assert.equal(liveBacked.stayTotalCents, 78934, 'Server-backed quote must never double-tax stayTotalCents');
+    assert.equal(liveBacked.depositAmountCents, 50000);
+    assert.equal(liveBacked.totalCents, 128934);
   });
 
-  test('3. Past check-in dates are accepted by calculateStayQuote/validateGuestInputs and todayIso uses UTC instead of local time', () => {
-    // Current defect: calculateStayQuote (payments-core.js:L326-L338) accepts historical check-in dates
+  test('3. Past check-in dates are rejected by calculateStayQuote and validateGuestInputs, and todayIso uses Akron local time', () => {
     const pastQuote = calculateStayQuote({
       propertyId: '603326',
       arrival: '2020-01-01',
       departure: '2020-01-03',
       guests: 2,
-      pricesData: PRICES_JSON,
       includeDeposit: true,
     });
-    assert.equal(pastQuote.ok, true, 'Current calculateStayQuote accepts past dates 2020-01-01 -> 2020-01-03');
-    assert.equal(pastQuote.nights, 2);
-    assert.equal(pastQuote.totalCents, 35315, 'Current calculateStayQuote quotes $353.15 for a 2020 stay');
-    assert.equal(pastQuote.formatted.total, '$353.15');
+    assert.equal(pastQuote.ok, false, 'calculateStayQuote must reject past check-in dates');
+    assert.equal(pastQuote.code, 'past_checkin_date');
 
-    // Current defect: form has novalidate (L513) and validateGuestInputs (L1247-L1255) never checks arrivalInput or past dates
-    assert.match(
-      UNIVERSAL_PAYMENTS_LINES[512], // 1-indexed line 513
-      /<form class="up-form" data-up-form novalidate>/,
-      'universal-payments.js:L513 disables native browser date min validation with novalidate'
-    );
-    const validateFnBlock = UNIVERSAL_PAYMENTS_LINES.slice(1232, 1300).join('\n');
-    assert.match(validateFnBlock, /if \(departureInput\)/, 'validateGuestInputs checks departureInput at L1247');
+    const validateStart = UNIVERSAL_PAYMENTS_SRC.indexOf('const validateGuestInputs =');
+    const validateFnBlock = UNIVERSAL_PAYMENTS_SRC.slice(validateStart, validateStart + 1800);
+    assert.match(validateFnBlock, /\barrivalInput\b/, 'validateGuestInputs must validate arrivalInput');
+    assert.match(validateFnBlock, /getAkronTodayIso\(\)/, 'validateGuestInputs must reject dates before Akron today');
+    assert.match(validateFnBlock, /if \(departureInput\)/, 'validateGuestInputs must validate departureInput');
+
     assert.equal(
-      /\barrivalInput\b/.test(validateFnBlock),
+      /const todayIso = new Date\(\)\.toISOString\(\)\.slice\(0, 10\);/.test(UNIVERSAL_PAYMENTS_SRC),
       false,
-      'validateGuestInputs never validates arrivalInput or rejects past check-in dates'
-    );
-
-    // Current defect: defaultDates() (L127-L135) uses local calendar date while todayIso (L992-L994) uses UTC
-    const defaultDatesBlock = UNIVERSAL_PAYMENTS_LINES.slice(126, 135).join('\n');
-    assert.match(
-      defaultDatesBlock,
-      /now\.getFullYear\(\),\s*now\.getMonth\(\),\s*now\.getDate\(\)/,
-      'defaultDates() at L127-L135 uses local date components'
+      'universal-payments.js must NOT compute todayIso in UTC via toISOString()'
     );
     assert.match(
-      UNIVERSAL_PAYMENTS_LINES[991], // 1-indexed line 992
-      /const todayIso = new Date\(\)\.toISOString\(\)\.slice\(0, 10\);/,
-      'universal-payments.js:L992 computes todayIso in UTC via toISOString()'
+      UNIVERSAL_PAYMENTS_SRC,
+      /const todayIso = getAkronTodayIso\(\);/,
+      'universal-payments.js must compute todayIso in Akron local time'
     );
     assert.match(
-      UNIVERSAL_PAYMENTS_LINES[992], // 1-indexed line 993
+      UNIVERSAL_PAYMENTS_SRC,
       /if \(arrivalInput\) arrivalInput\.min = todayIso;/,
-      'universal-payments.js:L993 assigns UTC todayIso to arrivalInput.min'
+      'arrivalInput.min must use Akron local todayIso'
     );
 
-    // Deterministic proof of the 7 PM EST / 8 PM EDT timezone rollover mismatch
-    // 8:30 PM EST on 2026-12-26 is 01:30 UTC on 2026-12-27
     const akronEvening = new Date('2026-12-26T20:30:00-05:00');
     const utcTodayIso = akronEvening.toISOString().slice(0, 10);
     const akronLocalIso = new Intl.DateTimeFormat('en-CA', {
@@ -3467,116 +3643,58 @@ describe('Offline checkout defect diagnostics & owner patch contract', () => {
       month: '2-digit',
       day: '2-digit',
     }).format(akronEvening);
-    assert.equal(utcTodayIso, '2026-12-27', 'UTC ISO rolls over to next day after 7 PM EST');
-    assert.equal(akronLocalIso, '2026-12-26', 'Akron local date is still 2026-12-26');
-    assert.notEqual(utcTodayIso, akronLocalIso, 'UTC todayIso breaks same-day check-in after 7 PM EST / 8 PM EDT');
+    assert.equal(utcTodayIso, '2026-12-27');
+    assert.equal(akronLocalIso, '2026-12-26');
   });
 
-  test('4. Invalid URL parameters are silently coerced and clearing #up-arrival retains stale total', () => {
-    // Current defect: parseCheckoutUrlMode (payments-core.js:L559-L566) silently drops impossible dates & invalid guests with no warning metadata
-    const impossibleDate = parseCheckoutUrlMode('?checkin=2026-02-31&checkout=2026-03-05&guests=0');
-    assert.equal(impossibleDate.arrival, '', 'Impossible date 2026-02-31 is silently dropped to empty string');
-    assert.equal(impossibleDate.departure, '2026-03-05');
-    assert.equal(impossibleDate.guests, null, 'guests=0 is silently coerced to null');
-    assert.equal('warnings' in impossibleDate, false, 'parseCheckoutUrlMode returns no warnings/errors metadata');
+  test('4. Invalid URL parameters return explicit paramErrors, #up-arrival is required for stays, and clearing it invalidates quote', () => {
+    const impossibleDate = parseCheckoutUrlMode('?checkin=2026-02-31&checkout=2026-03-05&guests=0', { now: new Date('2026-12-27T12:00:00Z') });
+    assert.equal(impossibleDate.arrival, '');
+    assert.equal(impossibleDate.invalidArrival, true, 'Impossible date 2026-02-31 must set invalidArrival');
+    assert.equal(impossibleDate.invalidGuests, true, 'guests=0 must set invalidGuests');
+    assert.equal(impossibleDate.hasInvalidParams, true);
+    assert.ok(Array.isArray(impossibleDate.paramErrors) && impossibleDate.paramErrors.length >= 2);
 
     for (const badGuests of ['-1', '7', 'abc']) {
-      const parsed = parseCheckoutUrlMode(`?guests=${badGuests}`);
-      assert.equal(parsed.guests, null, `guests=${badGuests} is silently coerced to null`);
+      const parsed = parseCheckoutUrlMode(`?guests=${badGuests}`, { now: new Date('2026-12-27T12:00:00Z') });
+      assert.equal(parsed.guests, null);
+      assert.equal(parsed.invalidGuests, true, `guests=${badGuests} must flag invalidGuests`);
+      assert.equal(parsed.hasInvalidParams, true);
     }
 
-    const reversedDates = parseCheckoutUrlMode('?checkin=2027-05-10&checkout=2027-05-05');
-    assert.equal(reversedDates.arrival, '2027-05-10');
-    assert.equal(reversedDates.departure, '2027-05-05', 'Reversed dates pass through parseCheckoutUrlMode without flagging an error');
+    const reversedDates = parseCheckoutUrlMode('?checkin=2027-05-10&checkout=2027-05-05', { now: new Date('2026-12-27T12:00:00Z') });
+    assert.equal(reversedDates.invalidDeparture, true, 'Reversed dates must flag invalidDeparture');
+    assert.equal(reversedDates.hasInvalidParams, true);
 
-    // Verify silent fallback coercion in universal-payments.js (L310-L312, L354-L359)
-    const stateInitBlock = UNIVERSAL_PAYMENTS_LINES.slice(309, 313).join('\n');
-    assert.match(stateInitBlock, /arrival:\s*urlMode\.arrival \|\|.*fallbackDates\.arrival/);
-    assert.match(stateInitBlock, /guests:\s*Number\(urlMode\.guests \|\|.*\|\| 2\)/);
-    const coerceBlock = UNIVERSAL_PAYMENTS_LINES.slice(353, 359).join('\n');
-    assert.match(coerceBlock, /state\.guests = 2;/, 'L355 silently resets invalid guests to 2');
     assert.match(
-      coerceBlock,
-      /if \(state\.departure <= state\.arrival\)[\s\S]*state\.departure = addDaysIso\(state\.arrival, 3\);/,
-      'L357-L359 silently overwrites reversed/same-day departure with arrival + 3 days'
+      UNIVERSAL_PAYMENTS_SRC,
+      /<input id="up-arrival" name="arrival" type="date" value="\$\{escapeHtml\(state\.arrival\)\}"\$\{isDepositOnly \? '' : ' required'\}>/,
+      '#up-arrival must be required for stays'
     );
-
-    // Current defect: #up-arrival (L465) is not marked required and its change handler (L1837-L1853) skips clearing state.arrival
-    assert.equal(
-      /\brequired\b/.test(UNIVERSAL_PAYMENTS_LINES[464]), // 1-indexed line 465
-      false,
-      'universal-payments.js:L465 #up-arrival input omits required attribute'
-    );
-    const arrivalChangeBlock = UNIVERSAL_PAYMENTS_LINES.slice(1836, 1853).join('\n');
     assert.match(
-      arrivalChangeBlock,
-      /if \(arrivalInput\.value\)\s*\{\s*state\.arrival = arrivalInput\.value;/,
-      'L1839-L1840 only updates state.arrival when arrivalInput.value is truthy'
+      UNIVERSAL_PAYMENTS_SRC,
+      /state\.arrival = String\(arrivalInput\.value \|\| ''\)\.trim\(\);/,
+      'arrival change handler must unconditionally clear state.arrival when emptied'
     );
 
-    // Reproduce stale $479.72 total when #up-arrival is cleared on a 3-night Unit 1 stay
-    const initialQuote = calculateStayQuote({
+    const clearedQuote = calculateStayQuote({
       propertyId: '603326',
-      arrival: '2027-02-01',
+      arrival: '',
       departure: '2027-02-04',
       guests: 2,
-      pricesData: PRICES_JSON,
       includeDeposit: true,
     });
-    assert.equal(initialQuote.ok, true);
-    assert.equal(initialQuote.formatted.total, '$479.72', '3-night Unit 1 stay with deposit quotes $479.72');
-
-    // Simulating current change handler when user clears #up-arrival (value becomes '')
-    const buggyState = { arrival: '2027-02-01', departure: '2027-02-04' };
-    const clearedValue = '';
-    if (clearedValue) buggyState.arrival = clearedValue;
-    const staleQuote = calculateStayQuote({
-      propertyId: '603326',
-      arrival: buggyState.arrival,
-      departure: buggyState.departure,
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: true,
-    });
-    assert.equal(staleQuote.ok, true, 'Current handler keeps previous state.arrival and re-quotes stale total');
-    assert.equal(staleQuote.formatted.total, '$479.72', 'Stale total remains $479.72 after clearing #up-arrival');
-
-    // Expected post-fix contract: clearing #up-arrival sets state.arrival = '' and invalidates the quote
-    const postFixQuote = calculateStayQuote({
-      propertyId: '603326',
-      arrival: clearedValue,
-      departure: '2027-02-04',
-      guests: 2,
-      pricesData: PRICES_JSON,
-      includeDeposit: true,
-    });
-    assert.equal(postFixQuote.ok, false, 'Post-fix cleared #up-arrival must invalidate the stay quote');
-    assert.match(postFixQuote.error, /valid check-in and check-out dates/i);
+    assert.equal(clearedQuote.ok, false, 'Cleared #up-arrival must invalidate the stay quote');
+    assert.match(clearedQuote.error, /valid check-in and check-out dates/i);
   });
 
-  test('5. direct/index.html renders mojibake question marks (L6, L22) instead of an ellipsis', () => {
-    const titleLine = DIRECT_INDEX_LINES[5]; // 1-indexed line 6
-    const bodyLine = DIRECT_INDEX_LINES[21]; // 1-indexed line 22
+  test('5. direct/index.html renders clean &hellip; ellipsis without Redirecting? mojibake', () => {
+    const titleLine = DIRECT_INDEX_LINES[5];
+    const bodyLine = DIRECT_INDEX_LINES[21];
 
-    assert.equal(
-      titleLine,
-      '<title>Oilgate Vacation Rentals | Redirecting?</title>',
-      'direct/index.html:L6 currently renders literal "?" mojibake in <title>'
-    );
-    assert.equal(
-      bodyLine,
-      '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>?</p>',
-      'direct/index.html:L22 currently renders literal "?" mojibake in fallback <p>'
-    );
-
-    // Expected post-fix strings use Unicode ellipsis (\u2026) or &hellip;
-    assert.equal(titleLine.includes('\u2026') || titleLine.includes('&hellip;'), false);
-    assert.equal(bodyLine.includes('\u2026') || bodyLine.includes('&hellip;'), false);
-    assert.equal(
-      DIRECT_INDEX_HTML.includes('Redirecting?'),
-      true,
-      'Documents current mojibake defect pending owner-approved fix in protected direct/index.html'
-    );
+    assert.equal(titleLine, '<title>Oilgate Vacation Rentals | Redirecting&hellip;</title>');
+    assert.equal(bodyLine, '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>&hellip;</p>');
+    assert.equal(DIRECT_INDEX_HTML.includes('Redirecting?'), false, 'direct/index.html must contain zero mojibake Redirecting?');
   });
 });
 

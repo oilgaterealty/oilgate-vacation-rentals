@@ -115,14 +115,15 @@ test('availability fallback quotes 6-guest max for all three homes and passes sa
     assert.match(reply, /Oakdale Unit 2 \(up to 6 guests\)/);
     assert.match(reply, /Parkgate \(up to 6 guests\)/);
     assert.doesNotMatch(reply, /up to 7 guests|up to 5 guests/i);
-    assert.match(reply, /\$115\.41\/night/);
+    assert.match(reply, /exact price shows at Reserve/i);
+    assert.doesNotMatch(reply, /\$115\.41/);
   }
 });
 
-test('pepper.js prefixes $ in allowedAmounts, defaults homepage to "all", and seeds pendingStay', () => {
+test('pepper.js disables stale data/prices.json pricing, defaults homepage to "all", and seeds pendingStay', () => {
   const pjs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
-  assert.ok(pjs.includes('allowed.push(`$${pAvg.toFixed(2)}`)'), 'pepper.js must prefix $ for property averages');
-  assert.ok(pjs.includes('allowed.push(`$${formatted}`)'), 'pepper.js must prefix $ for overall direct average');
+  assert.ok(pjs.includes('const livePricing = null;'), 'pepper.js must keep livePricing = null (no stale data/prices.json quotes)');
+  assert.ok(!pjs.includes('data/prices.json'), 'pepper.js must not fetch stale data/prices.json');
   assert.ok(pjs.includes('resolveInitialPropertyId('), 'pepper.js must delegate initial property detection to resolveInitialPropertyId');
   assert.ok(pjs.includes("const propId = currentPropertyId || 'all';"), 'pepper.js must default propId to "all" instead of "603326"');
   assert.ok(pjs.includes('seedPendingStayWithProperty(pendingStay, currentPropertyId)'), 'pepper.js must seed pendingStay with currentPropertyId before parseStayIntent');
