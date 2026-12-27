@@ -738,7 +738,8 @@ export async function handleCreatePaymentIntent(
           headers: { Authorization: `Bearer ${stripeSecret}` }
         }).catch(() => null);
         const savedPi = getRes?.ok ? await getRes.json().catch(() => null) : null;
-        if (savedPi?.client_secret && ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(String(savedPi.status || ''))) {
+        const savedStatus = String(savedPi?.status || '');
+        if (savedPi?.client_secret && ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(savedStatus)) {
           const sum = claim.row.payload_summary || {};
           return jsonResponse({
             clientSecret: savedPi.client_secret,
@@ -764,8 +765,39 @@ export async function handleCreatePaymentIntent(
             replayed: true
           }, 200, origin);
         }
-      }
-      if (claim.row.event_type === 'op_checkout:failed' || (claim.row.event_type === 'op_checkout:creating' && isStaleOp(claim.row, now.getTime(), 120_000))) {
+        if (savedStatus === 'succeeded' || savedStatus === 'processing') {
+          return jsonResponse(
+            safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'),
+            409,
+            origin
+          );
+        }
+        // Saved PI was canceled or is no longer usable -> take over with incremented seq (Item 7).
+        const prevSeq = Number(claim.row.payload_summary?.seq ?? 1);
+        attemptRetrySeq = Number.isInteger(prevSeq) && prevSeq >= 1 ? prevSeq + 1 : 2;
+        const takeReady = await transitionOp(sbCtx, {
+          key: attemptOpKey,
+          fromStates: ['op_checkout:ready'],
+          toState: 'op_checkout:creating',
+          receivedAt: now.toISOString(),
+          ...(claim.row.received_at ? { extraFilters: { received_at: `eq.${encodeURIComponent(String(claim.row.received_at))}` } } : {}),
+          summary: {
+            provider: 'stripe',
+            attempt_hash: attemptHash,
+            seq: attemptRetrySeq,
+            checkout_mode: checkoutMode,
+            property_id: propertyId,
+            total_cents: totalCents,
+            deposit_amount_cents: depositAmountCents,
+            points_redeemed: pointsRedeemed,
+            oilgate_user_id: ogUser?.id || null
+          },
+          nowIso: now.toISOString()
+        });
+        if (!takeReady.ok) {
+          return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
+        }
+      } else if (claim.row.event_type === 'op_checkout:failed' || (claim.row.event_type === 'op_checkout:creating' && isStaleOp(claim.row, now.getTime(), 60_000))) {
         const prevSeq = Number(claim.row.payload_summary?.seq ?? 1);
         attemptRetrySeq = Number.isInteger(prevSeq) && prevSeq >= 1 ? prevSeq + 1 : 2;
         const take = await transitionOp(sbCtx, {
@@ -809,16 +841,18 @@ export async function handleCreatePaymentIntent(
     : null;
 
   const autoRefundAt = depositAmountCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null;
+  const markAttemptFailed = async (errorCode: string) => {
+    if (!attemptOpKey) return;
+    await transitionOp(sbCtx, {
+      key: attemptOpKey,
+      fromStates: ['op_checkout:creating'],
+      toState: 'op_checkout:failed',
+      summary: { provider: 'stripe', attempt_hash: attemptHash, seq: attemptRetrySeq, error_code: errorCode },
+      nowIso: now.toISOString()
+    }).catch(() => undefined);
+  };
   if (depositAmountCents > 0 && !autoRefundAt) {
-    if (attemptOpKey) {
-      await transitionOp(sbCtx, {
-        key: attemptOpKey,
-        fromStates: ['op_checkout:creating'],
-        toState: 'op_checkout:failed',
-        summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: 'invalid_checkout_date' },
-        nowIso: now.toISOString()
-      });
-    }
+    await markAttemptFailed('invalid_checkout_date');
     return jsonResponse({ error: 'A valid check-out date is required to schedule automatic security deposit refund.' }, 400, origin);
   }
 
@@ -894,15 +928,7 @@ export async function handleCreatePaymentIntent(
       }
     );
     if (!rsv.ok) {
-      if (attemptOpKey) {
-        await transitionOp(sbCtx, {
-          key: attemptOpKey,
-          fromStates: ['op_checkout:creating'],
-          toState: 'op_checkout:failed',
-          summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: rsv.code },
-          nowIso: now.toISOString()
-        });
-      }
+      await markAttemptFailed(rsv.code);
       return jsonResponse(
         safeErrorPayload(rsv.code, rsv.status === 409 ? 'Your reward points balance changed. Please refresh and try again.' : 'Unable to reserve reward points right now.'),
         rsv.status,
@@ -921,15 +947,23 @@ export async function handleCreatePaymentIntent(
     );
   };
 
-  const stripeRes = await fetchImpl('https://api.stripe.com/v1/payment_intents', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${stripeSecret}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Idempotency-Key': idempotencyKey
-    },
-    body: formParams.toString()
-  });
+  let stripeRes: Response;
+  try {
+    stripeRes = await fetchImpl('https://api.stripe.com/v1/payment_intents', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${stripeSecret}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Idempotency-Key': idempotencyKey
+      },
+      body: formParams.toString()
+    });
+  } catch {
+    await releaseReservedPointsIfAny('stripe_create_exception');
+    await markAttemptFailed('stripe_pi_create_exception');
+    safeLog('error', { op: 'stripe_pi_create', status: 503, code: 'stripe_pi_create_exception' });
+    return jsonResponse(safeErrorPayload('stripe_pi_create_failed', 'Unable to initialize payment. Please try again.'), 503, origin);
+  }
 
   const stripeJson = await stripeRes.json().catch(() => null);
   if (!stripeRes.ok || !stripeJson?.client_secret) {

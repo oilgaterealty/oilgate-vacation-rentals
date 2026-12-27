@@ -1738,14 +1738,25 @@ export async function mountUniversalCheckout({
       const reqHeaders = { 'Content-Type': 'application/json' };
       if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
 
-      const response = await fetch(resolvedConfig.paymentIntentEndpoint, {
-        method: 'POST',
-        headers: reqHeaders,
-        body: JSON.stringify(payload)
-      });
-
-      const data = await response.json().catch(() => ({}));
-      if (myGen !== stripeInitGen) return;
+      const busyRetryDelayRaw = Number(resolvedConfig.checkoutInProgressRetryDelayMs);
+      const busyRetryDelayMs = Number.isFinite(busyRetryDelayRaw) && busyRetryDelayRaw >= 0 ? busyRetryDelayRaw : 1200;
+      let response = null;
+      let data = {};
+      for (let busyTry = 1; busyTry <= 4; busyTry += 1) {
+        response = await fetch(resolvedConfig.paymentIntentEndpoint, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: JSON.stringify(payload)
+        });
+        data = await response.json().catch(() => ({}));
+        if (myGen !== stripeInitGen) return;
+        if (response.status === 409 && data?.code === 'checkout_in_progress' && busyTry < 4) {
+          await new Promise((r) => setTimeout(r, busyRetryDelayMs));
+          if (myGen !== stripeInitGen) return;
+          continue;
+        }
+        break;
+      }
       if (response.status === 409 && data?.code === 'price_changed' && data?.quote) {
         state.serverQuote = data.quote;
         state.quoteStatus = 'ready';
@@ -1966,23 +1977,34 @@ export async function mountUniversalCheckout({
             state.lodgifyReservationId || ''
           ].join('|');
           const ppAttempt = getOrUpdateCheckoutAttempt(ppCartSig);
-          const orderRes = await fetch(createEndpoint, {
-            method: 'POST',
-            headers: reqHeaders,
-            body: JSON.stringify({
-              propertyId: String(state.propertyId || latestQuote.property?.id || ''),
-              mode: state.checkoutMode || 'stay_with_deposit',
-              arrival: state.arrival || latestQuote.arrival || '',
-              departure: state.departure || latestQuote.departure || '',
-              guests: Number(state.guests || 2),
-              channelSource: state.channelSource || 'direct',
-              lodgifyReservationId: state.lodgifyReservationId || null,
-              redeemPoints: ppRedeem,
-              expectedTotalCents: ppExpected,
-              attemptKey: ppAttempt.attemptKey
-            })
-          });
-          const orderData = await orderRes.json().catch(() => null);
+          const ppBusyDelayRaw = Number(resolvedConfig.checkoutInProgressRetryDelayMs);
+          const ppBusyDelayMs = Number.isFinite(ppBusyDelayRaw) && ppBusyDelayRaw >= 0 ? ppBusyDelayRaw : 1200;
+          let orderRes = null;
+          let orderData = null;
+          for (let busyTry = 1; busyTry <= 4; busyTry += 1) {
+            orderRes = await fetch(createEndpoint, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: JSON.stringify({
+                propertyId: String(state.propertyId || latestQuote.property?.id || ''),
+                mode: state.checkoutMode || 'stay_with_deposit',
+                arrival: state.arrival || latestQuote.arrival || '',
+                departure: state.departure || latestQuote.departure || '',
+                guests: Number(state.guests || 2),
+                channelSource: state.channelSource || 'direct',
+                lodgifyReservationId: state.lodgifyReservationId || null,
+                redeemPoints: ppRedeem,
+                expectedTotalCents: ppExpected,
+                attemptKey: ppAttempt.attemptKey
+              })
+            });
+            orderData = await orderRes.json().catch(() => null);
+            if (orderRes.status === 409 && orderData?.code === 'checkout_in_progress' && busyTry < 4) {
+              await new Promise((r) => setTimeout(r, ppBusyDelayMs));
+              continue;
+            }
+            break;
+          }
           if (orderRes.status === 409 && orderData?.code === 'price_changed' && orderData?.quote) {
             state.serverQuote = orderData.quote;
             state.quoteStatus = 'ready';

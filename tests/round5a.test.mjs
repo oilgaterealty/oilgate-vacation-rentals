@@ -997,6 +997,7 @@ test('Item 1: PayPal onApprove hides all pay methods on 5xx/network error and re
   });
   try {
     await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pat Guest';
     env.bySelector.get('#up-guest-email').value = 'pat1@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550111';
@@ -1235,6 +1236,7 @@ test('Item 8c: PayPal onApprove calls actions.restart() and shows declined messa
   });
   try {
     await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    env.bySelector.get('#up-departure').value = '2027-02-04';
     env.bySelector.get('#up-guest-name').value = 'Pat Guest';
     env.bySelector.get('#up-guest-email').value = 'pat8@example.com';
     env.bySelector.get('#up-guest-phone').value = '3305550188';
@@ -1244,6 +1246,171 @@ test('Item 8c: PayPal onApprove calls actions.restart() and shows declined messa
     assert.equal(env.bySelector.get('[data-up-method-grid]').hidden, false, 'declined must not hide payment methods');
     assert.equal(env.bySelector.get('[data-up-return-status]').className.includes('is-error'), true);
     assert.match(env.bySelector.get('[data-up-return-status]').textContent, /declined.*nothing was charged/i);
+  } finally {
+    env.restore();
+  }
+});
+
+// ============================================================================
+// Item 7: 60s stale takeover, fail-safe attempt transitions, fresh retry seq, client retry
+// ============================================================================
+
+test('Item 7a: create-payment-intent & paypal-create-order take over creating attempt >60s old (single concurrent winner) and increment seq on retries', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { sha256Hex } = await import('../supabase/functions/_shared/op-journal.ts');
+
+  const now = () => new Date('2027-01-10T12:02:00.000Z');
+  const stale65s = new Date('2027-01-10T12:00:55.000Z').toISOString();
+
+  // Stripe 65s stale takeover + concurrent CAS race
+  const attStripe = 'att-item7-stripe-65s';
+  const hashStripe = (await sha256Hex(['stripe', attStripe, 'stay_with_deposit', '603326', '2027-02-01', '2027-02-04', 2, 52094, 10000, 0, ''].join('|'))).slice(0, 24);
+  const dbS = createStrictFakeSupabase({
+    seed: {
+      ovr_payment_events: [{
+        stripe_event_id: `op:checkout:stripe:${hashStripe}`,
+        event_type: 'op_checkout:creating',
+        received_at: stale65s,
+        payload_summary: { provider: 'stripe', attempt_hash: hashStripe, seq: 1, started_at: stale65s, updated_at: stale65s }
+      }]
+    }
+  });
+  let stripePosts = 0;
+  const stripeKeys = [];
+  const fetchS = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return dbS.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      stripePosts += 1;
+      stripeKeys.push(new Headers(init?.headers).get('Idempotency-Key'));
+      return new Response(JSON.stringify({ id: `pi_i7_${stripePosts}`, client_secret: `cs_i7_${stripePosts}` }), { status: 200 });
+    }
+    if (u.includes('/v1/payment_intents/pi_i7_1') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ id: 'pi_i7_1', status: 'canceled' }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+  const mkReqS = () => new Request('https://fake.local/cpi', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: attStripe })
+  });
+  const [rs1, rs2] = await Promise.all([
+    handleCreatePaymentIntent(mkReqS(), { env: makeEnv(), now, fetchImpl: fetchS }),
+    handleCreatePaymentIntent(mkReqS(), { env: makeEnv(), now, fetchImpl: fetchS })
+  ]);
+  const statuses = [rs1.status, rs2.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [200, 409], 'exactly one concurrent worker should take over 65s stale creating attempt');
+  assert.equal(stripePosts, 1);
+  assert.match(String(stripeKeys[0]), /-r2$/);
+
+  // Ready Stripe PI later canceled -> next request increments to -r3 with new booking_ref
+  const rs3 = await handleCreatePaymentIntent(mkReqS(), { env: makeEnv(), now, fetchImpl: fetchS });
+  assert.equal(rs3.status, 200);
+  const j3 = await rs3.json();
+  assert.equal(j3.paymentIntentId, 'pi_i7_2');
+  assert.match(String(stripeKeys[1]), /-r3$/);
+  const b1 = dbS.tables.ovr_bookings.find((b) => b.stripe_payment_intent_id === 'pi_i7_1');
+  const b2 = dbS.tables.ovr_bookings.find((b) => b.stripe_payment_intent_id === 'pi_i7_2');
+  assert.notEqual(b1.booking_ref, b2.booking_ref, 'retry after canceled PI must get a fresh booking_ref');
+
+  // PayPal 65s stale takeover + error preserves seq so retries advance -r2 -> -r3
+  const attPp = 'att-item7-pp-65s';
+  const hashPp = (await sha256Hex(['paypal', attPp, 'stay_with_deposit', '603326', '2027-02-01', '2027-02-04', 2, 52094, 10000, 0, ''].join('|'))).slice(0, 24);
+  const dbP = createStrictFakeSupabase({
+    seed: {
+      ovr_payment_events: [{
+        stripe_event_id: `op:checkout:paypal:${hashPp}`,
+        event_type: 'op_checkout:creating',
+        received_at: stale65s,
+        payload_summary: { provider: 'paypal', attempt_hash: hashPp, seq: 1, started_at: stale65s, updated_at: stale65s }
+      }]
+    }
+  });
+  let ppAttempt = 0;
+  const ppReqIds = [];
+  const fetchP = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return dbP.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      ppAttempt += 1;
+      ppReqIds.push(new Headers(init?.headers).get('PayPal-Request-Id'));
+      if (ppAttempt === 1) throw new Error('pp network blip');
+      return new Response(JSON.stringify({ id: 'PP-I7-OK', status: 'CREATED' }), { status: 201 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+  const mkReqP = () => new Request('https://fake.local/pp-create', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094, attemptKey: attPp })
+  });
+  const rp1 = await handlePaypalCreateOrder(mkReqP(), { env: makeEnv(), now, fetchImpl: fetchP });
+  assert.ok(rp1.status >= 500, 'thrown PayPal POST must return 5xx, not hang');
+  assert.equal(dbP.tables.ovr_payment_events[0].event_type, 'op_checkout:failed', 'error exit MUST mark attempt failed');
+  const rp2 = await handlePaypalCreateOrder(mkReqP(), { env: makeEnv(), now, fetchImpl: fetchP });
+  assert.equal(rp2.status, 200);
+  assert.match(String(ppReqIds[0]), /-r2$/);
+  assert.match(String(ppReqIds[1]), /-r3$/);
+});
+
+test('Item 7b: client retries 409 checkout_in_progress on both create-payment-intent and paypal-create-order', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  let cpiCalls = 0;
+  let ppCalls = 0;
+  let ppCb = null;
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    paypalCreateOrderEndpoint: 'https://fake.local/paypal-create-order',
+    checkoutInProgressRetryDelayMs: 5,
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: true, venmo: false },
+    paypalVenmo: { enabled: true, clientId: 'pp_client_fake' }
+  };
+  const env = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    stripe: () => ({ elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }) }),
+    paypal: { FUNDING: { PAYPAL: 'paypal' }, Buttons: (opts) => { ppCb = opts; return { isEligible: () => true, render: async () => {} }; } },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+      if (u.includes('create-payment-intent')) {
+        cpiCalls += 1;
+        if (cpiCalls <= 2) return new Response(JSON.stringify({ code: 'checkout_in_progress', error: 'busy' }), { status: 409 });
+        return new Response(JSON.stringify({ clientSecret: 'pi_7_sec', paymentIntentId: 'pi_7_ok' }), { status: 200 });
+      }
+      if (u.includes('paypal-create-order')) {
+        ppCalls += 1;
+        if (ppCalls <= 2) return new Response(JSON.stringify({ code: 'checkout_in_progress', error: 'busy' }), { status: 409 });
+        return new Response(JSON.stringify({ ok: true, orderId: 'PP-7-OK' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    const inst = await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    assert.equal(cpiCalls, 3, 'Stripe init must retry checkout_in_progress');
+    assert.equal(inst.state.stripeReady, true);
+    env.bySelector.get('#up-departure').value = '2027-02-04';
+    env.bySelector.get('#up-guest-name').value = 'Pat Guest';
+    env.bySelector.get('#up-guest-email').value = 'pat7@example.com';
+    env.bySelector.get('#up-guest-phone').value = '3305550177';
+    env.bySelector.get('#up-terms').checked = true;
+    const oid = await ppCb.createOrder({}, {});
+    assert.equal(ppCalls, 3, 'PayPal createOrder must retry checkout_in_progress');
+    assert.equal(oid, 'PP-7-OK');
   } finally {
     env.restore();
   }

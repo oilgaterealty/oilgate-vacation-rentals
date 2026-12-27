@@ -507,7 +507,7 @@ export async function handlePaypalCreateOrder(
         if (!takeReady.ok) {
           return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
         }
-      } else if (attClaim.row.event_type === 'op_checkout:failed' || (attClaim.row.event_type === 'op_checkout:creating' && isStaleOp(attClaim.row, now.getTime(), 120_000))) {
+      } else if (attClaim.row.event_type === 'op_checkout:failed' || (attClaim.row.event_type === 'op_checkout:creating' && isStaleOp(attClaim.row, now.getTime(), 60_000))) {
         const prevSeq = Number(attClaim.row.payload_summary?.seq ?? 1);
         attemptRetrySeq = Number.isInteger(prevSeq) && prevSeq >= 1 ? prevSeq + 1 : 2;
         const take = await transitionOp(sbCtxPre, {
@@ -538,11 +538,25 @@ export async function handlePaypalCreateOrder(
     }
   }
 
-  const token = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
+  const markAttemptFailed = async (errorCode: string, tsIso = now.toISOString()) => {
+    if (!attemptOpKey) return;
+    await transitionOp(sbCtxPre, {
+      key: attemptOpKey,
+      fromStates: ['op_checkout:creating'],
+      toState: 'op_checkout:failed',
+      summary: { provider: 'paypal', attempt_hash: attemptHash, seq: attemptRetrySeq, error_code: errorCode },
+      nowIso: tsIso
+    }).catch(() => undefined);
+  };
+
+  let token: string | null = null;
+  try {
+    token = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
+  } catch {
+    token = null;
+  }
   if (!token) {
-    if (attemptOpKey) {
-      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'paypal_auth_failed' }, nowIso: now.toISOString() });
-    }
+    await markAttemptFailed('paypal_auth_failed');
     return jsonResponse({ error: 'Failed to authenticate with PayPal API.' }, 502, origin);
   }
 
@@ -560,37 +574,40 @@ export async function handlePaypalCreateOrder(
       ? `ovr-pp-att-${attemptHash}-r${attemptRetrySeq}`
       : `ovr-pp-att-${attemptHash}`;
   }
-  const orderRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders`, {
-    method: 'POST',
-    headers: orderHeaders,
-    body: JSON.stringify({
-      intent: 'CAPTURE',
-      purchase_units: [
-        {
-          description: description.slice(0, 127),
-          custom_id: customId,
-          amount: {
-            currency_code: 'USD',
-            value: (totalCents / 100).toFixed(2)
+  let orderRes: Response;
+  try {
+    orderRes = await fetchImpl(`${paypalApiBase}/v2/checkout/orders`, {
+      method: 'POST',
+      headers: orderHeaders,
+      body: JSON.stringify({
+        intent: 'CAPTURE',
+        purchase_units: [
+          {
+            description: description.slice(0, 127),
+            custom_id: customId,
+            amount: {
+              currency_code: 'USD',
+              value: (totalCents / 100).toFixed(2)
+            }
           }
-        }
-      ]
-    })
-  });
+        ]
+      })
+    });
+  } catch {
+    await markAttemptFailed('paypal_order_create_exception');
+    safeLog('error', { op: 'paypal_create_order', status: 503, code: 'paypal_order_create_exception' });
+    return jsonResponse(safeErrorPayload('paypal_order_create_failed', 'Unable to create PayPal order. Please try again.'), 503, origin);
+  }
 
   if (!orderRes.ok) {
-    if (attemptOpKey) {
-      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'paypal_order_create_failed' }, nowIso: now.toISOString() });
-    }
+    await markAttemptFailed('paypal_order_create_failed');
     safeLog('error', { op: 'paypal_create_order', status: orderRes.status, code: 'paypal_order_create_failed' });
     return jsonResponse(safeErrorPayload('paypal_order_create_failed', 'Unable to create PayPal order. Please try again.'), 502, origin);
   }
   const orderData = await orderRes.json().catch(() => null);
   const orderId = orderData?.id ? String(orderData.id) : '';
   if (!orderId) {
-    if (attemptOpKey) {
-      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'paypal_missing_order_id' }, nowIso: now.toISOString() });
-    }
+    await markAttemptFailed('paypal_missing_order_id');
     return jsonResponse({ error: 'PayPal did not return an order ID.' }, 502, origin);
   }
 
@@ -617,15 +634,11 @@ export async function handlePaypalCreateOrder(
       !arrival || !departure || departure <= arrival
     ) {
       safeLog('error', { op: 'paypal_pre_persist_validate', status: 400, code: 'invalid_booking_breakdown', id: orderId });
-      if (attemptOpKey) {
-        await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'invalid_booking_breakdown' }, nowIso });
-      }
+      await markAttemptFailed('invalid_booking_breakdown', nowIso);
       return jsonResponse(safeErrorPayload('invalid_booking_breakdown', PRICE_UNAVAILABLE_MESSAGE), 400, origin);
     }
   } else if (!Number.isInteger(depositAmountCents) || depositAmountCents <= 0) {
-    if (attemptOpKey) {
-      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'invalid_deposit_amount' }, nowIso });
-    }
+    await markAttemptFailed('invalid_deposit_amount', nowIso);
     return jsonResponse(safeErrorPayload('invalid_deposit_amount', PRICE_UNAVAILABLE_MESSAGE), 400, origin);
   }
 
@@ -665,9 +678,7 @@ export async function handlePaypalCreateOrder(
     }
   );
   if (opClaim.error) {
-    if (attemptOpKey) {
-      await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'order_persist_failed' }, nowIso });
-    }
+    await markAttemptFailed('order_persist_failed', nowIso);
     safeLog('error', { op: 'paypal_persist_op', status: opClaim.status, code: 'db_unavailable', id: orderId });
     return jsonResponse(safeErrorPayload('order_persist_failed', 'Unable to initialize your order. No payment was taken.'), 503, origin);
   }
@@ -717,9 +728,7 @@ export async function handlePaypalCreateOrder(
       })
     }).catch(() => null);
     if (!bRes || (!bRes.ok && bRes.status !== 409)) {
-      if (attemptOpKey) {
-        await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'booking_persist_failed' }, nowIso });
-      }
+      await markAttemptFailed('booking_persist_failed', nowIso);
       safeLog('error', { op: 'paypal_persist_pending_booking', status: bRes?.status || 503, code: 'db_unavailable', id: orderId });
       return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
     }
@@ -747,9 +756,7 @@ export async function handlePaypalCreateOrder(
         Number(existingRow.points_discount_cents ?? 0) === pointsDiscountCents
       );
       if (!matchesOrder) {
-        if (attemptOpKey) {
-          await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'booking_conflict_mismatch' }, nowIso });
-        }
+        await markAttemptFailed('booking_conflict_mismatch', nowIso);
         safeLog('error', { op: 'paypal_verify_existing_booking', status: bRes.status === 409 ? 409 : 503, code: 'booking_conflict_mismatch', id: orderId });
         return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
       }
@@ -788,9 +795,7 @@ export async function handlePaypalCreateOrder(
       })
     }).catch(() => null);
     if (!dRes || !dRes.ok) {
-      if (attemptOpKey) {
-        await transitionOp(sbCtxPre, { key: attemptOpKey, fromStates: ['op_checkout:creating'], toState: 'op_checkout:failed', summary: { provider: 'paypal', attempt_hash: attemptHash, error_code: 'deposit_persist_failed' }, nowIso });
-      }
+      await markAttemptFailed('deposit_persist_failed', nowIso);
       safeLog('error', { op: 'paypal_persist_pending_deposit', status: dRes?.status || 503, code: 'db_unavailable', id: orderId });
       return jsonResponse(safeErrorPayload('deposit_persist_failed', 'Unable to initialize your deposit. No payment was taken.'), 503, origin);
     }
