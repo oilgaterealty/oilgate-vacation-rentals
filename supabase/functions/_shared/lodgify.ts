@@ -65,7 +65,8 @@ export async function checkLodgifyAvailability(
   propertyId: string,
   arrival: string,
   departure: string,
-  apiKey: string
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch
 ): Promise<AvailabilityResult> {
   const mapping = LODGIFY_ROOM_TYPES[String(propertyId)];
   if (!mapping) return { available: false, reason: 'Unsupported property ID for calendar verification.' };
@@ -87,7 +88,7 @@ export async function checkLodgifyAvailability(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), AVAILABILITY_TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       method: 'GET',
       headers: { 'X-ApiKey': apiKey, 'Accept': 'application/json' },
       signal: controller.signal
@@ -178,7 +179,10 @@ function extractLodgifyId(rawText: string): string | null {
   return null;
 }
 
-export async function createLodgifyBooking(params: CreateLodgifyBookingParams): Promise<CreateLodgifyBookingResult> {
+export async function createLodgifyBooking(
+  params: CreateLodgifyBookingParams,
+  fetchImpl: typeof fetch = fetch
+): Promise<CreateLodgifyBookingResult> {
   const mapping = LODGIFY_ROOM_TYPES[String(params.propertyId)];
   if (!mapping) return { ok: false, error: `Unknown property_id ${params.propertyId}` };
   if (!params.apiKey) return { ok: false, error: 'LODGIFY_API_KEY is not configured in Supabase secrets.' };
@@ -233,7 +237,7 @@ export async function createLodgifyBooking(params: CreateLodgifyBookingParams): 
   }
 
   try {
-    const createRes = await fetch('https://api.lodgify.com/v1/reservation/booking', {
+    const createRes = await fetchImpl('https://api.lodgify.com/v1/reservation/booking', {
       method: 'POST',
       headers: { 'X-ApiKey': params.apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: JSON.stringify(payload)
@@ -249,7 +253,7 @@ export async function createLodgifyBooking(params: CreateLodgifyBookingParams): 
     let bookedConfirmed = false;
     let bookError: string | undefined;
     try {
-      const bookRes = await fetch(`https://api.lodgify.com/v1/reservation/booking/${encodeURIComponent(lodgifyBookingId)}/book`, {
+      const bookRes = await fetchImpl(`https://api.lodgify.com/v1/reservation/booking/${encodeURIComponent(lodgifyBookingId)}/book`, {
         method: 'PUT',
         headers: { 'X-ApiKey': params.apiKey, 'Accept': 'application/json' }
       });
@@ -302,7 +306,8 @@ export async function syncPaidBookingToLodgify(
   dbHeaders: Record<string, string>,
   booking: OvrBookingRow,
   paymentSource: string,
-  apiKey: string
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch
 ): Promise<SyncBookingResult> {
   const mode = String(booking.checkout_mode || '').trim();
   if (mode !== 'stay_with_deposit' && mode !== 'stay_only') {
@@ -327,11 +332,11 @@ export async function syncPaidBookingToLodgify(
     totalAmountCents: booking.total_cents ?? null,
     depositAmountCents: booking.deposit_cents ?? booking.deposit_amount_cents ?? null,
     apiKey
-  });
+  }, fetchImpl);
   if (result.ok && result.lodgifyBookingId) {
     const syncStatus = result.bookedConfirmed ? 'synced' : 'partial';
     const syncError = result.bookedConfirmed ? null : (result.bookError || 'PUT /book did not confirm booking status').slice(0, 500);
-    const patchRes = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
+    const patchRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
       method: 'PATCH',
       headers: dbHeaders,
       body: JSON.stringify({
@@ -357,7 +362,7 @@ export async function syncPaidBookingToLodgify(
   }
   const errMsg = (result.error || 'Unknown Lodgify booking sync error').slice(0, 500);
   console.error(`[lodgify] sync failed for booking ${booking.id}: ${errMsg}`);
-  await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
+  await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(booking.id)}`, {
     method: 'PATCH',
     headers: dbHeaders,
     body: JSON.stringify({ lodgify_sync_status: 'failed', lodgify_sync_error: errMsg, updated_at: nowIso })

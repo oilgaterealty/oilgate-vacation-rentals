@@ -1,0 +1,314 @@
+// Shared server-authoritative Lodgify v2 quote pricing helper.
+// Source of truth: GET https://api.lodgify.com/v2/quote/{propertyId}
+// Never falls back to averaged or hardcoded nightly rates.
+
+import { LODGIFY_ROOM_TYPES } from './lodgify.ts';
+
+export const QUOTE_TIMEOUT_MS = 8000;
+export const MIN_NIGHTS = 1;
+export const MAX_NIGHTS = 90;
+export const MIN_GUESTS = 1;
+export const MAX_GUESTS = 6;
+export const PRICE_UNAVAILABLE_MESSAGE = "We can't load your price right now. Please try again.";
+
+export function getAkronTodayIso(now: Date = new Date()): string {
+  const safeNow = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  const parts = fmt.formatToParts(safeNow);
+  const y = parts.find((p) => p.type === 'year')?.value || '';
+  const m = parts.find((p) => p.type === 'month')?.value || '';
+  const d = parts.find((p) => p.type === 'day')?.value || '';
+  return `${y}-${m}-${d}`;
+}
+
+export function parseIsoUtc(val: unknown): number | null {
+  if (typeof val !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return null;
+  const s = val.trim();
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return dt.getTime();
+}
+
+export interface StayParamsValidationOk {
+  ok: true;
+  propertyId: string;
+  roomTypeId: number;
+  propertyName: string;
+  arrival: string;
+  departure: string;
+  nights: number;
+  guests: number;
+}
+
+export interface StayParamsValidationErr {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+}
+
+export function validateStayParams(params: {
+  propertyId: unknown;
+  arrival: unknown;
+  departure: unknown;
+  guests: unknown;
+  now?: Date;
+}): StayParamsValidationOk | StayParamsValidationErr {
+  const propertyId = String(params.propertyId ?? '').trim();
+  const mapping = LODGIFY_ROOM_TYPES[propertyId];
+  if (!mapping) {
+    return { ok: false, status: 400, code: 'invalid_property', error: 'Unsupported property selection.' };
+  }
+
+  const arrival = String(params.arrival ?? '').trim();
+  const departure = String(params.departure ?? '').trim();
+  const startMs = parseIsoUtc(arrival);
+  const endMs = parseIsoUtc(departure);
+  if (startMs === null || endMs === null) {
+    return { ok: false, status: 400, code: 'invalid_dates', error: 'Valid check-in and check-out dates (YYYY-MM-DD) are required.' };
+  }
+
+  const todayAkron = getAkronTodayIso(params.now);
+  if (arrival < todayAkron) {
+    return { ok: false, status: 400, code: 'past_checkin_date', error: 'Check-in date cannot be in the past.' };
+  }
+
+  const nights = Math.round((endMs - startMs) / 86400000);
+  if (nights < MIN_NIGHTS) {
+    return { ok: false, status: 400, code: 'invalid_dates', error: 'Check-out date must be after check-in date.' };
+  }
+  if (nights > MAX_NIGHTS) {
+    return { ok: false, status: 400, code: 'invalid_nights', error: `Stay length must be between ${MIN_NIGHTS} and ${MAX_NIGHTS} nights.` };
+  }
+
+  const rawGuests = params.guests === '' || params.guests === null || params.guests === undefined ? NaN : Number(params.guests);
+  if (!Number.isInteger(rawGuests) || rawGuests < MIN_GUESTS || rawGuests > MAX_GUESTS) {
+    return { ok: false, status: 400, code: 'invalid_guests', error: `Guest count must be between ${MIN_GUESTS} and ${MAX_GUESTS}.` };
+  }
+
+  return {
+    ok: true,
+    propertyId,
+    roomTypeId: mapping.roomTypeId,
+    propertyName: mapping.name,
+    arrival,
+    departure,
+    nights,
+    guests: rawGuests
+  };
+}
+
+function toCentsStrict(val: unknown): number | null {
+  if (typeof val !== 'number' && typeof val !== 'string') return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return null;
+  return Math.round(num * 100);
+}
+
+export interface LodgifyStayPriceOk {
+  ok: true;
+  source: 'lodgify';
+  propertyId: string;
+  roomTypeId: number;
+  arrival: string;
+  departure: string;
+  nights: number;
+  guests: number;
+  currency: 'USD';
+  roomRateCents: number;
+  discountCents: number;
+  discountName: string | null;
+  feesCents: number;
+  taxCents: number;
+  lodgingSubtotalCents: number;
+  stayTotalCents: number;
+  effectiveNightlyCents: number;
+}
+
+export interface LodgifyStayPriceErr {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+  detail?: string;
+}
+
+function unavailable(detail: string): LodgifyStayPriceErr {
+  console.error(`[stay-price] failing CLOSED (${detail})`);
+  return {
+    ok: false,
+    status: 503,
+    code: 'price_unavailable',
+    error: PRICE_UNAVAILABLE_MESSAGE,
+    detail
+  };
+}
+
+export async function fetchLodgifyStayPrice(params: {
+  propertyId: unknown;
+  arrival: unknown;
+  departure: unknown;
+  guests: unknown;
+  apiKey: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  now?: Date;
+}): Promise<LodgifyStayPriceOk | LodgifyStayPriceErr> {
+  const valid = validateStayParams({
+    propertyId: params.propertyId,
+    arrival: params.arrival,
+    departure: params.departure,
+    guests: params.guests,
+    now: params.now
+  });
+  if (!valid.ok) return valid;
+
+  const apiKey = String(params.apiKey || '').trim();
+  if (!apiKey) return unavailable('LODGIFY_API_KEY is missing');
+
+  const fetchFn = params.fetchImpl || fetch;
+  const timeoutMs = Number.isFinite(Number(params.timeoutMs)) && Number(params.timeoutMs) > 0
+    ? Number(params.timeoutMs)
+    : QUOTE_TIMEOUT_MS;
+
+  const url =
+    `https://api.lodgify.com/v2/quote/${valid.propertyId}` +
+    `?arrival=${encodeURIComponent(valid.arrival)}` +
+    `&departure=${encodeURIComponent(valid.departure)}` +
+    `&roomTypes[0].Id=${valid.roomTypeId}` +
+    `&roomTypes[0].People=${valid.guests}`;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  let raw: unknown;
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: { 'X-ApiKey': apiKey, Accept: 'application/json' },
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      return unavailable(`Lodgify quote HTTP ${res.status}`);
+    }
+    raw = await res.json().catch(() => null);
+  } catch (err) {
+    const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    return unavailable(`Lodgify quote fetch failed: ${msg}`);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  if (!Array.isArray(raw) || raw.length !== 1 || !raw[0] || typeof raw[0] !== 'object') {
+    return unavailable('Lodgify quote response must be a 1-item array');
+  }
+
+  const item = raw[0] as Record<string, unknown>;
+  const currency = String(item.currency_code ?? item.currency ?? '').trim().toUpperCase();
+  if (currency !== 'USD') {
+    return unavailable(`Unexpected currency "${currency || 'missing'}"`);
+  }
+
+  const respPropertyId = item.property_id != null ? String(item.property_id).trim() : '';
+  if (respPropertyId !== valid.propertyId) {
+    return unavailable(`Property mismatch: expected ${valid.propertyId}, got ${respPropertyId || 'missing'}`);
+  }
+
+  const respArrival = String(item.date_arrival ?? item.arrival ?? '').trim().slice(0, 10);
+  const respDeparture = String(item.date_departure ?? item.departure ?? '').trim().slice(0, 10);
+  if (respArrival !== valid.arrival || respDeparture !== valid.departure) {
+    return unavailable(`Date mismatch: expected ${valid.arrival}..${valid.departure}, got ${respArrival || 'missing'}..${respDeparture || 'missing'}`);
+  }
+
+  const stayTotalCents = toCentsStrict(item.amount_gross);
+  if (stayTotalCents === null || stayTotalCents <= 0) {
+    return unavailable('Missing or non-positive amount_gross');
+  }
+
+  const roomTypes = Array.isArray(item.room_types) ? item.room_types : [];
+  if (roomTypes.length !== 1 || !roomTypes[0] || typeof roomTypes[0] !== 'object') {
+    return unavailable('Missing room_types[0] breakdown');
+  }
+  const rt = roomTypes[0] as Record<string, unknown>;
+  if (rt.room_type_id != null && Number(rt.room_type_id) !== valid.roomTypeId) {
+    return unavailable(`Room type mismatch: expected ${valid.roomTypeId}, got ${String(rt.room_type_id)}`);
+  }
+
+  const priceTypes = Array.isArray(rt.price_types) ? rt.price_types : [];
+  if (priceTypes.length === 0) {
+    return unavailable('Missing price_types breakdown');
+  }
+
+  let roomRateCents = 0;
+  let discountCents = 0;
+  let discountName: string | null = null;
+  let feesCents = 0;
+  let taxCents = 0;
+
+  for (const ptRaw of priceTypes) {
+    if (!ptRaw || typeof ptRaw !== 'object') return unavailable('Malformed price_types entry');
+    const pt = ptRaw as Record<string, unknown>;
+    const pType = Number(pt.type);
+    const subCents = toCentsStrict(pt.subtotal);
+    if (subCents === null) return unavailable(`Invalid subtotal for price type ${String(pt.type)}`);
+
+    if (pType === 0) {
+      roomRateCents += subCents;
+    } else if (pType === 1) {
+      if (subCents > 0) return unavailable(`Promotion price type 1 must not be positive (${subCents})`);
+      discountCents += subCents;
+      if (!discountName && subCents < 0) {
+        const prices = Array.isArray(pt.prices) ? pt.prices : [];
+        const firstDesc = prices[0] && typeof prices[0] === 'object'
+          ? String((prices[0] as Record<string, unknown>).description || '').trim()
+          : '';
+        const ptDesc = String(pt.description || '').trim();
+        discountName = firstDesc || ptDesc || 'Discount';
+      }
+    } else if (pType === 2) {
+      if (subCents < 0) return unavailable(`Fee price type 2 must not be negative (${subCents})`);
+      feesCents += subCents;
+    } else if (pType === 4) {
+      if (subCents < 0) return unavailable(`Tax price type 4 must not be negative (${subCents})`);
+      taxCents += subCents;
+    } else if (subCents !== 0) {
+      return unavailable(`Unsupported non-zero price type ${String(pt.type)} (${subCents})`);
+    }
+  }
+
+  if (roomRateCents <= 0) {
+    return unavailable('Missing or non-positive room rate (type 0)');
+  }
+
+  const partsSumCents = roomRateCents + discountCents + feesCents + taxCents;
+  if (Math.abs(partsSumCents - stayTotalCents) > 1) {
+    return unavailable(`Quote parts (${partsSumCents}c) do not match amount_gross (${stayTotalCents}c)`);
+  }
+
+  return {
+    ok: true,
+    source: 'lodgify',
+    propertyId: valid.propertyId,
+    roomTypeId: valid.roomTypeId,
+    arrival: valid.arrival,
+    departure: valid.departure,
+    nights: valid.nights,
+    guests: valid.guests,
+    currency: 'USD',
+    roomRateCents,
+    discountCents,
+    discountName,
+    feesCents,
+    taxCents,
+    lodgingSubtotalCents: roomRateCents + discountCents,
+    stayTotalCents,
+    effectiveNightlyCents: Math.round(roomRateCents / valid.nights)
+  };
+}
