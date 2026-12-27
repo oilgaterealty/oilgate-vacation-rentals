@@ -825,3 +825,362 @@ test('Item 2d: partial refund failure where 1 of 2 settled refunds fails keeps t
   assert.equal(dep.claim_hold, true);
   assert.equal(dep.auto_refund_error, 'refund_failed_needs_review');
 });
+
+// ============================================================================
+// ITEM 3: Safety sweep & once-daily 409 owner alerts in auto-refund-deposits
+// ============================================================================
+
+test('Item 3a: safety sweep retries paid unsynced Stripe/PayPal bookings (>10m) via syncPaidBookingToLodgify without double-POST', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const oldAt = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
+
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [
+        {
+          booking_ref: 'OVR-BK-R4-3A-ST', property_id: '603326', arrival: '2027-04-01', departure: '2027-04-04',
+          nights: 3, guests: 2, guest_name: 'Alice Fake', guest_email: 'alice@example.com',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'collected', stripe_payment_intent_id: 'pi_r4_3a_st',
+          payment_status: 'paid', lodgify_sync_status: 'pending', updated_at: oldAt
+        },
+        {
+          booking_ref: 'OVR-BK-R4-3A-PP', property_id: '603323', arrival: '2027-04-05', departure: '2027-04-08',
+          nights: 3, guests: 2, guest_name: 'Bob Fake', guest_email: 'bob@example.com',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'collected', paypal_order_id: 'PP_R4_3A',
+          payment_status: 'paid', lodgify_sync_status: 'partial', lodgify_booking_id: '7777', updated_at: oldAt
+        }
+      ]
+    }
+  });
+  const lodgifyPosts = [];
+  const lodgifyPuts = [];
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-04-01', end: '2027-04-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.endsWith('/v1/reservation/booking') && init?.method === 'POST') {
+      lodgifyPosts.push(JSON.parse(String(init.body || '{}')));
+      return new Response('8888', { status: 200 });
+    }
+    if (u.includes('/v1/reservation/booking/') && u.endsWith('/book') && init?.method === 'PUT') {
+      lodgifyPuts.push(u);
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+  const r = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(lodgifyPosts.length, 1, 'must POST once for the booking missing a Lodgify ID');
+  assert.equal(lodgifyPuts.length, 2, 'must confirm 8888 and retry confirm on existing 7777 without re-POSTing 7777');
+  assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'synced');
+  assert.equal(db.tables.ovr_bookings[0].lodgify_booking_id, '8888');
+  assert.equal(db.tables.ovr_bookings[1].lodgify_sync_status, 'synced');
+  assert.equal(j.sweep?.unsyncedSynced, 2);
+});
+
+test('Item 3b: safety sweep re-checks PayPal processing orders (COMPLETED finishes, VOIDED/DECLINED closes, PENDING alerts)', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const oldAt = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
+
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{
+        oilgate_user_id: 'og-r4-3b', guest_email: 'r43b@example.invalid',
+        points_balance: 0, referral_code: 'R43BREF'
+      }],
+      ovr_bookings: [
+        {
+          booking_ref: 'OVR-BK-R4-3B-OK', property_id: '603326', arrival: '2027-04-10', departure: '2027-04-13',
+          nights: 3, guests: 2, guest_name: 'Clara Ok', guest_email: 'clara@example.com',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'PP_3B_OK',
+          payment_status: 'processing', updated_at: oldAt
+        },
+        {
+          booking_ref: 'OVR-BK-R4-3B-VOID', oilgate_user_id: 'og-r4-3b', property_id: '603326', arrival: '2027-04-15', departure: '2027-04-18',
+          nights: 3, guests: 2, guest_name: 'Dan Void', guest_email: 'dan@example.invalid',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 51594,
+          points_redeemed: 10000, points_discount_cents: 500,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'PP_3B_VOID',
+          payment_status: 'processing', updated_at: oldAt
+        },
+        {
+          booking_ref: 'OVR-BK-R4-3B-PEND', property_id: '603326', arrival: '2027-04-20', departure: '2027-04-23',
+          nights: 3, guests: 2, guest_name: 'Eve Wait', guest_email: 'eve@example.invalid',
+          nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+          deposit_amount_cents: 10000, deposit_status: 'pending', paypal_order_id: 'PP_3B_PEND',
+          payment_status: 'processing', updated_at: oldAt
+        }
+      ],
+      ovr_security_deposits: [
+        {
+          id: 'dep-3b-ok', deposit_ref: 'OVR-DEP-3B-OK', booking_ref: 'OVR-BK-R4-3B-OK', property_id: '603326',
+          guest_name: 'Clara Ok', guest_email: 'clara@example.invalid',
+          deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'paypal-order:PP_3B_OK'
+        },
+        {
+          id: 'dep-3b-void', deposit_ref: 'OVR-DEP-3B-VOID', booking_ref: 'OVR-BK-R4-3B-VOID', property_id: '603326',
+          guest_name: 'Dan Void', guest_email: 'dan@example.invalid',
+          deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'paypal-order:PP_3B_VOID'
+        }
+      ],
+      ovr_payment_events: [
+        { stripe_event_id: 'op:paypal:PP_3B_OK', event_type: 'op_paypal:processing', payment_intent_id: 'paypal-order:PP_3B_OK', payload_summary: { order_id: 'PP_3B_OK', booking_ref: 'OVR-BK-R4-3B-OK' } },
+        { stripe_event_id: 'op:paypal:PP_3B_VOID', event_type: 'op_paypal:processing', payment_intent_id: 'paypal-order:PP_3B_VOID', payload_summary: { order_id: 'PP_3B_VOID', booking_ref: 'OVR-BK-R4-3B-VOID' } },
+        { stripe_event_id: 'op:paypal:PP_3B_PEND', event_type: 'op_paypal:processing', payment_intent_id: 'paypal-order:PP_3B_PEND', payload_summary: { order_id: 'PP_3B_PEND', booking_ref: 'OVR-BK-R4-3B-PEND' } },
+        {
+          stripe_event_id: 'op:points:OVR-BK-R4-3B-VOID', event_type: 'op_points:reserved',
+          charge_id: 'ogid:og-r4-3b',
+          payload_summary: { booking_ref: 'OVR-BK-R4-3B-VOID', oilgate_user_id: 'og-r4-3b', points_redeemed: 10000, balance_done: true }
+        }
+      ]
+    }
+  });
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders/PP_3B_OK')) {
+      return new Response(JSON.stringify({
+        id: 'PP_3B_OK', status: 'COMPLETED',
+        purchase_units: [{ payments: { captures: [{ id: 'CAP_3B_OK', status: 'COMPLETED', amount: { value: '520.94', currency_code: 'USD' } }] } }]
+      }), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP_3B_VOID')) {
+      return new Response(JSON.stringify({ id: 'PP_3B_VOID', status: 'VOIDED', purchase_units: [] }), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP_3B_PEND')) {
+      return new Response(JSON.stringify({
+        id: 'PP_3B_PEND', status: 'COMPLETED',
+        purchase_units: [{ payments: { captures: [{ id: 'CAP_3B_PEND', status: 'PENDING', amount: { value: '520.94', currency_code: 'USD' } }] } }]
+      }), { status: 200 });
+    }
+    if (u.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-04-10', end: '2027-04-12', available: 1 }] }]), { status: 200 });
+    if (u.endsWith('/v1/reservation/booking') && init?.method === 'POST') return new Response('9901', { status: 200 });
+    if (u.endsWith('/book') && init?.method === 'PUT') return new Response(null, { status: 204 });
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const r = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), { env: makeEnv(), now: () => now, fetchImpl });
+  assert.equal(r.status, 409, 'still-pending PayPal order must return 409');
+  const j = await r.json();
+  assert.deepEqual(j.needsPerson, [{ code: 'paypal_payment_processing', ref: 'OVR-BK-R4-3B-PEND' }]);
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-R4-3B-OK').payment_status, 'paid');
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-R4-3B-OK').lodgify_sync_status, 'synced');
+  assert.equal(db.tables.ovr_security_deposits.find((d) => d.id === 'dep-3b-ok').deposit_status, 'collected');
+  assert.equal(db.tables.ovr_security_deposits.find((d) => d.id === 'dep-3b-ok').deposit_charge_id, 'paypal:CAP_3B_OK');
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-R4-3B-VOID').payment_status, 'failed');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 10000, 'voided PayPal order must release reserved points');
+  assert.equal(db.tables.ovr_bookings.find((b) => b.booking_ref === 'OVR-BK-R4-3B-PEND').payment_status, 'processing');
+});
+
+test('Item 3c: needsPerson returns 409 once per item per day with zero PII, 200 later same day, 409 next day', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const day1 = new Date('2027-03-10T12:00:00.000Z');
+  const day1Later = new Date('2027-03-10T13:00:00.000Z');
+  const day2 = new Date('2027-03-11T12:00:00.000Z');
+  const oldAt = new Date(day1.getTime() - 20 * 60 * 1000).toISOString();
+
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        booking_ref: 'OVR-BK-R4-3C-NR', property_id: '603326', arrival: '2027-04-01', departure: '2027-04-04',
+        nights: 3, guests: 2, guest_name: 'SecretGuestName', guest_email: 'secretguest@example.invalid',
+        guest_phone: '3305559999',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+        deposit_amount_cents: 10000, deposit_status: 'collected', stripe_payment_intent_id: 'pi_r4_3c_nr',
+        payment_status: 'paid', lodgify_sync_status: 'needs_review', lodgify_sync_error: 'lodgify_dates_unavailable',
+        updated_at: oldAt
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-r4-3c-due', deposit_ref: 'OVR-DEP-R4-3C-DUE', property_id: '603326',
+        guest_name: 'CleanGuest', guest_email: 'clean@example.invalid',
+        deposit_amount_cents: 10000, deposit_status: 'collected', claim_hold: false,
+        auto_refund_at: '2027-03-08T16:00:00.000Z', deposit_payment_intent_id: 'pi_r4_3c_due'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:deposit-review:dep-r4-3c-rf',
+        event_type: 'op_deposit_review:needs_review',
+        charge_id: 'dep:dep-r4-3c-rf',
+        received_at: oldAt,
+        payload_summary: { deposit_id: 'dep-r4-3c-rf', deposit_ref: 'OVR-DEP-R4-3C-RF', reason_code: 'refund_failed_after_settled' }
+      }]
+    }
+  });
+  let normalRefunded = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+    if (u.includes('/v1/refunds') && init?.method === 'POST') {
+      normalRefunded += 1;
+      return new Response(JSON.stringify({ id: 're_3c_due', status: 'succeeded', amount: 10000, payment_intent: 'pi_r4_3c_due', charge: 'ch_3c_due' }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  // Run 1: normal refund MUST finish first, then return 409 with zero PII
+  const r1 = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), { env: makeEnv(), now: () => day1, fetchImpl });
+  assert.equal(normalRefunded, 1, 'normal refunds must finish BEFORE returning 409');
+  assert.equal(r1.status, 409);
+  const t1 = await r1.text();
+  assert.ok(!t1.includes('SecretGuestName') && !t1.includes('secretguest@example.invalid') && !t1.includes('3305559999') && !t1.includes('52094'));
+  const j1 = JSON.parse(t1);
+  assert.equal(j1.needsPerson.length, 2);
+  for (const item of j1.needsPerson) {
+    assert.deepEqual(Object.keys(item).sort(), ['code', 'ref']);
+  }
+
+  // Run 2 (1 hour later, same UTC day): returns 200 with empty needsPerson
+  const r2 = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), { env: makeEnv(), now: () => day1Later, fetchImpl });
+  assert.equal(r2.status, 200);
+  const j2 = await r2.json();
+  assert.equal(j2.needsPerson.length, 0);
+
+  // Run 3 (next UTC day): alerts ONCE again with 409
+  const r3 = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), { env: makeEnv(), now: () => day2, fetchImpl });
+  assert.equal(r3.status, 409);
+  const j3 = await r3.json();
+  assert.equal(j3.needsPerson.length, 2);
+});
+
+test('Item 3d: 123 old pending_payment rows cause 0 provider calls & 0 alerts; dryRun writes nothing; bounded to 25; overlap safe', async () => {
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const oldAt = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+  // 123 old pending_payment rows
+  const oldPending = [];
+  for (let i = 1; i <= 123; i += 1) {
+    oldPending.push({
+      booking_ref: `OVR-OLD-PEND-${i}`, property_id: '603326', arrival: '2026-12-01', departure: '2026-12-04',
+      nights: 3, guests: 2, guest_name: 'Old Guest', guest_email: 'old@example.invalid',
+      nightly_rate_cents: 10000, lodging_subtotal_cents: 30000, total_cents: 40000,
+      deposit_amount_cents: 10000, payment_status: 'pending_payment', updated_at: oldAt
+    });
+  }
+  const db123 = createStrictFakeSupabase({ seed: { ovr_bookings: oldPending } });
+  let providerCalls = 0;
+  const r123 = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({})
+  }), {
+    env: makeEnv(), now: () => now,
+    fetchImpl: async (u, i) => {
+      if (String(u).startsWith(SUPABASE_URL)) return db123.handleRequest(u, i);
+      providerCalls += 1;
+      return new Response('{}', { status: 200 });
+    }
+  });
+  assert.equal(r123.status, 200);
+  assert.equal(providerCalls, 0, '123 old pending_payment rows must cause ZERO provider calls');
+  assert.equal((await r123.json()).needsPerson.length, 0);
+
+  // dryRun changes nothing and makes zero provider calls
+  const dbDry = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        booking_ref: 'OVR-BK-DRY-1', property_id: '603326', arrival: '2027-04-01', departure: '2027-04-04',
+        nights: 3, guests: 2, guest_name: 'Dry', guest_email: 'dry@example.invalid',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+        deposit_amount_cents: 10000, payment_status: 'paid', stripe_payment_intent_id: 'pi_dry_1',
+        lodgify_sync_status: 'needs_review', updated_at: oldAt
+      }]
+    }
+  });
+  let dryProviderCalls = 0;
+  const rDry = await handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+    body: JSON.stringify({ dryRun: true })
+  }), {
+    env: makeEnv(), now: () => now,
+    fetchImpl: async (u, i) => {
+      if (String(u).startsWith(SUPABASE_URL)) return dbDry.handleRequest(u, i);
+      dryProviderCalls += 1;
+      return new Response('{}', { status: 200 });
+    }
+  });
+  assert.equal(rDry.status, 200);
+  assert.equal(dryProviderCalls, 0);
+  assert.equal(dbDry.writes.length, 0, 'dryRun must perform ZERO database writes');
+
+  // Bounded to 25 items per run + overlapping runs safe
+  const manyPaid = [];
+  for (let i = 1; i <= 30; i += 1) {
+    manyPaid.push({
+      booking_ref: `OVR-MANY-${i}`, property_id: '603326', arrival: '2027-05-01', departure: '2027-05-04',
+      nights: 3, guests: 2, guest_name: 'Many', guest_email: 'many@example.com',
+      nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+      deposit_amount_cents: 10000, payment_status: 'paid', stripe_payment_intent_id: `pi_many_${i}`,
+      lodgify_sync_status: 'pending', updated_at: oldAt
+    });
+  }
+  const dbMany = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: manyPaid,
+      ovr_payment_events: [{
+        stripe_event_id: 'op:sweep-lock:auto-refund',
+        event_type: 'op_sweep_lock:idle',
+        charge_id: 'sweep:auto-refund',
+        received_at: oldAt,
+        payload_summary: { action: 'idle', updated_at: oldAt }
+      }]
+    }
+  });
+  const barrier = createAsyncBarrier(2);
+  let sweepLockReads = 0;
+  let postsMany = 0;
+  const fetchMany = async (u, i) => {
+    const s = String(u);
+    if (s.startsWith(SUPABASE_URL)) {
+      if (s.includes('op%3Asweep-lock%3Aauto-refund') && (!i?.method || i.method === 'GET') && sweepLockReads < 2) {
+        sweepLockReads += 1;
+        const res = dbMany.handleRequest(u, i);
+        await barrier();
+        return res;
+      }
+      return dbMany.handleRequest(u, i);
+    }
+    if (s.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-05-01', end: '2027-05-03', available: 1 }] }]), { status: 200 });
+    if (s.endsWith('/v1/reservation/booking') && i?.method === 'POST') { postsMany += 1; return new Response(String(10000 + postsMany), { status: 200 }); }
+    if (s.endsWith('/book') && i?.method === 'PUT') return new Response(null, { status: 204 });
+    throw new Error(`Unexpected: ${s}`);
+  };
+  const [ov1, ov2] = await Promise.all([
+    handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+      body: JSON.stringify({})
+    }), { env: makeEnv(), now: () => now, fetchImpl: fetchMany }),
+    handleAutoRefundDeposits(new Request('https://fake.local/auto', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CRON_SECRET}` },
+      body: JSON.stringify({})
+    }), { env: makeEnv(), now: () => now, fetchImpl: fetchMany })
+  ]);
+  const oj1 = await ov1.json();
+  const oj2 = await ov2.json();
+  assert.ok(postsMany <= 25, `sweep must be bounded to 25 items per run, got ${postsMany}`);
+  assert.equal(postsMany, 25);
+  assert.equal(Boolean(oj1.sweep?.skippedLocked) || Boolean(oj2.sweep?.skippedLocked), true, 'overlapping run must skip sweep cleanly');
+});
