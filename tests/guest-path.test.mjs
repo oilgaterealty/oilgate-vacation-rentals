@@ -2783,3 +2783,48 @@ test('10. Shared mobile tap targets in v5.css meet 44px touch height and 404.htm
     '404.html must load root-relative /v5-preview/assets/og-account.js?v=20261218acct1'
   );
 });
+
+test('10. v5.css defines desktop contrast scrims and accessible .promise-exception inside @media (min-width: 769px)', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const desktopStart = v5css.indexOf('@media (min-width: 769px)');
+  assert.ok(desktopStart !== -1, 'v5.css must define @media (min-width: 769px)');
+  const reducedMotionStart = v5css.indexOf('@media (prefers-reduced-motion: reduce)', desktopStart);
+  const desktopBlock = reducedMotionStart !== -1 ? v5css.slice(desktopStart, reducedMotionStart) : v5css.slice(desktopStart);
+
+  assert.match(
+    desktopBlock,
+    /:root\s*\{[^}]*--glass-light-bg:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Desktop media query must raise --glass-light-bg to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.glass-book\s*\{[^}]*background:\s*rgba\(1,\s*28,\s*54,\s*0\.84\)/,
+    'Desktop media query must raise .glass-book background to rgba(1, 28, 54, 0.84)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.slogan-chip\s*\{[^}]*background:\s*rgba\(1,\s*29,\s*58,\s*0\.84\)/,
+    'Desktop media query must raise .slogan-chip background to rgba(1, 29, 58, 0.84)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.promise-square\s*\{[^}]*background:\s*rgba\(1,\s*35,\s*66,\s*0\.88\)/,
+    'Desktop media query must raise .promise-square background to rgba(1, 35, 66, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.squared-frame\s*\{[^}]*background:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Desktop media query must raise .squared-frame background to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.compare-panel\s*\{[^}]*background:\s*rgba\(252,\s*250,\s*246,\s*0\.88\)/,
+    'Desktop media query must raise .compare-panel background to rgba(252, 250, 246, 0.88)'
+  );
+  assert.match(
+    desktopBlock,
+    /\.promise-exception\s*\{[^}]*font-size:\s*12px[^}]*color:\s*#ffffff/,
+    'Desktop media query must set .promise-exception to 12px solid #ffffff'
+  );
+});
