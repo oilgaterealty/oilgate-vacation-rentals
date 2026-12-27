@@ -55,6 +55,7 @@ function makeFakeBackendFetch({
   };
   const paypalOrders = new Map();
   const dbBookings = new Map(); // orderId -> row
+  const dbPaymentEvents = new Map(); // stripe_event_id -> row
   let ppOrderSeq = 1;
   let bookingSeq = 1;
 
@@ -205,16 +206,60 @@ function makeFakeBackendFetch({
         if (row.paypal_order_id) dbBookings.set(row.paypal_order_id, row);
         return createJsonResponse([row], 201);
       }
+      if (u.pathname === '/rest/v1/ovr_payment_events' && method === 'GET') {
+        const keyEq = u.searchParams.get('stripe_event_id');
+        if (keyEq && keyEq.startsWith('eq.')) {
+          const row = dbPaymentEvents.get(keyEq.slice(3));
+          return createJsonResponse(row ? [row] : []);
+        }
+        return createJsonResponse([...dbPaymentEvents.values()]);
+      }
+      if (u.pathname === '/rest/v1/ovr_payment_events' && method === 'POST') {
+        const body = JSON.parse(String(init.body || '{}'));
+        if (dbPaymentEvents.has(body.stripe_event_id)) {
+          return createJsonResponse({ code: '23505', message: 'duplicate key' }, 409);
+        }
+        const row = { id: `ev-${dbPaymentEvents.size + 1}`, received_at: new Date().toISOString(), ...body };
+        dbPaymentEvents.set(body.stripe_event_id, row);
+        return createJsonResponse([row], 201);
+      }
+      if (u.pathname === '/rest/v1/ovr_payment_events' && method === 'PATCH') {
+        const keyEq = u.searchParams.get('stripe_event_id');
+        const patch = JSON.parse(String(init.body || '{}'));
+        const row = keyEq && keyEq.startsWith('eq.') ? dbPaymentEvents.get(keyEq.slice(3)) : null;
+        if (!row) return createJsonResponse([]);
+        Object.assign(row, patch);
+        return createJsonResponse([row]);
+      }
       if (u.pathname === '/rest/v1/ovr_bookings' && method === 'PATCH') {
         const idEq = u.searchParams.get('id');
         const patch = JSON.parse(String(init.body || '{}'));
+        const updated = [];
         if (idEq && idEq.startsWith('eq.')) {
           const targetId = idEq.slice(3);
           for (const row of dbBookings.values()) {
-            if (row.id === targetId) Object.assign(row, patch);
+            if (row.id === targetId) {
+              Object.assign(row, patch);
+              updated.push(row);
+            }
           }
         }
-        return createJsonResponse([]);
+        return createJsonResponse(updated);
+      }
+      if (u.pathname === '/rest/v1/ovr_security_deposits' && method === 'PATCH') {
+        const idEq = u.searchParams.get('id');
+        const patch = JSON.parse(String(init.body || '{}'));
+        const updated = [];
+        if (idEq && idEq.startsWith('eq.')) {
+          const targetId = idEq.slice(3);
+          for (const row of calls.dbDepositsInsert) {
+            if (row.id === targetId) {
+              Object.assign(row, patch);
+              updated.push(row);
+            }
+          }
+        }
+        return createJsonResponse(updated);
       }
       if (u.pathname === '/rest/v1/ovr_security_deposits' && method === 'GET') {
         const piEq = u.searchParams.get('deposit_payment_intent_id');

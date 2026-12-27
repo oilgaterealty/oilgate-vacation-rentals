@@ -1027,3 +1027,262 @@ test('Finding 19: unsigned guest with saveCard=true never looks up Stripe custom
   assert.equal(json.customerSessionClientSecret, null);
   assert.ok(!piBody.includes('cus_victim_99'));
 });
+
+// ============================================================
+// Findings 2, 8, 13: PayPal server-derived refs, pre-capture pending rows, strict COMPLETED capture, lossless recovery
+// ============================================================
+
+test('Finding 2a: PayPal ignores colliding client bookingRef and persists pending row + op:paypal before returning orderId', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-other-user', booking_ref: 'OVR-COLLIDE-99', property_id: '603326',
+        arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2,
+        guest_name: 'Other Guest', guest_email: 'other@example.invalid',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 52094,
+        payment_status: 'paid'
+      }]
+    }
+  });
+  const ppOrders = new Map();
+  let ppCapCount = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.includes('/v2/quote/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+        room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+      }]), { status: 200 });
+    }
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP-F2-ORDER-FULL-123456', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      ppOrders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F2-ORDER-FULL-123456') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(ppOrders.get('PP-F2-ORDER-FULL-123456')), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F2-ORDER-FULL-123456/capture') && init?.method === 'POST') {
+      ppCapCount += 1;
+      const ord = ppOrders.get('PP-F2-ORDER-FULL-123456');
+      ord.status = 'COMPLETED';
+      ord.purchase_units[0].payments.captures = [{ id: 'CAP-F2-1', status: 'COMPLETED', amount: { currency_code: 'USD', value: '520.94' } }];
+      ord.payer = { name: { given_name: 'Pat', surname: 'Guest' }, email_address: 'pat@example.invalid' };
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') return new Response(JSON.stringify({ id: 920001 }), { status: 201 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const cRes = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        guests: 2, expectedTotalCents: 52094, bookingRef: 'OVR-COLLIDE-99'
+      })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(cRes.status, 200);
+  const { orderId } = await cRes.json();
+  const pendingRow = db.tables.ovr_bookings.find((b) => b.paypal_order_id === orderId);
+  assert.ok(pendingRow, 'pending booking row MUST be saved before returning orderId');
+  assert.equal(pendingRow.payment_status, 'pending_payment');
+  assert.notEqual(pendingRow.booking_ref, 'OVR-COLLIDE-99');
+  assert.equal(pendingRow.lodging_subtotal_cents, 37500);
+  assert.equal(pendingRow.estimated_tax_cents, 4594);
+
+  const capRes = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+        guests: 2, bookingRef: 'OVR-COLLIDE-99', guestName: 'Pat Guest', guestEmail: 'pat@example.invalid'
+      })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(capRes.status, 200);
+  assert.equal(ppCapCount, 1);
+  const paidRow = db.tables.ovr_bookings.find((b) => b.paypal_order_id === orderId);
+  assert.equal(paidRow.payment_status, 'paid');
+  assert.notEqual(paidRow.booking_ref, 'OVR-COLLIDE-99');
+});
+
+test('Finding 8: PayPal COMPLETED order with PENDING capture or missing capture ID saves processing (202), zero Lodgify booking, then completes on re-query without second capture', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase();
+  const ppOrders = new Map();
+  let ppCapCount = 0;
+  let lodgifyCreates = 0;
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.includes('/v2/quote/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+        room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+      }]), { status: 200 });
+    }
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP-F8-PENDING-123456', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      ppOrders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F8-PENDING-123456') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(ppOrders.get('PP-F8-PENDING-123456')), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F8-PENDING-123456/capture') && init?.method === 'POST') {
+      ppCapCount += 1;
+      const ord = ppOrders.get('PP-F8-PENDING-123456');
+      ord.status = 'COMPLETED';
+      ord.purchase_units[0].payments.captures = [{ id: 'CAP-F8-1', status: 'PENDING', amount: { currency_code: 'USD', value: '520.94' } }];
+      ord.payer = { name: { given_name: 'Pat', surname: 'Guest' }, email_address: 'pat@example.com' };
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') {
+      lodgifyCreates += 1;
+      return new Response(JSON.stringify({ id: 920008 }), { status: 201 });
+    }
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const cRes = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(cRes.status, 200);
+  const { orderId } = await cRes.json();
+
+  // First capture returns PENDING capture
+  const rPending = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rPending.status, 202, 'PENDING capture must return 202 processing');
+  const pendingJson = await rPending.json();
+  assert.equal(pendingJson.status, 'processing');
+  assert.match(pendingJson.message || '', /do not pay again/i);
+  assert.equal(lodgifyCreates, 0, 'PENDING capture must NOT create a Lodgify booking');
+  assert.equal(db.tables.ovr_bookings[0].payment_status, 'processing');
+
+  // Now PayPal settles the capture
+  ppOrders.get(orderId).purchase_units[0].payments.captures[0].status = 'COMPLETED';
+  const rDone = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(rDone.status, 200);
+  assert.equal(ppCapCount, 1, 're-query must NOT call /capture a second time');
+  assert.equal(lodgifyCreates, 1);
+  assert.equal(db.tables.ovr_bookings[0].payment_status, 'paid');
+});
+
+test('Finding 13: paid PayPal retry after transient PATCH failure preserves exact $375 lodging + $45.94 tax breakdown without repricing', async () => {
+  const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const env = makeMarkerEnv();
+  const now = () => new Date('2026-12-27T06:00:00Z');
+  const db = createStrictFakeSupabase({ failOnce: [{ method: 'PATCH', table: 'ovr_bookings', status: 500 }] });
+  const ppOrders = new Map();
+  let ppCapCount = 0;
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    }
+    if (u.includes('/v2/quote/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+        room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+      }]), { status: 200 });
+    }
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith('/v2/checkout/orders') && init?.method === 'POST') {
+      const b = JSON.parse(String(init.body));
+      const ord = { id: 'PP-F13-RECOVER-123456', status: 'APPROVED', purchase_units: [{ ...b.purchase_units[0], payments: { captures: [] } }] };
+      ppOrders.set(ord.id, ord);
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F13-RECOVER-123456') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(ppOrders.get('PP-F13-RECOVER-123456')), { status: 200 });
+    }
+    if (u.endsWith('/v2/checkout/orders/PP-F13-RECOVER-123456/capture') && init?.method === 'POST') {
+      ppCapCount += 1;
+      const ord = ppOrders.get('PP-F13-RECOVER-123456');
+      ord.status = 'COMPLETED';
+      ord.purchase_units[0].payments.captures = [{ id: 'CAP-F13-1', status: 'COMPLETED', amount: { currency_code: 'USD', value: '520.94' } }];
+      ord.payer = { name: { given_name: 'Pat', surname: 'Guest' }, email_address: 'pat@example.invalid' };
+      return new Response(JSON.stringify(ord), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking') && init?.method === 'POST') return new Response(JSON.stringify({ id: 920013 }), { status: 201 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const cRes = await handlePaypalCreateOrder(
+    new Request('https://fake.local/pp-create', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, expectedTotalCents: 52094 })
+    }),
+    { env, now, fetchImpl }
+  );
+  const { orderId } = await cRes.json();
+
+  const r1 = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(r1.status, 500, 'first capture PATCH failure must return 500 for retry');
+
+  const r2 = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2 })
+    }),
+    { env, now, fetchImpl }
+  );
+  assert.equal(r2.status, 200);
+  assert.equal(ppCapCount, 1);
+  const b = db.tables.ovr_bookings[0];
+  assert.equal(b.lodging_subtotal_cents, 37500, 'recovery must preserve $375.00 lodging subtotal');
+  assert.equal(b.estimated_tax_cents, 4594, 'recovery must preserve $45.94 tax');
+  assert.equal(b.deposit_amount_cents, 10000);
+  assert.equal(b.total_cents, 52094);
+});

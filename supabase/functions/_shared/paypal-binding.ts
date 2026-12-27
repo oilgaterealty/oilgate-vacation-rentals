@@ -83,6 +83,16 @@ export async function signOrderBinding(fields: OrderBindingFields, secret: strin
   return `${payload}~${mac}`;
 }
 
+export async function derivePaypalRefs(orderId: string): Promise<{ bookingRef: string; depositRef: string }> {
+  const clean = String(orderId || '').trim();
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`ovr-pp:${clean}`));
+  const hex = toHex(digest).slice(0, 16).toUpperCase();
+  return {
+    bookingRef: `OVR-PP-${hex}`,
+    depositRef: `OVR-DEP-PP-${hex}`
+  };
+}
+
 export async function verifyOrderBinding(
   customId: unknown,
   expected: OrderBindingFields,

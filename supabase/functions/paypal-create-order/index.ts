@@ -7,7 +7,8 @@
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
-import { signOrderBinding } from '../_shared/paypal-binding.ts';
+import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
+import { tryClaimOp } from '../_shared/op-journal.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -192,6 +193,10 @@ export async function handlePaypalCreateOrder(
 
   const supabaseUrl = getEnv('SUPABASE_URL') || '';
   const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+  if (!supabaseUrl || !serviceRoleKey) {
+    safeLog('error', { op: 'paypal_create_init', status: 503, code: 'db_not_configured' });
+    return jsonResponse(safeErrorPayload('db_not_configured', 'Checkout is temporarily unavailable. Please try again shortly.'), 503, origin);
+  }
   const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
   const paypalClientId = getEnv('PAYPAL_CLIENT_ID') || '';
   const paypalClientSecret = getEnv('PAYPAL_CLIENT_SECRET') || '';
@@ -289,10 +294,12 @@ export async function handlePaypalCreateOrder(
   // Reward points redemption (server-verified)
   let pointsRedeemed = 0;
   let pointsDiscountCents = 0;
+  let verifiedOgUserId: string | null = null;
   const wantsRedeemPoints = Boolean(body.redeemPoints || body.redeem_points);
   if (wantsRedeemPoints && checkoutMode !== 'security_deposit_only' && supabaseUrl && serviceRoleKey) {
     const ogUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
     if (ogUser) {
+      verifiedOgUserId = ogUser.id;
       const loyRes = await fetchImpl(
         `${supabaseUrl}/rest/v1/ovr_loyalty_accounts?oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}&select=points_balance&limit=1`,
         { headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, Accept: 'application/json' } }
@@ -424,10 +431,181 @@ export async function handlePaypalCreateOrder(
   const orderId = orderData?.id ? String(orderData.id) : '';
   if (!orderId) return jsonResponse({ error: 'PayPal did not return an order ID.' }, 502, origin);
 
+  // Derive deterministic booking/deposit references from the FULL PayPal order ID (ignore client refs).
+  const { bookingRef, depositRef } = await derivePaypalRefs(orderId);
+  const nowIso = now.toISOString();
+  const dbStripeMode = paypalMode === 'live' ? 'live' : 'test';
+  const dbHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json'
+  };
+  const channelSourceRaw = String(body.channelSource || (checkoutMode === 'security_deposit_only' ? 'lodgify' : 'direct')).trim().toLowerCase();
+  const channelSource = ['direct', 'airbnb', 'vrbo', 'booking_com', 'lodgify'].includes(channelSourceRaw) ? channelSourceRaw : 'direct';
+
+  // Validate DB invariants before persisting pending rows (Finding 2).
+  if (checkoutMode !== 'security_deposit_only') {
+    if (
+      !Number.isInteger(nightlyRateCents) || nightlyRateCents <= 0 ||
+      !Number.isInteger(lodgingSubtotalCents) || lodgingSubtotalCents <= 0 ||
+      !Number.isInteger(totalCents) || totalCents <= 0 ||
+      !Number.isInteger(nights) || nights < 1 || nights > 90 ||
+      !Number.isInteger(guests) || guests < 1 || guests > 6 ||
+      !arrival || !departure || departure <= arrival
+    ) {
+      safeLog('error', { op: 'paypal_pre_persist_validate', status: 400, code: 'invalid_booking_breakdown', id: orderId });
+      return jsonResponse(safeErrorPayload('invalid_booking_breakdown', PRICE_UNAVAILABLE_MESSAGE), 400, origin);
+    }
+  } else if (!Number.isInteger(depositAmountCents) || depositAmountCents <= 0) {
+    return jsonResponse(safeErrorPayload('invalid_deposit_amount', PRICE_UNAVAILABLE_MESSAGE), 400, origin);
+  }
+
+  // Persist authoritative breakdown in op:paypal:<orderId> (Finding 13: lossless recovery without repricing).
+  const opClaim = await tryClaimOp(
+    { supabaseUrl, dbHeaders, fetchImpl },
+    {
+      key: `op:paypal:${orderId}`,
+      state: 'op_paypal:pending',
+      paymentIntentId: `paypal-order:${orderId}`,
+      chargeId: verifiedOgUserId ? `ogid:${verifiedOgUserId}` : null,
+      nowIso,
+      summary: {
+        provider: 'paypal',
+        order_id: orderId,
+        booking_ref: checkoutMode === 'security_deposit_only' ? null : bookingRef,
+        deposit_ref: depositAmountCents > 0 ? depositRef : null,
+        checkout_mode: checkoutMode,
+        property_id: propertyId,
+        arrival: arrival || null,
+        departure: departure || null,
+        nights,
+        guests: checkoutMode === 'security_deposit_only' ? 0 : guests,
+        channel_source: channelSource,
+        lodgify_reservation_id: lodgifyReservationId || null,
+        currency: 'USD',
+        nightly_rate_cents: checkoutMode === 'security_deposit_only' ? 0 : nightlyRateCents,
+        lodging_subtotal_cents: checkoutMode === 'security_deposit_only' ? 0 : lodgingSubtotalCents,
+        cleaning_fee_cents: 0,
+        estimated_tax_cents: checkoutMode === 'security_deposit_only' ? 0 : taxCents,
+        deposit_amount_cents: depositAmountCents,
+        total_cents: totalCents,
+        points_redeemed: pointsRedeemed,
+        points_discount_cents: pointsDiscountCents,
+        oilgate_user_id: verifiedOgUserId
+      }
+    }
+  );
+  if (opClaim.error) {
+    safeLog('error', { op: 'paypal_persist_op', status: opClaim.status, code: 'db_unavailable', id: orderId });
+    return jsonResponse(safeErrorPayload('order_persist_failed', 'Unable to initialize your order. No payment was taken.'), 503, origin);
+  }
+
+  let createdBookingId: string | null = null;
+  if (checkoutMode !== 'security_deposit_only') {
+    const depAutoRefundAt = depositAmountCents > 0
+      ? new Date(Date.parse(`${departure}T16:00:00Z`) + 48 * 3600000).toISOString()
+      : null;
+    const bRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?on_conflict=paypal_order_id`, {
+      method: 'POST',
+      headers: { ...dbHeaders, Prefer: 'return=representation,resolution=ignore-duplicates' },
+      body: JSON.stringify({
+        booking_ref: bookingRef,
+        oilgate_user_id: verifiedOgUserId,
+        property_id: propertyId,
+        unit_name: propMap.name,
+        channel_source: channelSource,
+        lodgify_reservation_id: lodgifyReservationId || null,
+        checkout_mode: checkoutMode,
+        arrival,
+        departure,
+        check_in: arrival,
+        check_out: departure,
+        nights,
+        guests,
+        guest_name: 'Pending Guest Details',
+        guest_email: 'pending@example.invalid',
+        nightly_rate_cents: nightlyRateCents,
+        lodging_subtotal_cents: lodgingSubtotalCents,
+        cleaning_fee_cents: 0,
+        estimated_tax_cents: taxCents,
+        points_redeemed: pointsRedeemed,
+        points_discount_cents: pointsDiscountCents,
+        deposit_amount_cents: depositAmountCents,
+        deposit_cents: depositAmountCents,
+        deposit_status: depositAmountCents > 0 ? 'pending' : 'none',
+        auto_refund_at: depAutoRefundAt,
+        total_cents: totalCents,
+        currency: 'usd',
+        stripe_mode: dbStripeMode,
+        payment_status: 'pending_payment',
+        payment_method_type: 'paypal',
+        paypal_order_id: orderId,
+        agreed_terms_at: nowIso,
+        updated_at: nowIso
+      })
+    }).catch(() => null);
+    if (!bRes || !bRes.ok) {
+      safeLog('error', { op: 'paypal_persist_pending_booking', status: bRes?.status || 503, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
+    }
+    const bRows = (await bRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    if (Array.isArray(bRows) && bRows[0]?.id) {
+      createdBookingId = String(bRows[0].id);
+    } else {
+      const checkB = await fetchImpl(
+        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,total_cents&limit=1`,
+        { headers: dbHeaders }
+      ).catch(() => null);
+      const existingB = checkB?.ok ? ((await checkB.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+      if (!existingB[0]?.id || Number(existingB[0].total_cents) !== totalCents) {
+        return jsonResponse(safeErrorPayload('booking_persist_failed', 'Unable to initialize your reservation. No payment was taken.'), 503, origin);
+      }
+      createdBookingId = String(existingB[0].id);
+    }
+  }
+
+  if (depositAmountCents > 0) {
+    const depAutoRefundAt = new Date(Date.parse(`${departure}T16:00:00Z`) + 48 * 3600000).toISOString();
+    const dRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?on_conflict=deposit_payment_intent_id`, {
+      method: 'POST',
+      headers: { ...dbHeaders, Prefer: 'return=representation,resolution=ignore-duplicates' },
+      body: JSON.stringify({
+        deposit_ref: depositRef,
+        booking_id: createdBookingId,
+        booking_ref: checkoutMode === 'security_deposit_only' ? null : bookingRef,
+        property_id: propertyId,
+        channel_source: channelSource,
+        lodgify_reservation_id: lodgifyReservationId || null,
+        arrival: arrival || null,
+        departure: departure || null,
+        checkin_date: arrival || null,
+        checkout_date: departure || null,
+        auto_refund_at: depAutoRefundAt,
+        claim_hold: false,
+        guest_name: 'Pending Guest Details',
+        guest_email: 'pending@example.invalid',
+        deposit_amount_cents: depositAmountCents,
+        refunded_amount_cents: 0,
+        currency: 'usd',
+        capture_method: 'automatic',
+        stripe_mode: dbStripeMode,
+        deposit_status: 'pending',
+        deposit_payment_intent_id: `paypal-order:${orderId}`,
+        updated_at: nowIso
+      })
+    }).catch(() => null);
+    if (!dRes || !dRes.ok) {
+      safeLog('error', { op: 'paypal_persist_pending_deposit', status: dRes?.status || 503, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('deposit_persist_failed', 'Unable to initialize your deposit. No payment was taken.'), 503, origin);
+    }
+  }
+
   return jsonResponse(
     {
       ok: true,
       orderId,
+      bookingRef: checkoutMode === 'security_deposit_only' ? null : bookingRef,
+      depositRef: depositAmountCents > 0 ? depositRef : null,
       status: String(orderData?.status || 'CREATED'),
       mode: paypalMode,
       quote: authoritativeQuote

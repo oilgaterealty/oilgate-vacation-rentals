@@ -1937,6 +1937,18 @@ export async function mountUniversalCheckout({
               })
             });
             captureData = await captureRes.json().catch(() => null);
+            if (captureRes.status === 202 || captureData?.pending || captureData?.status === 'processing') {
+              returnStatusEl.hidden = false;
+              returnStatusEl.className = 'up-status-banner is-info';
+              returnStatusEl.textContent = captureData?.message || 'We are confirming your payment with PayPal. Please do not pay again.';
+              msgEl.className = 'up-form-msg is-info';
+              msgEl.textContent = 'We are confirming your payment with PayPal. Please do not pay again.';
+              const ppSlot = root.querySelector('#up-paypal-btn-slot');
+              const vmSlot = root.querySelector('#up-venmo-btn-slot');
+              if (ppSlot) ppSlot.hidden = true;
+              if (vmSlot) vmSlot.hidden = true;
+              return;
+            }
             if (!captureRes.ok || captureData?.ok === false) {
               captureErrMsg = captureData?.error || `Payment verification failed (HTTP ${captureRes.status}). Please try again.`;
             } else {
