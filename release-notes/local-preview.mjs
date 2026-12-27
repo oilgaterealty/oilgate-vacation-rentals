@@ -1,6 +1,10 @@
 // Local preview server (zero packages, zero network, zero card form, zero real guest details).
-// Usage: node release-notes/local-preview.mjs
-// Optional env: PORT=4173
+// Usage:
+//   node release-notes/local-preview.mjs [--site <dir>] [--port <port>]
+// Examples:
+//   node release-notes/local-preview.mjs --site . --port 4173
+//   node release-notes/local-preview.mjs --site C:\Users\vtae4\Oilgate-Builds\oilgate-vacation-rentals --port 4174
+// Optional env: SITE_DIR, PORT
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -8,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleStayQuote } from '../supabase/functions/stay-quote/index.ts';
 import {
+  CANONICAL_18_STAYS,
   ROOM_TYPE_BY_PROPERTY,
   buildAllStaysMap,
   buildLodgifyQuotePayload,
@@ -15,9 +20,37 @@ import {
   stayKey
 } from '../tests/fixtures/lodgify-quotes.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PORT = Number(process.env.PORT || 4173);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function parseArgs(argv) {
+  let siteArg = process.env.SITE_DIR || '';
+  let portArg = process.env.PORT || '';
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--site' && argv[i + 1]) {
+      siteArg = argv[++i];
+    } else if (a.startsWith('--site=')) {
+      siteArg = a.slice('--site='.length);
+    } else if (a === '--port' && argv[i + 1]) {
+      portArg = argv[++i];
+    } else if (a.startsWith('--port=')) {
+      portArg = a.slice('--port='.length);
+    } else if (!a.startsWith('-') && !siteArg) {
+      siteArg = a;
+    }
+  }
+  const siteDir = path.resolve(siteArg || REPO_ROOT);
+  const port = Number(portArg || 4173);
+  return { siteDir, port };
+}
+
+const { siteDir: SITE_ROOT, port: PORT } = parseArgs(process.argv.slice(2));
 const HOST = '127.0.0.1';
+
+if (!fs.existsSync(SITE_ROOT) || !fs.statSync(SITE_ROOT).isDirectory()) {
+  console.error(`Site folder not found: ${SITE_ROOT}`);
+  process.exit(1);
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -37,6 +70,14 @@ const MIME = {
 };
 
 const staysMap = buildAllStaysMap();
+
+// Explicitly expose the 12 saved preview quotes (2027-02-01 & 2027-06-11 x 3 homes x 3 & 7 nights)
+const SAVED_12_QUOTES = CANONICAL_18_STAYS.filter(
+  (s) => (s.arrival === '2027-02-01' || s.arrival === '2027-06-11') && (s.nights === 3 || s.nights === 7)
+);
+const saved12ByStay = new Map(
+  SAVED_12_QUOTES.map((s) => [`${s.propertyId}|${s.arrival}|${s.departure}`, s])
+);
 
 function buildSyntheticFixtureStay(propertyId, arrival, departure, guests) {
   const startMs = Date.parse(`${arrival}T00:00:00Z`);
@@ -79,10 +120,10 @@ const fakeFetchImpl = async (url) => {
     const guests = Number(u.searchParams.get('roomTypes[0].People') || 2);
     const stay = staysMap.get(stayKey(propertyId, arrival, departure, guests))
       || staysMap.get(stayKey(propertyId, arrival, departure, 2))
+      || saved12ByStay.get(`${propertyId}|${arrival}|${departure}`)
       || buildSyntheticFixtureStay(propertyId, arrival, departure, guests);
     if (!stay) return createJsonResponse([], 200);
-    const normalized = { ...stay, guests };
-    return createJsonResponse(buildLodgifyQuotePayload(normalized));
+    return createJsonResponse(buildLodgifyQuotePayload({ ...stay, guests }));
   }
   return createJsonResponse({ error: 'External requests disabled in local preview.' }, 503);
 };
@@ -103,14 +144,14 @@ function sendJson(res, status, obj) {
 
 function safeResolve(urlPathname) {
   const decoded = decodeURIComponent(urlPathname);
-  let target = path.join(ROOT, decoded === '/' ? 'index.html' : decoded);
+  let target = path.join(SITE_ROOT, decoded === '/' ? 'index.html' : decoded);
   if (target.endsWith(path.sep)) target = path.join(target, 'index.html');
   if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
     target = path.join(target, 'index.html');
   }
-  const normalizedRoot = path.resolve(ROOT) + path.sep;
+  const normalizedRoot = path.resolve(SITE_ROOT) + path.sep;
   const normalizedTarget = path.resolve(target);
-  if (normalizedTarget !== path.resolve(ROOT) && !normalizedTarget.startsWith(normalizedRoot)) {
+  if (normalizedTarget !== path.resolve(SITE_ROOT) && !normalizedTarget.startsWith(normalizedRoot)) {
     return null;
   }
   return normalizedTarget;
@@ -121,9 +162,10 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     const p = reqUrl.pathname;
 
-    // Intercept payments-config.json so NO real keys, NO card form, and NO external SDKs load
+    // Intercept payments-config.json so NO real keys, NO card form, and NO payment SDK scripts load
     if (p === '/payments/payments-config.json') {
-      const raw = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
+      const cfgPath = path.join(SITE_ROOT, 'payments/payments-config.json');
+      const raw = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : {};
       const origin = `http://${HOST}:${PORT}`;
       const previewCfg = {
         ...raw,
@@ -136,7 +178,7 @@ const server = http.createServer(async (req, res) => {
         diditSessionEndpoint: `${origin}/api/didit-create-session`,
         returnUrl: `${origin}/direct/checkout.html`,
         securityDeposit: {
-          ...raw.securityDeposit,
+          ...(raw.securityDeposit || {}),
           policyTiersEndpoint: ''
         },
         paypalVenmo: {
@@ -146,6 +188,15 @@ const server = http.createServer(async (req, res) => {
         }
       };
       return sendJson(res, 200, previewCfg);
+    }
+
+    // Read-only list of saved preview quotes (2027-02-01 & 2027-06-11 across all 3 homes for 3 & 7 nights)
+    if (p === '/api/saved-quotes') {
+      return sendJson(res, 200, {
+        ok: true,
+        guestPlaceholder: { name: 'Preview Guest', email: 'preview@example.invalid', phone: '330-555-0199' },
+        quotes: SAVED_12_QUOTES
+      });
     }
 
     // Real stay-quote logic backed by saved fake Lodgify responses
@@ -174,6 +225,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         preview: true,
+        guestPlaceholder: { name: 'Preview Guest', email: 'preview@example.invalid' },
         message: 'Fake preview endpoint — no payment or booking created.'
       });
     }
@@ -206,6 +258,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Oilgate local preview listening on http://${HOST}:${PORT}`);
-  console.log(`Checkout preview: http://${HOST}:${PORT}/direct/checkout.html?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2`);
-  console.log(`Mode: TEST PREVIEW ONLY (no card form, no external payment SDKs, fake quotes)`);
+  console.log(`Site folder (read-only): ${SITE_ROOT}`);
+  console.log(`Mode: TEST PREVIEW ONLY (no card form, no payment scripts, made-up guest only)`);
+  console.log(`Saved quotes (12): http://${HOST}:${PORT}/api/saved-quotes`);
+  for (const s of SAVED_12_QUOTES) {
+    console.log(`  http://${HOST}:${PORT}/direct/checkout.html?stay=${s.propertyId}&checkin=${s.arrival}&checkout=${s.departure}&guests=2`);
+  }
 });
