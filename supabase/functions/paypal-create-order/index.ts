@@ -9,7 +9,7 @@ import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPric
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
-import { isStaleOp, listOpsByChargeId, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { findOpenAttemptPointsReservations } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -522,6 +522,9 @@ export async function handlePaypalCreateOrder(
         if (getRes.ok) {
           const existingOrder = await getRes.json().catch(() => null);
           const existingStatus = String(existingOrder?.status || '').toUpperCase();
+          const journal = await readOp(sbCtxPre, `op:paypal:${savedOrderId}`);
+          if (!journal.ok) return jsonResponse({ error: 'Unable to check PayPal. Please try again.' }, 503, origin);
+          const closed = ['op_paypal:watch', 'op_paypal:returned', 'op_paypal:closed'].includes(journal.row?.event_type || '');
           const exPu = existingOrder?.purchase_units?.[0];
           const exCurr = String(exPu?.amount?.currency_code || '').toUpperCase();
           const exVal = Number(exPu?.amount?.value);
@@ -538,7 +541,7 @@ export async function handlePaypalCreateOrder(
             );
           }
           if (
-            (existingStatus === 'CREATED' || existingStatus === 'APPROVED') &&
+            !closed && (existingStatus === 'CREATED' || existingStatus === 'APPROVED') &&
             exCurr === 'USD' &&
             Number.isInteger(exAmtCents) &&
             exAmtCents === totalCents

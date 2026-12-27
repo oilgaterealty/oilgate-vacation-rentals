@@ -44,7 +44,7 @@ test('Finding 22a: stage-site.mjs --dry-run excludes all .md, dotfiles, tests, s
   });
   assert.match(dryOut, /DRY RUN ONLY/);
   assert.match(dryOut, /Staged public files:/);
-  assert.match(dryOut, /Checkout asset version: 20261227r7/);
+  assert.match(dryOut, /Checkout asset version: 20261227r8/);
   assert.match(dryOut, /Functions changed \(7\)/);
   assert.match(dryOut, /ovr-auto-refund-deposits\.yml/);
 });
@@ -69,7 +69,7 @@ test('Finding 22b: RELEASE.md and UNDO.md document safe order, all 7 functions, 
   assert.match(rel, /stage-site\.mjs/);
   for (const doc of [rel, undo]) {
     assert.match(doc, /refund\.failed/);
-    assert.match(doc, /20261227r7/);
+    assert.match(doc, /20261227r8/);
     assert.match(doc, /ovr-auto-refund-deposits\.yml/);
   }
   assert.ok(!/sk_live_|sk_test_|whsec_/.test(rel), 'RELEASE.md must never contain secret values');

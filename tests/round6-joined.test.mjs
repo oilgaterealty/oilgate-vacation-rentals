@@ -141,8 +141,11 @@ test('R7-A4 preflight errors and definite refusals are distinct from uncertain c
     assert.equal(data.restart, issue === 'INSTRUMENT_DECLINED');
   }
   for (const status of [401, 408, 409, 429, 500]) {
-    h.paypal.nextCaptureStatus = status;
-    assert.equal((await capture()).status, 202);
+    // Independent initial attempts. Retrying an uncertain order now reconciles it.
+    const fresh = createJoinedHarness();
+    const attempt = await r7Paypal(fresh);
+    fresh.paypal.nextCaptureStatus = status;
+    assert.equal((await attempt.capture()).status, 202);
   }
 });
 
@@ -272,10 +275,9 @@ test('R7-B10 change request ID only after definite PayPal decline', async () => 
   assert.equal((await capture()).status, 422);
   h.paypal.nextCaptureStatus = 500;
   assert.equal((await capture()).status, 202);
-  assert.equal((await capture()).status, 200);
-  assert.equal(ids.length, 3);
+  assert.equal((await (await capture()).json()).code, 'paypal_order_closed');
+  assert.equal(ids.length, 2, 'uncertain capture is read back, never POSTed again');
   assert.notEqual(ids[0], ids[1]);
-  assert.equal(ids[1], ids[2]);
 });
 
 test('R7-B11 paid deposit links stop before creating a card intent or PayPal order', async () => {
@@ -487,6 +489,86 @@ for (const propertyId of ['603326', '603323', '728474']) {
     assert.equal(h.lodgify.bookingsCreated, 0);
   });
 }
+
+test('R8-1 PayPal outage retry races card, never re-captures, refunds a late settlement once', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness();
+  const { capture, orderId } = await r7Paypal(h);
+  const order = h.paypal.orders.get(orderId);
+  const transport = h.fetchImpl;
+  let posts = 0, refunds = 0;
+  h.fetchImpl = async (url, init) => {
+    if (url.endsWith('/capture')) { posts++; throw new Error('timeout'); }
+    if (url.endsWith('/refund')) {
+      refunds++;
+      assert.ok(new Headers(init.headers).get('PayPal-Request-Id'));
+      return Response.json({ id: 'refund-late', status: 'COMPLETED' });
+    }
+    return transport(url, init);
+  };
+  assert.equal((await capture()).status, 202);
+  const card = () => r7Post(create, h, r7Cart());
+  h.paypal.nextGetStatus = 503;
+  assert.equal((await card()).status, 409);
+  order.purchase_units[0].payments.captures = [{ status: 'PENDING' }];
+  assert.equal((await card()).status, 409);
+  order.purchase_units[0].payments.captures = [];
+  await Promise.all([capture(), card()]);
+  assert.equal((await card()).status, 200);
+  assert.equal((await (await capture()).json()).code, 'paypal_order_closed');
+  assert.equal(posts, 1);
+  assert.equal(h.stripe.pis.size, 1);
+  order.status = 'COMPLETED';
+  order.purchase_units[0].payments.captures.push({ id: 'late', status: 'COMPLETED', amount: order.purchase_units[0].amount });
+  assert.notEqual((await capture()).status, 200);
+  for (let i = 0; i < 2; i++) { h.advanceMs(3600000); await r7Sweep(h); }
+  assert.equal(refunds, 1);
+  assert.equal(h.lodgify.bookingsCreated, 0);
+});
+
+test('R8-1 card retry recovers a completed PayPal capture instead of charging again', async () => {
+  const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const h = createJoinedHarness();
+  const { capture } = await r7Paypal(h);
+  const transport = h.fetchImpl;
+  h.fetchImpl = async (url, init) => {
+    const res = await transport(url, init);
+    if (url.endsWith('/capture')) throw new Error('reply lost');
+    return res;
+  };
+  assert.equal((await capture()).status, 202);
+  assert.equal((await r7Post(create, h, r7Cart())).status, 409);
+  assert.equal(h.stripe.pis.size, 0);
+  assert.equal(h.db.tables.ovr_bookings[0].payment_status, 'paid');
+  assert.equal(h.lodgify.bookingsCreated, 1);
+});
+
+test('R8-1 lost late-refund reply is never submitted twice', async () => {
+  const h = createJoinedHarness();
+  const { capture, orderId } = await r7Paypal(h);
+  h.paypal.nextCaptureStatus = 503;
+  assert.equal((await capture()).status, 202);
+  assert.equal((await (await capture()).json()).code, 'paypal_order_closed');
+  const order = h.paypal.orders.get(orderId);
+  order.status = 'COMPLETED';
+  const unit = order.purchase_units[0];
+  unit.payments.captures.push({ id: 'uncertain', status: 'COMPLETED', amount: unit.amount });
+  const transport = h.fetchImpl;
+  let attempts = 0;
+  h.fetchImpl = (url, init) => {
+    if (url.endsWith('/refund')) { attempts++; return Promise.reject(new Error('reply lost')); }
+    return transport(url, init);
+  };
+  const { handleAutoRefundDeposits } = await import('../supabase/functions/auto-refund-deposits/index.ts');
+  for (let i = 0; i < 2; i++) {
+    h.advanceMs(86400000);
+    const result = await r7Post(handleAutoRefundDeposits, h, {}, { Authorization: 'Bearer ' + CRON_SECRET });
+    assert.equal(result.status, 409);
+    assert.match(await result.text(), /paypal_late_(capture_unresolved|refund_unconfirmed)/);
+  }
+  assert.equal(attempts, 1);
+  assert.equal(h.lodgify.bookingsCreated, 0);
+});
 
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;

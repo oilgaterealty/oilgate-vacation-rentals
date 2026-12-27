@@ -23,7 +23,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r7';
+} from './payments-core.js?v=20261227r8';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -2253,6 +2253,13 @@ export async function mountUniversalCheckout({
                 body: captureBody
               });
               captureData = await captureRes.json().catch(() => null);
+              if (captureRes.status === 409 && captureData?.code === 'paypal_order_closed') {
+                if (methodGrid) methodGrid.hidden = false;
+                selectPaymentMethod('card');
+                scheduleStripeRefresh(0);
+                captureErrMsg = captureData.error;
+                break;
+              }
               if (
                 captureRes.status === 422 &&
                 (captureData?.code === 'instrument_declined' || captureData?.restart === true)

@@ -2736,10 +2736,10 @@ test('Finding 20: [hidden] overrides .up-breakdown flex rule and asset versions 
   assert.match(css, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'universal-payments.css must enforce [hidden]');
   assert.match(depCss, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'deposit.css must enforce [hidden]');
 
-  assert.match(checkoutHtml, /universal-payments\.css\?v=20261227r7/);
-  assert.match(checkoutHtml, /universal-payments\.js\?v=20261227r7/);
-  assert.match(upJs, /payments-core\.js\?v=20261227r7/);
-  assert.match(depHtml, /deposit\.css\?v=20261227r7/);
+  assert.match(checkoutHtml, /universal-payments\.css\?v=20261227r8/);
+  assert.match(checkoutHtml, /universal-payments\.js\?v=20261227r8/);
+  assert.match(upJs, /payments-core\.js\?v=20261227r8/);
+  assert.match(depHtml, /deposit\.css\?v=20261227r8/);
 });
 
 test('Finding 21: formatStayNightsLabel shows rate x nights ONLY when exact, else plain N nights', async () => {

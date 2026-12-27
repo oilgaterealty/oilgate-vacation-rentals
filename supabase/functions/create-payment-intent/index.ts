@@ -1,3 +1,4 @@
+import { handlePaypalCaptureOrder } from '../_shared/paypal-capture.ts';
 import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
@@ -513,7 +514,20 @@ export async function handleCreatePaymentIntent(
         const oid = String(sum.order_id);
         const ppOp = await readOp(sbLocal, `op:paypal:${oid}`);
         if (!ppOp.ok) return { ok: false, blocked: false, status: 503 };
-        if (ppOp.row && ['op_paypal:paid', 'op_paypal:processing'].includes(String(ppOp.row.event_type || ''))) {
+        if (ppOp.row?.event_type === 'op_paypal:processing' || ppOp.row?.event_type === 'op_paypal:finalizing') {
+          // Reuse the signed recovery and booking path. This internal call cannot initiate capture.
+          const s = ppOp.row.payload_summary || {};
+          const result = await handlePaypalCaptureOrder(new Request(req.url, {
+            method: 'POST', body: JSON.stringify({
+              orderId: oid, propertyId: s.property_id, mode: s.checkout_mode, guests: s.guests,
+              arrival: s.arrival, departure: s.departure, lodgifyReservationId: s.lodgify_reservation_id,
+              channelSource: s.channel_source, fundingSource: s.funding_source
+            })
+          }), { fetchImpl, env: getEnv, now: () => now, recoveryOnly: true }).catch(() => null);
+          if (result?.status !== 409 || (await result.json().catch(() => null))?.code !== 'paypal_order_closed') {
+            return { ok: true, blocked: true, status: 409 };
+          }
+        } else if (ppOp.row?.event_type === 'op_paypal:paid') {
           return { ok: true, blocked: true, status: 409 };
         }
         const bkRes = await fetchImpl(

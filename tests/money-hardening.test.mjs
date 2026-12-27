@@ -49,7 +49,7 @@ test('stripe-webhook asserts DB ok, hydrates ovr_security_deposits, uses /2000 r
 });
 
 test('paypal-capture-order checks availability before capture and creates deposit row', () => {
-  const src = read('supabase/functions/paypal-capture-order/index.ts');
+  const src = read('supabase/functions/_shared/paypal-capture.ts');
   assert.match(src, /checkLodgifyAvailability/);
   assert.match(src, /amount_mismatch/);
   assert.match(src, /ovr_security_deposits/);

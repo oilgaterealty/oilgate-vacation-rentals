@@ -1136,7 +1136,11 @@ test('Item 1: PayPal onApprove hides all pay methods on 5xx/network error and re
     fetchImpl: async (url) => {
       const u = String(url);
       if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
-      if (u.includes('paypal-capture-order')) { stuckCalls += 1; return new Response('err', { status: 502 }); }
+      if (u.includes('paypal-capture-order')) {
+        stuckCalls += 1;
+        if (stuckCalls === 6) return Response.json({ code: 'paypal_order_closed', error: 'PayPal order closed.' }, { status: 409 });
+        return new Response('err', { status: 502 });
+      }
       return new Response('{}', { status: 200 });
     }
   });
@@ -1152,6 +1156,10 @@ test('Item 1: PayPal onApprove hides all pay methods on 5xx/network error and re
     assert.equal(envStuck.bySelector.get('[data-up-method-grid]').hidden, true);
     assert.match(envStuck.bySelector.get('[data-up-return-status]').textContent, /do not pay again/i);
     assert.equal(envStuck.bySelector.get('[data-up-msg]').textContent.toLowerCase().includes('choose another payment method'), false);
+    await stuckCb.onApprove({ orderID: 'PP-RECONCILED', paymentSource: 'paypal' }, {});
+    assert.equal(stuckCalls, 6);
+    assert.equal(envStuck.bySelector.get('[data-up-method-grid]').hidden, false);
+    await new Promise(resolve => setTimeout(resolve, 20));
   } finally {
     envStuck.restore();
   }

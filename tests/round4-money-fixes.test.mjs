@@ -1488,7 +1488,7 @@ test('Item 5c: checkout attempt op transitions to failed on early error, retries
 test('Item 5d: auto-refund-deposits & refund-security-deposit verify representation=1 row on final deposit PATCH; paypal-capture-order passes deterministic nowMs', async () => {
   const autoSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/auto-refund-deposits/index.ts'), 'utf8');
   const rsdSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/refund-security-deposit/index.ts'), 'utf8');
-  const ppSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/paypal-capture-order/index.ts'), 'utf8');
+  const ppSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/_shared/paypal-capture.ts'), 'utf8');
   assert.match(autoSrc, /assertPatchMatchedOne/);
   assert.match(rsdSrc, /assertPatchMatchedOne/);
   assert.match(ppSrc, /nowMs:\s*now\.getTime\(\)/);
