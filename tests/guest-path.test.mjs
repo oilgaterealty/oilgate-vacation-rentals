@@ -2645,6 +2645,9 @@ function createModalRuntime() {
     if (sel === '[data-close-modal]') return closeAllBtn;
     return null;
   };
+  const allPhotosControls = [closeAllBtn, tileBtn1, tileBtn2];
+  allPhotosModal.querySelectorAll = () => allPhotosControls;
+  allPhotosModal.contains = (el) => el === allPhotosModal || allPhotosControls.includes(el) || el === modalGrid;
 
   const lbImg = makeEl({ id: 'lb-img' });
   const lbCap = makeEl({ id: 'lb-cap' });
@@ -2663,6 +2666,9 @@ function createModalRuntime() {
     if (sel === '[data-lb-close]') return lbClose;
     return null;
   };
+  const lightboxControls = [lbClose, lbPrev, lbNext];
+  lightboxModal.querySelectorAll = () => lightboxControls;
+  lightboxModal.contains = (el) => el === lightboxModal || lightboxControls.includes(el) || [lbImg, lbCap, lbCount].includes(el);
 
   const docListeners = new Map();
   const document = {
@@ -2734,9 +2740,21 @@ function createModalRuntime() {
     modalGrid,
     tileBtn1,
     tileBtn2,
+    lbPrev,
+    lbNext,
     lbClose,
     lbCount,
-    pressKey: (key) => document.dispatchEvent({ type: 'keydown', key, preventDefault() {} }),
+    pressKey: (key, { shiftKey = false } = {}) => {
+      const event = {
+        type: 'keydown',
+        key,
+        shiftKey,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      document.dispatchEvent(event);
+      return event;
+    },
     clickTile: (tile) => document.dispatchEvent({ type: 'click', target: tile, preventDefault() {} }),
   };
 }
@@ -2831,6 +2849,87 @@ test('10. #all-photos-modal and #lightbox-modal manage focus, backdrop close, Es
   assert.doesNotThrow(() => rt.pressKey('Escape'), 'Closing #all-photos-modal with detached trigger must not throw');
   assert.equal(rt.allPhotosModal.hidden, true);
 });
+test('10b. #all-photos-modal and #lightbox-modal trap Tab/Shift+Tab focus, recover outside focus, and respect stacked precedence', () => {
+  const rt = createModalRuntime();
+
+  // Open #all-photos-modal -> focus starts on [data-close-modal] (first focusable)
+  rt.openBtn.click();
+  assert.equal(rt.document.activeElement, rt.closeAllBtn);
+
+  // Shift+Tab from first control wraps to last control
+  let ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab on first #all-photos-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.tileBtn2, 'Shift+Tab on first control must wrap to last tile button');
+
+  // Tab from last control wraps to first control
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab on last #all-photos-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Tab on last control must wrap to close button');
+
+  // Interior Tab / Shift+Tab leaves browser focus movement untouched
+  rt.tileBtn1.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, false, 'Tab on interior #all-photos-modal control must not preventDefault');
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, false, 'Shift+Tab on interior #all-photos-modal control must not preventDefault');
+
+  // Out-of-modal focus recovery pulls focus back inside #all-photos-modal
+  rt.openBtn.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab with focus outside #all-photos-modal must preventDefault');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'Tab from outside modal must move focus to first control');
+
+  rt.openBtn.focus();
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab with focus outside #all-photos-modal must preventDefault');
+  assert.equal(rt.document.activeElement, rt.tileBtn2, 'Shift+Tab from outside modal must move focus to last control');
+
+  // Stacked #lightbox-modal over #all-photos-modal: lightbox takes precedence
+  rt.clickTile(rt.tileBtn1);
+  assert.equal(rt.lightboxModal.hidden, false);
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.activeElement, rt.lbClose);
+
+  ev = rt.pressKey('Tab', { shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, 'Shift+Tab on first #lightbox-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.lbNext, 'Shift+Tab on lbClose must wrap to lbNext');
+
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab on last #lightbox-modal control must preventDefault');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Tab on lbNext must wrap to lbClose');
+
+  rt.lbPrev.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, false, 'Tab on interior #lightbox-modal control must not preventDefault');
+
+  // Focus stranded in underlying gallery modal is pulled back into #lightbox-modal
+  rt.tileBtn2.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'Tab from underlying gallery must be pulled into #lightbox-modal');
+  assert.equal(rt.document.activeElement, rt.lbClose, 'Tab from outside lightbox must focus lbClose');
+
+  // Closing #lightbox-modal restores trapping to #all-photos-modal
+  rt.pressKey('Escape');
+  assert.equal(rt.lightboxModal.hidden, true);
+  assert.equal(rt.allPhotosModal.hidden, false);
+  assert.equal(rt.document.activeElement, rt.tileBtn1);
+
+  rt.tileBtn2.focus();
+  ev = rt.pressKey('Tab');
+  assert.equal(ev.defaultPrevented, true, 'After closing lightbox, Tab on last gallery control must wrap');
+  assert.equal(rt.document.activeElement, rt.closeAllBtn, 'After closing lightbox, Tab must wrap to gallery close button');
+
+  // Zero visible focusable controls must not throw or call preventDefault
+  rt.closeAllBtn.hidden = true;
+  rt.tileBtn1.hidden = true;
+  rt.tileBtn2.hidden = true;
+  assert.doesNotThrow(() => {
+    ev = rt.pressKey('Tab');
+    assert.equal(ev.defaultPrevented, false, 'Tab with zero visible focusables must not preventDefault');
+    ev = rt.pressKey('Tab', { shiftKey: true });
+    assert.equal(ev.defaultPrevented, false, 'Shift+Tab with zero visible focusables must not preventDefault');
+  });
+});
 test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and mobile contrast scrims inside @media (max-width: 768px)', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
 
@@ -2873,6 +2972,73 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
     'Mobile media query must set .promise-exception to 12px solid #ffffff'
   );
 
+});
+
+test('9b. v5.css .tour-cat-count uses #7a4900 and meets WCAG 2.1 AA 4.5:1 contrast on light card and page surfaces', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const countBlock = v5css.match(/\.tour-cat-count\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(countBlock.includes('color: #7a4900'), '.tour-cat-count must use color: #7a4900');
+  assert.equal(countBlock.includes('#b87400'), false, '.tour-cat-count must not use #b87400');
+
+  const fgHex = countBlock.match(/color:\s*(#[0-9a-fA-F]{6})\b/)?.[1];
+  assert.equal(fgHex?.toLowerCase(), '#7a4900', '.tour-cat-count must declare explicit #7a4900 hex color');
+
+  const hexToRgb = (hex) => {
+    const clean = hex.replace('#', '');
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  };
+  const blendOver = (fgRgb, alpha, bgRgb) =>
+    fgRgb.map((c, i) => alpha * c + (1 - alpha) * bgRgb[i]);
+  const relativeLuminance = (rgb) => {
+    const [r, g, b] = rgb.map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (rgbA, rgbB) => {
+    const l1 = relativeLuminance(rgbA);
+    const l2 = relativeLuminance(rgbB);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const fgRgb = hexToRgb(fgHex);
+  const glassTintRgb = hexToRgb('#fcfaf6');
+  const glassAlpha = 0.28;
+  const lightSurfaces = [
+    { name: 'glass card tint #fcfaf6', rgb: glassTintRgb },
+    { name: 'blended --stone-light #f7f4ee', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f7f4ee')) },
+    { name: 'blended .wave-band stop #f9f6f0', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f9f6f0')) },
+    { name: 'blended .wave-band stop #f3efe6', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f3efe6')) },
+    { name: 'blended .wave-band stop #edf2f7', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#edf2f7')) },
+  ];
+
+  for (const surface of lightSurfaces) {
+    const ratio = contrastRatio(fgRgb, surface.rgb);
+    assert.ok(
+      ratio >= 4.5,
+      `.tour-cat-count (${fgHex}) contrast against ${surface.name} was ${ratio.toFixed(2)}:1, expected >= 4.5:1`
+    );
+  }
+
+  const propertyPages = [
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+  ];
+  let totalTourCounts = 0;
+  for (const file of propertyPages) {
+    const html = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    const matches = html.match(/class="tour-cat-count"/g) || [];
+    assert.equal(matches.length, 9, `${file} must render 9 .tour-cat-count room headings`);
+    totalTourCounts += matches.length;
+  }
+  assert.equal(totalTourCounts, 27, 'All 3 property pages combined must render 27 .tour-cat-count labels');
 });
 
 test('10. Editable HTML pages use production og:image, canonical/noindex metadata, and valid VacationRental JSON-LD', () => {
