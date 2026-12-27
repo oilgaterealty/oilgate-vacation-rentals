@@ -23,7 +23,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r3';
+} from './payments-core.js?v=20261227r7';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;

@@ -1468,7 +1468,7 @@ test('Finding 3c: stale crashed op_lodgify:creating reconciles via lookup or par
     }
   });
   let lodgifyCreates = 0;
-  const res = await syncPaidBookingToLodgify(
+  const recover = (nowMs, unavailable) => syncPaidBookingToLodgify(
     SUPABASE_URL,
     { apikey: 'k', Authorization: 'Bearer k', 'Content-Type': 'application/json' },
     db.tables.ovr_bookings[0],
@@ -1478,7 +1478,7 @@ test('Finding 3c: stale crashed op_lodgify:creating reconciles via lookup or par
       const u = String(url);
       if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
       if (u.includes('/v1/reservation/booking') && (!init?.method || init.method === 'GET')) {
-        return new Response('unavailable', { status: 503 });
+        return unavailable ? new Response('unavailable', { status: 503 }) : Response.json([]);
       }
       if (u.includes('/v1/reservation/booking') && init?.method === 'POST') {
         lodgifyCreates += 1;
@@ -1486,8 +1486,13 @@ test('Finding 3c: stale crashed op_lodgify:creating reconciles via lookup or par
       }
       return new Response(JSON.stringify([]), { status: 200 });
     },
-    { nowMs: Date.parse('2026-12-27T06:00:00Z') }
+    { nowMs }
   );
+  const interim = await recover(Date.parse('2026-12-27T06:00:00Z'), true);
+  assert.equal(interim.retryable, true);
+  assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'pending');
+  assert.equal(lodgifyCreates, 0);
+  const res = await recover(Date.parse('2026-12-27T07:00:00Z'), false);
   assert.equal(lodgifyCreates, 0, 'stale crashed creating op MUST NEVER blindly re-POST');
   assert.equal(res.action, 'needs_review');
   assert.equal(db.tables.ovr_bookings[0].lodgify_sync_status, 'needs_review');
@@ -2731,10 +2736,10 @@ test('Finding 20: [hidden] overrides .up-breakdown flex rule and asset versions 
   assert.match(css, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'universal-payments.css must enforce [hidden]');
   assert.match(depCss, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'deposit.css must enforce [hidden]');
 
-  assert.match(checkoutHtml, /universal-payments\.css\?v=20261227r3/);
-  assert.match(checkoutHtml, /universal-payments\.js\?v=20261227r3/);
-  assert.match(upJs, /payments-core\.js\?v=20261227r3/);
-  assert.match(depHtml, /deposit\.css\?v=20261227r3/);
+  assert.match(checkoutHtml, /universal-payments\.css\?v=20261227r7/);
+  assert.match(checkoutHtml, /universal-payments\.js\?v=20261227r7/);
+  assert.match(upJs, /payments-core\.js\?v=20261227r7/);
+  assert.match(depHtml, /deposit\.css\?v=20261227r7/);
 });
 
 test('Finding 21: formatStayNightsLabel shows rate x nights ONLY when exact, else plain N nights', async () => {

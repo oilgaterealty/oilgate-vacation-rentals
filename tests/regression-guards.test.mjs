@@ -282,8 +282,8 @@ test('14. Live PayPal + Venmo enabled, Stripe-ineligible Cash App Pay hidden + S
   assert.equal(res.capabilities.wallets.cashAppPay, true, 'Stripe-approved Cash App Pay must be live');
 
   const checkoutHtml = fs.readFileSync(path.join(ROOT, 'direct/checkout.html'), 'utf8');
-  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261227r3'), 'checkout.html must cache-bust universal-payments.css');
-  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261227r3'), 'checkout.html must cache-bust universal-payments.js');
+  assert.ok(checkoutHtml.includes('universal-payments.css?v=20261227r7'), 'checkout.html must cache-bust universal-payments.css');
+  assert.ok(checkoutHtml.includes('universal-payments.js?v=20261227r7'), 'checkout.html must cache-bust universal-payments.js');
 
   const cpi = fs.readFileSync(path.join(ROOT, 'supabase/functions/create-payment-intent/index.ts'), 'utf8');
   assert.ok(cpi.includes('setup_future_usage') && cpi.includes('customer_sessions'), 'create-payment-intent must support Save Card & CustomerSession');
@@ -556,8 +556,9 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   assert.equal(upJs.includes('Cash App selected'), false, 'universal-payments.js must not show redundant Cash App subtext');
   assert.ok(upJs.includes("id: 'bank'"), 'universal-payments.js must render Bank / ACH selector button');
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'payments/payments-config.json'), 'utf8'));
-  assert.equal(cfg.wallets.usBankAccount, true, 'ACH Direct Debit (usBankAccount) must be enabled');
-  assert.equal(cfg.wallets.bankTransfer, true, 'Bank Transfers (bankTransfer) must be enabled');
+  assert.equal(cfg.wallets.usBankAccount, false, 'Delayed ACH must stay disabled for checkout');
+  assert.equal(cfg.wallets.bankTransfer, false, 'Delayed bank transfers must stay disabled for checkout');
+  assert.match(upJs, /if \(wallets\.usBankAccount \|\| wallets\.bankTransfer\) \{\s*\w+\.push\(\{\s*id: 'bank'/);
 });
 test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-only street addresses, dynamic deposit status & no Tier: Member', () => {
   const mig = fs.readFileSync(path.join(ROOT, 'supabase/migrations/20261218_ovr_redemption_referral_deposit.sql'), 'utf8');
