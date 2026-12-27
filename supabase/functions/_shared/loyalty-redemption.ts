@@ -181,8 +181,8 @@ export async function reservePoints(
     if (state === 'op_points:insufficient') {
       return { ok: false, code: 'insufficient_points', status: 409 };
     }
-    if (state === 'op_points:balance_failed' || (opts.allowFromReleased && state === 'op_points:released')) {
-      // Only take over balance_failed (or released on retry-succeeded payment) atomically via CAS.
+    if (state === 'op_points:balance_failed' || (opts.allowFromReleased !== false && state === 'op_points:released')) {
+      // Only take over balance_failed or released (post-decline / same-attempt retry) atomically via CAS (Item 6).
       const take = await transitionOp(sb, {
         key: opKey,
         fromStates: [state],
@@ -244,7 +244,35 @@ export async function reservePoints(
       });
       return { ok: false, code: 'ledger_insert_failed', status: 503, retryable: true };
     }
+    // Restore a previously forfeited ledger row (from a declined/released try) back to pending_checkout (Item 6).
+    const existingLedRows = ledRes.ok ? ((await ledRes.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+    if (!Array.isArray(existingLedRows) || existingLedRows.length === 0 || existingLedRows[0]?.status === 'forfeited') {
+      await sb.fetchImpl(
+        `${sb.supabaseUrl}/rest/v1/ovr_loyalty_ledger?id=eq.${encodeURIComponent(ledgerId)}&status=eq.forfeited`,
+        {
+          method: 'PATCH',
+          headers: sb.dbHeaders,
+          body: JSON.stringify({ status: 'pending_checkout', note: `Re-reserved for ${input.bookingRef}` })
+        }
+      ).catch(() => undefined);
+    }
   } catch {
+    await transitionOp(sb, {
+      key: opKey,
+      fromStates: ['op_points:reserving'],
+      toState: 'op_points:balance_failed',
+      summary: {
+        provider: input.provider,
+        booking_ref: input.bookingRef,
+        oilgate_user_id: input.oilgateUserId,
+        points_redeemed: pts,
+        points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
+        ledger_id: ledgerId,
+        balance_done: false,
+        ...(input.attemptId ? { claim_key: input.attemptId } : {})
+      },
+      nowIso
+    }).catch(() => undefined);
     return { ok: false, code: 'ledger_insert_exception', status: 503, retryable: true };
   }
 

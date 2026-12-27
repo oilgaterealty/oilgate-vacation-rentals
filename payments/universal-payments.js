@@ -410,14 +410,23 @@ export async function mountUniversalCheckout({
     writeCheckoutAttempt(next);
     return { attemptKey: next.attemptKey, previousPaymentIntentId: next.previousPaymentIntentId };
   };
-  const rememberCheckoutPaymentIntent = (cartSig, paymentIntentId) => {
+  const rememberCheckoutPaymentIntent = (cartSig, paymentIntentId, { previousCanceled = true } = {}) => {
     if (!paymentIntentId) return;
     const prev = readCheckoutAttempt() || { cartSig, attemptKey: '' };
     writeCheckoutAttempt({
       ...prev,
       cartSig,
       paymentIntentId: String(paymentIntentId),
-      previousPaymentIntentId: ''
+      // Item 6: keep previousPaymentIntentId until cancel is confirmed.
+      previousPaymentIntentId: previousCanceled ? '' : String(prev.previousPaymentIntentId || prev.paymentIntentId || '')
+    });
+  };
+  const stashPreviousPaymentIntent = (piId) => {
+    if (!piId) return;
+    const prev = readCheckoutAttempt() || { cartSig: '', attemptKey: '' };
+    writeCheckoutAttempt({
+      ...prev,
+      previousPaymentIntentId: String(piId)
     });
   };
   const clearCheckoutAttempt = () => {
@@ -1750,7 +1759,18 @@ export async function mountUniversalCheckout({
           body: JSON.stringify(payload)
         });
         data = await response.json().catch(() => ({}));
-        if (myGen !== stripeInitGen) return;
+        if (myGen !== stripeInitGen) {
+          // Item 6: stale-gen response arrived after a rapid toggle -> cancel abandoned PI so points return.
+          if (data?.paymentIntentId && String(data.paymentIntentId) !== String(state.activePaymentIntentId || '')) {
+            const abandonedId = String(data.paymentIntentId);
+            fetch(resolvedConfig.paymentIntentEndpoint, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: JSON.stringify({ action: 'cancel_intent', paymentIntentId: abandonedId })
+            }).catch(() => { stashPreviousPaymentIntent(abandonedId); });
+          }
+          return;
+        }
         if (response.status === 409 && data?.code === 'checkout_in_progress' && busyTry < 4) {
           await new Promise((r) => setTimeout(r, busyRetryDelayMs));
           if (myGen !== stripeInitGen) return;
@@ -1777,8 +1797,9 @@ export async function mountUniversalCheckout({
         throw new Error(data.error || PRICE_UNAVAILABLE_MESSAGE);
       }
       if (data.paymentIntentId) {
+        const prevCanceled = data.previousPaymentIntentCanceled !== false;
         state.activePaymentIntentId = String(data.paymentIntentId);
-        rememberCheckoutPaymentIntent(stripeCartSig, data.paymentIntentId);
+        rememberCheckoutPaymentIntent(stripeCartSig, data.paymentIntentId, { previousCanceled: prevCanceled });
       }
       state.reservedPointsForAttempt = Math.max(0, Math.floor(Number(data.pointsRedeemed || 0)));
 
@@ -2305,6 +2326,9 @@ export async function mountUniversalCheckout({
   if (rewardsToggleInput) {
     rewardsToggleInput.addEventListener('change', () => {
       state.redeemRewards = Boolean(rewardsToggleInput.checked);
+      if (state.activePaymentIntentId) {
+        stashPreviousPaymentIntent(state.activePaymentIntentId);
+      }
       if (state.serverQuote && typeof state.serverQuote === 'object') {
         const baseStay = Number(state.serverQuote.stayTotalCents || 0);
         const baseDep = Number(state.serverQuote.depositAmountCents || 0);

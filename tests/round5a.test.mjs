@@ -1622,3 +1622,206 @@ test('Item 5b: client shares attemptKey between card & PayPal, keeps reserved po
     env.restore();
   }
 });
+
+// ============================================================================
+// Item 6: Post-decline re-reserve, no double deduction, rapid tick/untick, keep previousPaymentIntentId
+// ============================================================================
+
+test('Item 6a: points released after decline are re-reservable for the same attempt, restore ledger row, and never deduct twice on retry', async () => {
+  const { reservePoints, releasePointsReservation, finalizePointsRedemption, redemptionLedgerId } = await import('../supabase/functions/_shared/loyalty-redemption.ts');
+  const userId = 'og-user-item6';
+  const bookingRef = 'OVR-I6-RETRY';
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: userId, guest_email: 'u6@example.com', referral_code: 'REFITEM6', points_balance: 20000 }]
+    }
+  });
+  const sb = {
+    supabaseUrl: SUPABASE_URL,
+    dbHeaders: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json' },
+    fetchImpl: async (u, i) => db.handleRequest(u, i)
+  };
+  const nowIso = '2027-01-10T12:00:00.000Z';
+
+  // 1. Reserve 20,000 -> balance 0
+  const r1 = await reservePoints(sb, { bookingRef, oilgateUserId: userId, points: 20000, discountCents: 1000, provider: 'paypal', attemptId: 'att-6', nowIso });
+  assert.equal(r1.ok, true);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // 2. Decline releases points -> balance 20,000, ledger forfeited
+  const rel = await releasePointsReservation(sb, { bookingRef, oilgateUserId: userId, reason: 'instrument_declined', nowIso });
+  assert.equal(rel.ok, true);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 20000);
+  const ledgerId = await redemptionLedgerId(bookingRef);
+  assert.equal(db.tables.ovr_loyalty_ledger.find((l) => l.id === ledgerId).status, 'forfeited');
+
+  // 3. Re-reserve for same attempt after decline MUST succeed & restore ledger to pending_checkout
+  const r2 = await reservePoints(sb, { bookingRef, oilgateUserId: userId, points: 20000, discountCents: 1000, provider: 'paypal', attemptId: 'att-6', nowIso });
+  assert.equal(r2.ok, true, 'released points must be re-reservable for the same attempt');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+  assert.equal(db.tables.ovr_loyalty_ledger.find((l) => l.id === ledgerId).status, 'pending_checkout');
+
+  // 4. Concurrent / repeated finalize & reserve must NEVER deduct twice
+  const [f1, f2] = await Promise.all([
+    finalizePointsRedemption(sb, { bookingRef, oilgateUserId: userId, points: 20000, discountCents: 1000, provider: 'paypal', attemptId: 'att-6', nowIso }),
+    finalizePointsRedemption(sb, { bookingRef, oilgateUserId: userId, points: 20000, discountCents: 1000, provider: 'paypal', attemptId: 'att-6', nowIso })
+  ]);
+  assert.equal(f1.ok, true);
+  assert.equal(f2.ok, true);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+  assert.equal(db.tables.ovr_loyalty_ledger.filter((l) => l.booking_ref === bookingRef).length, 1);
+});
+
+test('Item 6b: create-payment-intent action cancel_intent releases points and reports previousPaymentIntentCanceled accurately', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const userId = 'og-user-item6b';
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: userId, guest_email: 'u6b@example.com', referral_code: 'REFITEM6B', points_balance: 20000 }]
+    }
+  });
+  const piStatus = new Map();
+  let failCancelOnce = true;
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u === `${OGID_SUPABASE_URL}/auth/v1/user`) return new Response(JSON.stringify({ id: userId, email: 'u6b@example.com' }), { status: 200 });
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      const id = `pi_i6_${piStatus.size + 1}`;
+      piStatus.set(id, 'requires_payment_method');
+      return new Response(JSON.stringify({ id, client_secret: `cs_${id}` }), { status: 200 });
+    }
+    const cancelMatch = u.match(/\/v1\/payment_intents\/([^/]+)\/cancel$/);
+    if (cancelMatch && init?.method === 'POST') {
+      if (failCancelOnce) { failCancelOnce = false; return new Response('err', { status: 500 }); }
+      piStatus.set(cancelMatch[1], 'canceled');
+      return new Response(JSON.stringify({ id: cancelMatch[1], status: 'canceled' }), { status: 200 });
+    }
+    const getMatch = u.match(/\/v1\/payment_intents\/([^/?]+)$/);
+    if (getMatch) {
+      const id = getMatch[1];
+      return new Response(JSON.stringify({ id, status: piStatus.get(id) || 'canceled', client_secret: `cs_${id}` }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  // Create PI 1 with 20,000 pts reserved -> balance 0
+  const r1 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-6b' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 20000, expectedTotalCents: 51094, attemptKey: 'att-6b-1' })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  const j1 = await r1.json();
+  assert.equal(r1.status, 200);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // Create PI 2 with previousPaymentIntentId=PI1 while cancel fails -> previousPaymentIntentCanceled MUST be false
+  const r2 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-6b' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, redeemPoints: 0, expectedTotalCents: 52094, attemptKey: 'att-6b-2', previousPaymentIntentId: j1.paymentIntentId })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  const j2 = await r2.json();
+  assert.equal(r2.status, 200);
+  assert.equal(j2.previousPaymentIntentCanceled, false, 'failed cancel must be reported false so client keeps previousPaymentIntentId');
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 0);
+
+  // Explicit cancel_intent cancels PI 1 and restores ALL 20,000 points
+  const rc = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-6b' },
+      body: JSON.stringify({ action: 'cancel_intent', paymentIntentId: j1.paymentIntentId })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(rc.status, 200);
+  assert.equal((await rc.json()).canceled, true);
+  assert.equal(db.tables.ovr_loyalty_accounts[0].points_balance, 20000, 'all points must be returned after cancel_intent');
+});
+
+test('Item 6c: client keeps previousPaymentIntentId until canceled and cancels stale-gen PI on rapid tick/untick', async () => {
+  const mountUniversalCheckout = await loadMountUniversalCheckout();
+  let resolveSlowOn = null;
+  const cancelCalls = [];
+  let cpiIdx = 0;
+
+  const quoteOk = {
+    ok: true, source: 'lodgify', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    nights: 3, guests: 2, currency: 'USD', roomRateCents: 37500, nightlyRateCents: 12500,
+    discountCents: 0, discountName: null, feesCents: 0, taxCents: 4594,
+    lodgingSubtotalCents: 37500, stayTotalCents: 42094, depositAmountCents: 10000, totalCents: 52094
+  };
+  const cfg = {
+    enabled: true, mode: 'test', stripePublishableKey: 'pk_test_12345',
+    paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+    stayQuoteEndpoint: 'https://fake.local/stay-quote',
+    securityDeposit: { enabled: true, defaultAmountCents: 10000, tiers: [] },
+    wallets: { cards: true, applePay: false, googlePay: false, paypal: false, venmo: false },
+    paypalVenmo: { enabled: false, clientId: '' }
+  };
+  const env = createFakeCheckoutEnv({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-04&guests=2',
+    oilgateAccount: {
+      getState: () => ({ signedIn: true, profile: { fullName: 'Rapid Guest', email: 'u6c@example.com', phone: '3305550166' } }),
+      getToken: async () => 'tok-6c'
+    },
+    stripe: () => ({ elements: () => ({ create: () => ({ mount: () => {}, on: () => {}, unmount: () => {}, destroy: () => {} }) }) }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('guest-account')) return new Response(JSON.stringify({ loyalty: { points_balance: 20000 } }), { status: 200 });
+      if (u.includes('stay-quote')) return new Response(JSON.stringify(quoteOk), { status: 200 });
+      if (u.includes('create-payment-intent')) {
+        const b = JSON.parse(String(init?.body || '{}'));
+        if (b.action === 'cancel_intent') {
+          cancelCalls.push(b.paymentIntentId);
+          return new Response(JSON.stringify({ ok: true, canceled: true, paymentIntentId: b.paymentIntentId }), { status: 200 });
+        }
+        cpiIdx += 1;
+        if (cpiIdx === 2 && Number(b.redeemPoints || 0) > 0) {
+          // Delay the ON response so it arrives AFTER the OFF response!
+          return await new Promise((res) => {
+            resolveSlowOn = () => res(new Response(JSON.stringify({
+              clientSecret: 'cs_stale_on', paymentIntentId: 'pi_stale_on',
+              pointsRedeemed: 20000, pointsDiscountCents: 1000,
+              previousPaymentIntentCanceled: false
+            }), { status: 200 }));
+          });
+        }
+        return new Response(JSON.stringify({
+          clientSecret: `cs_${cpiIdx}`, paymentIntentId: `pi_6c_${cpiIdx}`,
+          pointsRedeemed: Number(b.redeemPoints || 0), pointsDiscountCents: 0,
+          previousPaymentIntentCanceled: false
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    await mountUniversalCheckout({ root: env.root, config: cfg, pricesData: {}, quoteFetcher: async () => new Response(JSON.stringify(quoteOk), { status: 200 }) });
+    await new Promise((r) => setTimeout(r, 30));
+    const toggle = env.bySelector.get('#up-redeem-rewards');
+    // Rapid tick ON then untick OFF before ON resolves
+    toggle.checked = true;
+    await toggle.dispatchEvent('change');
+    toggle.checked = false;
+    await toggle.dispatchEvent('change');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(resolveSlowOn, 'slow ON request should be in flight');
+    resolveSlowOn();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(cancelCalls.includes('pi_stale_on'), 'out-of-order ON PI must be canceled via cancel_intent so all points return');
+    const stored = JSON.parse(env.storage.get('ovr_checkout_attempt_v1') || '{}');
+    assert.equal(stored.previousPaymentIntentId, 'pi_6c_1', 'previousPaymentIntentId must be kept until cancel is confirmed');
+  } finally {
+    env.restore();
+  }
+});

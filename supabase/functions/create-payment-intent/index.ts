@@ -380,6 +380,101 @@ export async function handleCreatePaymentIntent(
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400, origin);
   }
 
+  const cancelUnpaidIntentAndReleasePoints = async (
+    targetPiId: string,
+    ogUserForOwner: { id: string } | null,
+    reason: string
+  ): Promise<{ canceled: boolean; alreadySubmitted: boolean; status: number }> => {
+    if (!targetPiId || !targetPiId.startsWith('pi_')) {
+      return { canceled: false, alreadySubmitted: false, status: 400 };
+    }
+    const dbHdrs = {
+      apikey: requiredDbKey,
+      Authorization: `Bearer ${requiredDbKey}`,
+      'Content-Type': 'application/json'
+    };
+    const sbLocal = { supabaseUrl: requiredDbUrl, dbHeaders: dbHdrs, fetchImpl };
+    const oldBkRes = await fetchImpl(
+      `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&limit=1`,
+      { headers: dbHdrs }
+    ).catch(() => null);
+    const oldBkRows = oldBkRes?.ok ? ((await oldBkRes.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
+    const oldBk = Array.isArray(oldBkRows) ? oldBkRows[0] : null;
+    const ownerMatches = oldBk && (
+      (!oldBk.oilgate_user_id && !ogUserForOwner?.id) ||
+      (Boolean(oldBk.oilgate_user_id) && Boolean(ogUserForOwner?.id) && String(oldBk.oilgate_user_id) === String(ogUserForOwner!.id))
+    );
+    const oldStatus = String(oldBk?.payment_status || '');
+    if (oldBk && (oldStatus === 'paid' || oldStatus === 'processing')) {
+      return { canceled: false, alreadySubmitted: true, status: 409 };
+    }
+    if (!oldBk || !ownerMatches || (oldStatus !== 'pending_payment' && oldStatus !== 'failed' && oldStatus !== 'canceled')) {
+      return { canceled: false, alreadySubmitted: false, status: oldBk && !ownerMatches ? 403 : 404 };
+    }
+    const piCheckRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(targetPiId)}`, {
+      headers: { Authorization: `Bearer ${stripeSecret}` }
+    }).catch(() => null);
+    const piCheck = piCheckRes?.ok ? await piCheckRes.json().catch(() => null) : null;
+    const st = String(piCheck?.status || '');
+    if (st === 'succeeded' || st === 'processing') {
+      return { canceled: false, alreadySubmitted: true, status: 409 };
+    }
+    const cancelable = st === 'requires_payment_method' || st === 'requires_confirmation' || st === 'requires_action';
+    let canceledOk = st === 'canceled';
+    if (cancelable) {
+      const cancelRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(targetPiId)}/cancel`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${stripeSecret}` }
+      }).catch(() => null);
+      canceledOk = Boolean(cancelRes?.ok);
+    }
+    if (!canceledOk) {
+      return { canceled: false, alreadySubmitted: false, status: 503 };
+    }
+    await fetchImpl(
+      `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&payment_status=in.(pending_payment,failed)`,
+      {
+        method: 'PATCH',
+        headers: { ...dbHdrs, Prefer: 'return=minimal' },
+        body: JSON.stringify({ payment_status: 'canceled', updated_at: now.toISOString() })
+      }
+    ).catch(() => null);
+    await fetchImpl(
+      `${requiredDbUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&deposit_status=eq.pending`,
+      {
+        method: 'PATCH',
+        headers: { ...dbHdrs, Prefer: 'return=minimal' },
+        body: JSON.stringify({ deposit_status: 'failed', updated_at: now.toISOString() })
+      }
+    ).catch(() => null);
+    if (oldBk.booking_ref && oldBk.oilgate_user_id) {
+      await releasePointsReservation(sbLocal, {
+        bookingRef: String(oldBk.booking_ref),
+        oilgateUserId: String(oldBk.oilgate_user_id),
+        reason,
+        nowIso: now.toISOString()
+      });
+    }
+    return { canceled: true, alreadySubmitted: false, status: 200 };
+  };
+
+  // Explicit unpaid intent cancel endpoint used when rapid toggles abandon an in-flight PI (Item 6).
+  if (String(body.action || '').trim() === 'cancel_intent') {
+    const targetPiId = typeof body.paymentIntentId === 'string' ? body.paymentIntentId.trim().slice(0, 120) : '';
+    if (!targetPiId || !targetPiId.startsWith('pi_')) {
+      return jsonResponse({ error: 'Valid paymentIntentId is required.' }, 400, origin);
+    }
+    const cancelUser = await verifyOilgateUser(req.headers.get('authorization'), fetchImpl);
+    const out = await cancelUnpaidIntentAndReleasePoints(targetPiId, cancelUser, 'client_superseded');
+    if (out.alreadySubmitted) {
+      return jsonResponse(safeErrorPayload('payment_already_submitted', 'Payment has already been submitted and cannot be canceled.'), 409, origin);
+    }
+    if (!out.canceled) {
+      return jsonResponse(safeErrorPayload('cancel_failed', 'Unable to cancel previous checkout right now.'), out.status, origin);
+    }
+    return jsonResponse({ ok: true, canceled: true, paymentIntentId: targetPiId }, 200, origin);
+  }
+
   const requestedMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
   if (!VALID_MODES.has(requestedMode)) {
     return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
@@ -537,61 +632,11 @@ export async function handleCreatePaymentIntent(
     ? body.previousPaymentIntentId.trim().slice(0, 120)
     : '';
 
-  // Safely cancel superseded unpaid PI and release its reserved points BEFORE reading points balance (Finding 15b).
+  // Safely cancel superseded unpaid PI and release its reserved points BEFORE reading points balance (Finding 15b & Item 6).
+  let previousPaymentIntentCanceled = true;
   if (previousPiId && previousPiId.startsWith('pi_')) {
-    const oldBkRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(previousPiId)}&limit=1`,
-      { headers: ptsDbHeaders }
-    ).catch(() => null);
-    const oldBkRows = oldBkRes?.ok ? ((await oldBkRes.json().catch(() => [])) as Array<Record<string, unknown>>) : [];
-    const oldBk = Array.isArray(oldBkRows) ? oldBkRows[0] : null;
-    const ownerMatches = oldBk && (
-      (!oldBk.oilgate_user_id && !ogUser?.id) ||
-      (Boolean(oldBk.oilgate_user_id) && Boolean(ogUser?.id) && String(oldBk.oilgate_user_id) === String(ogUser!.id))
-    );
-    const oldStatus = String(oldBk?.payment_status || '');
-    if (oldBk && ownerMatches && (oldStatus === 'pending_payment' || oldStatus === 'failed')) {
-      const piCheckRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(previousPiId)}`, {
-        headers: { Authorization: `Bearer ${stripeSecret}` }
-      }).catch(() => null);
-      const piCheck = piCheckRes?.ok ? await piCheckRes.json().catch(() => null) : null;
-      const st = String(piCheck?.status || '');
-      const cancelable = st === 'requires_payment_method' || st === 'requires_confirmation' || st === 'requires_action';
-      let canceledOk = st === 'canceled';
-      if (cancelable) {
-        const cancelRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(previousPiId)}/cancel`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${stripeSecret}` }
-        }).catch(() => null);
-        canceledOk = Boolean(cancelRes?.ok);
-      }
-      if (canceledOk) {
-        await fetchImpl(
-          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(previousPiId)}&payment_status=in.(pending_payment,failed)`,
-          {
-            method: 'PATCH',
-            headers: { ...ptsDbHeaders, Prefer: 'return=minimal' },
-            body: JSON.stringify({ payment_status: 'canceled', updated_at: now.toISOString() })
-          }
-        ).catch(() => null);
-        await fetchImpl(
-          `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(previousPiId)}&deposit_status=eq.pending`,
-          {
-            method: 'PATCH',
-            headers: { ...ptsDbHeaders, Prefer: 'return=minimal' },
-            body: JSON.stringify({ deposit_status: 'failed', updated_at: now.toISOString() })
-          }
-        ).catch(() => null);
-        if (oldBk.booking_ref && oldBk.oilgate_user_id) {
-          await releasePointsReservation(sbCtx, {
-            bookingRef: String(oldBk.booking_ref),
-            oilgateUserId: String(oldBk.oilgate_user_id),
-            reason: 'cart_changed_superseded',
-            nowIso: now.toISOString()
-          });
-        }
-      }
-    }
+    const cancelOut = await cancelUnpaidIntentAndReleasePoints(previousPiId, ogUser, 'cart_changed_superseded');
+    previousPaymentIntentCanceled = cancelOut.canceled;
   }
 
   let pointsRedeemed = 0;
@@ -773,6 +818,7 @@ export async function handleCreatePaymentIntent(
             pointsRedeemed,
             pointsDiscountCents,
             quote: authoritativeQuote,
+            previousPaymentIntentCanceled,
             replayed: true
           }, 200, origin);
         }
@@ -1225,6 +1271,7 @@ export async function handleCreatePaymentIntent(
     referralCode,
     pointsRedeemed,
     pointsDiscountCents,
+    previousPaymentIntentCanceled,
     quote: authoritativeQuote
   }, 200, origin);
 }
