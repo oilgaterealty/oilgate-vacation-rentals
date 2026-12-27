@@ -1,0 +1,3 @@
+# Preserve the exact historical blobs even when core.autocrlf is enabled.
+*.js -text
+*.html -text

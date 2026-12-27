@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -102,6 +102,11 @@ export function listTrackedFiles(ref = 'HEAD', cwd = REPO_ROOT) {
 
 export function computeStagingPlan(cwd = REPO_ROOT) {
   const headFiles = listTrackedFiles('HEAD', cwd);
+  const baseline = spawnSync('git', ['rev-parse', '--verify', '--quiet', BASE_COMMIT + '^{commit}'], { cwd });
+  if (baseline.error) throw baseline.error;
+  if (baseline.status !== 0) {
+    throw new Error(`Missing staging baseline commit ${BASE_COMMIT}. Fetch full Git history (actions/checkout fetch-depth: 0) before staging.`);
+  }
   const baseFiles = listTrackedFiles(BASE_COMMIT, cwd);
 
   const staged = [];

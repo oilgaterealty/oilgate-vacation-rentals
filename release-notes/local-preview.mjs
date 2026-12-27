@@ -3,7 +3,7 @@
 //   node release-notes/local-preview.mjs [--site <dir>] [--port <port>]
 // Examples:
 //   node release-notes/local-preview.mjs --site . --port 4173
-//   node release-notes/local-preview.mjs --site C:\Users\vtae4\Oilgate-Builds\oilgate-vacation-rentals --port 4174
+//   node release-notes/local-preview.mjs --site tests/fixtures/old-3bf5f15 --port 4174
 // Optional env: SITE_DIR, PORT
 
 import http from 'node:http';
