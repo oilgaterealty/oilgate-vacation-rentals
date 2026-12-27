@@ -555,7 +555,8 @@ export async function mountUniversalCheckout({
                 <div class="up-fields-two">
                   <div class="up-field">
                     <label for="up-arrival">Check in</label>
-                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}">
+                    <input id="up-arrival" name="arrival" type="date" value="${escapeHtml(state.arrival)}"${isDepositOnly ? '' : ' required'}>
+                    <p class="up-field-error" id="up-err-arrival" hidden></p>
                   </div>
                   <div class="up-field">
                     <label for="up-departure">Check out</label>
@@ -1389,6 +1390,20 @@ export async function mountUniversalCheckout({
     state.termsAccepted = termsInput.checked;
 
     let firstInvalid = null;
+
+    if (arrivalInput) {
+      state.arrival = arrivalInput.value.trim();
+      const todayAkron = getAkronTodayIso();
+      if (!isDepositOnly && !state.arrival) {
+        setFieldError(arrivalInput, 'up-err-arrival', 'Select your check-in date.');
+        firstInvalid ||= arrivalInput;
+      } else if (!isDepositOnly && state.arrival < todayAkron) {
+        setFieldError(arrivalInput, 'up-err-arrival', 'Check-in date cannot be in the past.');
+        firstInvalid ||= arrivalInput;
+      } else {
+        setFieldError(arrivalInput, 'up-err-arrival', '');
+      }
+    }
 
     if (departureInput) {
       state.departure = departureInput.value.trim();

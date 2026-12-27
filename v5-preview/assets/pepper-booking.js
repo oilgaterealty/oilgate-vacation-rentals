@@ -1,7 +1,7 @@
 ﻿export const UNIT_CATALOG = {
   '603326': { id: '603326', slug: 'unit-1-at-oilgate-at-oakdale', name: 'Oakdale Unit 1', maxGuests: 6 },
-  '603323': { id: '603323', slug: 'unit-2-at-oilgate-at-oakdale', name: 'Oakdale Unit 2', maxGuests: 7 },
-  '728474': { id: '728474', slug: 'oilgate-at-parkgate', name: 'Parkgate', maxGuests: 5 },
+  '603323': { id: '603323', slug: 'unit-2-at-oilgate-at-oakdale', name: 'Oakdale Unit 2', maxGuests: 6 },
+  '728474': { id: '728474', slug: 'oilgate-at-parkgate', name: 'Parkgate', maxGuests: 6 },
 };
 
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -287,7 +287,7 @@ export function buildStayReply(stay, _pricing = null, options = {}) {
   const guestsLabel = stay.guests ? ` for ${stay.guests} ${stay.guests === 1 ? 'guest' : 'guests'}` : '';
   const unitLine = unit
     ? `${unit.name} (up to ${unit.maxGuests} guests)`
-    : 'our three private 3-bedroom Akron homes \u2014 Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 7 guests), and Parkgate (up to 5 guests)';
+    : 'our three private 3-bedroom Akron homes: Oakdale Unit 1 (up to 6 guests), Oakdale Unit 2 (up to 6 guests), and Parkgate (up to 6 guests)';
   const rateLine = 'The exact price shows at Reserve, with no cleaning fees, ever.';
   const hint = stay.explicitDuration ? '' : ' Need a different length or guest count? Just reply (like "2 nights" or "4 guests") and I will update your link.';
 

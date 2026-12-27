@@ -1,58 +1,50 @@
 name: Stitch Loop Path Guard
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      head:
+        description: "Branch name or commit SHA to compare against main (report-only, closes nothing)"
+        required: true
+        type: string
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
   path-boundary-check:
     name: Stitch Loop Protected Path Guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - name: Evaluate PR author, labels, and changed paths
+      - name: Checkout trusted guard script from main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github/scripts/stitch-loop-path-guard.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Evaluate protected path boundaries
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          REPO_FULL: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO_FULL: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          echo "PR #$PR_NUMBER by $PR_AUTHOR ($PR_AUTHOR_TYPE) on $REPO_FULL (owner: $REPO_OWNER)"
-
-          if [ "$PR_AUTHOR" = "$REPO_OWNER" ]; then
-            echo "Owner-authored PR detected — non-blocking pass."
-            exit 0
-          fi
-
-          HAS_OVERRIDE=$(gh api "repos/$REPO_FULL/issues/$PR_NUMBER/labels" --jq '[.[].name] | index("owner-approved-protected-path") != null')
-          if [ "$HAS_OVERRIDE" = "true" ]; then
-            echo "Explicit owner override label 'owner-approved-protected-path' present — passing."
-            exit 0
-          fi
-
-          FILES=$(gh api --paginate "repos/$REPO_FULL/pulls/$PR_NUMBER/files" --jq '.[].filename')
-          PROTECTED_REGEX='(^|/)oilgate-admin(/|$)|(^|/)admin(/|$)|(^|/)auth(/|$)|(^|/)sso(/|$)|oilgate-id|(^|/)finance(/|$)|(^|/)billing(/|$)|stripe|payment|payout|checkout|(^|/)tax(es)?(/|$)|(^|/)secrets(/|$)|oilgate-keys|(^|/)\.env($|\.)|supabase/migrations/|^\.github/'
-
-          BLOCKED=""
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            if echo "$f" | grep -Eiq "$PROTECTED_REGEX"; then
-              BLOCKED="${BLOCKED}${f}"$'\n'
-            fi
-          done <<< "$FILES"
-
-          if [ -n "$BLOCKED" ]; then
-            echo "::error::Automated/non-owner PR touches protected Oilgate paths (/oilgate-admin, auth, finance, payments, keys, migrations, or .github). Add label 'owner-approved-protected-path' after owner review to allow."
-            echo "Blocked paths:"
-            printf '%s' "$BLOCKED"
-            exit 1
-          fi
-
-          echo "All changed files are within allowed Stitch Loop boundaries."
+          PR_STATE: ${{ github.event.pull_request.state }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          DISPATCH_HEAD: ${{ inputs.head }}
+        run: node .github/scripts/stitch-loop-path-guard.mjs

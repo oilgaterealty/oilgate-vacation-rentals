@@ -311,8 +311,7 @@ test('15. Lock out "48 hours" deposit claim & "Enter ID" / "Direct booking" meta
     upJs.includes('formatDepositPolicyNote') && upJs.includes('is released after checkout inspection (deposits come back in 7 to 10 days, depending on your card).'),
     'universal-payments.js must include the dynamic honest deposit policy note'
   );
-  for (const [label, body] of [['direct/checkout.html',
-  'account.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
+  for (const [label, body] of [['direct/checkout.html', checkoutHtml], ['payments/universal-payments.js', upJs]]) {
     assert.equal(/Enter ID/i.test(body), false, `${label} must not contain "Enter ID" metadata box`);
     assert.equal(/up-reservation-meta/i.test(body), false, `${label} must not contain .up-reservation-meta box`);
     assert.equal(/Direct booking/i.test(body), false, `${label} must not contain "Direct booking" metadata row`);

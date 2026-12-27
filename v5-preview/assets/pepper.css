@@ -142,7 +142,7 @@
   font-weight: 600;
 }
 .pepper-clear { padding: 5px 10px; font-size: 12px; }
-.pepper-close { width: 32px; height: 32px; font-size: 20px; line-height: 1; }
+.pepper-close { min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
 .pepper-clear:hover,
 .pepper-close:hover { border-color: #FEA802; color: #FEA802; }
 
@@ -358,17 +358,26 @@
   gap: 8px;
   font-size: 12px;
 }
-.pepper-links { display: flex; gap: 12px; }
+.pepper-links { display: flex; gap: 12px; align-items: center; }
 .pepper-links a { color: #FEA802; text-decoration: none; font-weight: 600; }
 .pepper-links a:hover { text-decoration: underline; }
+.pepper-book {
+  display: inline-flex;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+}
 .pepper-safety-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
 }
 .pepper-safety-btn {
-  width: 28px;
-  height: 28px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid rgba(254, 168, 2, 0.3);
@@ -416,12 +425,19 @@
   color: #FEA802;
 }
 .pepper-safety-close {
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: transparent;
   border: 0;
   color: rgba(226, 236, 248, 0.78);
-  font-size: 17px;
+  font-size: 20px;
   line-height: 1;
-  padding: 0 2px;
+  padding: 0;
   cursor: pointer;
 }
 .pepper-safety-close:hover { color: #ffffff; }

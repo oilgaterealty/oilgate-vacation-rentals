@@ -10,10 +10,12 @@
 - **North Star Metric:** Direct STR booking conversion rate, guest inquiry-to-checkout completion, and stay-tied deposit satisfaction.
 
 ## 2. Protected Paths & Guardrails
-- `/checkout/*`
-- `/booking/*`
-- `index.html`
-- `DESIGN.md`
+- **Enforced by `.github/workflows/stitch-loop-path-guard.yml`** (`pull_request_target`, `main`'s copy always runs; applies to **all** PRs including `@oilgaterealty`; inspects both `filename` and `previous_filename`; fails **and closes** any PR touching protected paths unless human `@oilgaterealty` directly adds `owner-approved-protected-path` with `performed_via_github_app === null`; API errors, empty diffs, and >=3000 files fail closed).
+- **Protected paths in this repo:**
+  - **Booking, checkout, pricing & payments:** `direct/*` (`direct/checkout.html`, `direct/index.html`), `/checkout/*`, `/booking/*`, `payments/*`, `lodgify-widget.html`, `lodgify-widget.js`, `v5-preview/assets/pepper-booking.js`, `data/prices.json`, `tests/money-hardening.test.mjs`, `tests/universal-payments.test.mjs`
+  - **Guest accounts & identity:** `account.html`, `assets/account.*`, `v5-preview/assets/og-account.*`
+  - **Database, migrations & Edge Functions:** `supabase/*` (all Edge Functions including Stripe/Didit webhooks, refunds, guest accounts, and all SQL migrations)
+  - **Hosting, shell, telemetry & governance:** `CNAME`, `index.html`, `oilgate-telemetry.js`, `.github/*`, `DESIGN.md`, `STITCH_CONTEXT.md`
 - **Strictly $0 Infrastructure:** Use existing Hub Supabase (`qapbcjvcslablonfpuyd`). Zero paid add-ons, zero placeholder keys or fake Measurement IDs.
 - **Universal UI Law v4/v5:** Every Visual Artifact, Stitch card, and UI patch MUST obey `DESIGN.md` at repo root (clean dark/light contrast, zero bulky floating pills, inconspicuous controls, authentic Oilgate branding).
 
