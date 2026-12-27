@@ -1,10 +1,17 @@
 import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone, type OvrBookingRow } from '../_shared/lodgify.ts';
 // Supabase Edge Function: stripe-webhook
-// Verifies Stripe-Signature HMAC-SHA256, deduplicates stripe_event_id,
-// asserts res.ok on DB writes (returning HTTP 500 on transient failure so Stripe retries),
-// verifies amount_received/currency, hydrates ovr_security_deposits + ovr_bookings,
-// commits deferred loyalty redemptions & referrals atomically on payment_intent.succeeded,
-// and handles charge.refunded / charge.refund.updated idempotently.
+// Verifies Stripe-Signature HMAC-SHA256, checks completed stripe_event_id first
+// (recording ovr_payment_events ONLY after all work succeeds so retries finish half-finished events),
+// asserts res.ok on DB writes (returning HTTP 500 on failure so Stripe retries),
+// verifies amount_received/currency, hydrates ovr_security_deposits + ovr_bookings with live schema columns,
+// commits deferred loyalty redemptions & referrals atomically once per booking,
+// and handles charge.refunded / charge.refund.updated idempotently using refunded_full / refunded_partial.
+
+const DEPOSIT_REFUND_PURPOSES = new Set([
+  'auto_refundable_security_deposit_refund',
+  'damage_claim_resolution_refund',
+  'security_deposit_refund'
+]);
 
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -13,7 +20,7 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function verifyStripeSignature(payload: string, sigHeader: string, secret: string): Promise<boolean> {
+async function verifyStripeSignature(payload: string, sigHeader: string, secret: string, nowMs: number = Date.now()): Promise<boolean> {
   const parts = sigHeader.split(',').map(p => p.trim()).filter(Boolean);
   let timestamp: number | null = null;
   const signatures: string[] = [];
@@ -26,7 +33,7 @@ async function verifyStripeSignature(payload: string, sigHeader: string, secret:
     else if (k === 'v1' && /^[a-f0-9]{64}$/i.test(v)) signatures.push(v.toLowerCase());
   }
   if (!timestamp || !Number.isFinite(timestamp) || signatures.length === 0) return false;
-  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) return false;
+  if (Math.abs(Math.floor(nowMs / 1000) - timestamp) > 300) return false;
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sigBuf = await crypto.subtle.sign('HMAC', key, encoder.encode(`${timestamp}.${payload}`));
@@ -109,8 +116,20 @@ async function fetchStripeBillingDetails(
 }
 
 interface DepositRecord {
-  id: string; deposit_amount_cents: number; refunded_amount_cents: number;
-  deposit_status: string; deposit_payment_intent_id: string | null; deposit_charge_id: string | null;
+  id: string;
+  deposit_ref?: string;
+  booking_id?: string | null;
+  booking_ref?: string | null;
+  guest_name?: string;
+  guest_email?: string;
+  guest_phone?: string | null;
+  deposit_amount_cents: number;
+  refunded_amount_cents: number;
+  deposit_status: string;
+  deposit_payment_intent_id: string | null;
+  deposit_charge_id: string | null;
+  deposit_refund_id?: string | null;
+  stripe_refund_id?: string | null;
 }
 
 async function findDepositRecord(
@@ -136,21 +155,54 @@ async function findDepositRecord(
   return null;
 }
 
+function isDepositAttributedRefund(
+  refundObj: Record<string, unknown>,
+  dep: DepositRecord,
+  chargeAmountCents: number
+): boolean {
+  const meta = (refundObj?.metadata || {}) as Record<string, unknown>;
+  const purpose = String(meta.purpose || '').trim();
+  if (meta.deposit_id && String(meta.deposit_id) === String(dep.id)) return true;
+  if (meta.deposit_ref && dep.deposit_ref && String(meta.deposit_ref) === String(dep.deposit_ref)) return true;
+  if (DEPOSIT_REFUND_PURPOSES.has(purpose)) return true;
+  // If explicitly tagged with a non-deposit purpose (e.g. stay discount), do NOT count toward deposit
+  if (purpose) return false;
+  // Standalone deposit-only charge (no booking, or charge equals deposit amount)
+  const isStandalone = (!dep.booking_ref && !dep.booking_id) ||
+    (chargeAmountCents > 0 && chargeAmountCents === Number(dep.deposit_amount_cents || 0));
+  return isStandalone;
+}
+
+function resolvePendingPointsToDeduct(booking: Record<string, unknown>, meta: Record<string, unknown>): number {
+  const rawPending = meta.points_pending_deduction;
+  const bookingPts = Math.floor(Number(booking.points_redeemed || 0));
+  const metaPts = Math.floor(Number(meta.points_redeemed || 0));
+  if (rawPending === 'true' || rawPending === true) {
+    return Math.max(0, bookingPts > 0 ? bookingPts : metaPts);
+  }
+  const numPending = Math.floor(Number(rawPending || 0));
+  if (Number.isFinite(numPending) && numPending > 0) return numPending;
+  if (Number.isFinite(bookingPts) && bookingPts > 0) return bookingPts;
+  if (Number.isFinite(metaPts) && metaPts > 0) return metaPts;
+  return 0;
+}
+
 async function commitDeferredLoyaltyAndReferral(
   supabaseUrl: string,
   dbHeaders: Record<string, string>,
   booking: Record<string, unknown>,
   meta: Record<string, unknown>,
   guestEmail: string | null,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  nowIso: string = new Date().toISOString()
 ): Promise<void> {
   const bookingRef = String(booking.booking_ref || meta.booking_ref || '').trim();
-  const pendingPts = Math.max(0, Math.floor(Number(meta.points_pending_deduction || 0)));
+  const pendingPts = resolvePendingPointsToDeduct(booking, meta);
   const oilgateUserId = String(meta.oilgate_user_id || booking.oilgate_user_id || '').trim() || null;
 
   if (pendingPts > 0 && bookingRef) {
     const existingRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&reason=eq.redemption&limit=1`,
+      `${supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(bookingRef)}&entry_type=eq.redemption&limit=1`,
       { headers: dbHeaders }
     );
     await assertDbOk(existingRes, 'check_existing_redemption');
@@ -164,21 +216,22 @@ async function commitDeferredLoyaltyAndReferral(
         await assertDbOk(acctRes, 'fetch_loyalty_account');
         const accts = (await acctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
         const acct = accts[0];
-        if (acct && acct.id) {
+        if (acct && acct.id && acct.oilgate_user_id) {
           const curBal = Number(acct.points_balance || 0);
           const actualDeduct = Math.min(curBal, pendingPts);
           if (actualDeduct > 0) {
             const dollarVal = (actualDeduct / 2000).toFixed(2);
+            const usdValueCents = -Math.round((actualDeduct / 2000) * 100);
             const ledgerRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_ledger`, {
               method: 'POST',
               headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
               body: JSON.stringify({
-                account_id: acct.id,
-                oilgate_user_id: oilgateUserId || acct.oilgate_user_id || null,
-                guest_email: guestEmail || acct.guest_email || null,
+                oilgate_user_id: String(oilgateUserId || acct.oilgate_user_id),
                 booking_ref: bookingRef,
+                entry_type: 'redemption',
                 points_delta: -actualDeduct,
-                reason: 'redemption',
+                usd_value_cents: usdValueCents,
+                status: 'redeemed',
                 note: `Redeemed ${actualDeduct} pts (-$${dollarVal}) on booking ${bookingRef}`,
               }),
             });
@@ -188,7 +241,7 @@ async function commitDeferredLoyaltyAndReferral(
             const patchAcctRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_loyalty_accounts?id=eq.${encodeURIComponent(String(acct.id))}`, {
               method: 'PATCH',
               headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-              body: JSON.stringify({ points_balance: newBal, updated_at: new Date().toISOString() }),
+              body: JSON.stringify({ points_balance: newBal, updated_at: nowIso }),
             });
             await assertDbOk(patchAcctRes, 'deduct_loyalty_account_balance');
           }
@@ -211,7 +264,7 @@ async function commitDeferredLoyaltyAndReferral(
         {
           method: 'PATCH',
           headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-          body: JSON.stringify({ status: 'booked', updated_at: new Date().toISOString() }),
+          body: JSON.stringify({ status: 'booked' }),
         }
       );
       await assertDbOk(patchRefRes, 'confirm_referral_booked');
@@ -223,18 +276,17 @@ async function commitDeferredLoyaltyAndReferral(
       if (ownerAcctRes.ok) {
         const owners = (await ownerAcctRes.json().catch(() => [])) as Array<Record<string, unknown>>;
         const owner = owners[0];
-        if (owner) {
+        if (owner && owner.oilgate_user_id) {
           const insRefRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_referrals`, {
             method: 'POST',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
             body: JSON.stringify({
+              referrer_user_id: String(owner.oilgate_user_id),
               referral_code: referralCode,
-              referrer_email: owner.guest_email || null,
-              referrer_user_id: owner.oilgate_user_id || null,
               referred_email: guestEmail || null,
               booking_ref: bookingRef,
               status: 'booked',
-              points_awarded: 2500,
+              reward_points: 50000,
             }),
           });
           await assertDbOk(insRefRes, 'insert_referral_booked');
@@ -265,7 +317,7 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
   }
   const sigHeader = req.headers.get('stripe-signature') || '';
   const rawBody = await req.text();
-  if (!(await verifyStripeSignature(rawBody, sigHeader, webhookSecret))) {
+  if (!(await verifyStripeSignature(rawBody, sigHeader, webhookSecret, now.getTime()))) {
     return new Response(JSON.stringify({ error: 'Invalid Stripe signature' }), { status: 400 });
   }
 
@@ -287,22 +339,15 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
   };
 
   try {
+    // 1. Check if this event already FINISHED cleanly (never block retries of half-finished events).
     if (eventId) {
-      const evRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_payment_events?on_conflict=stripe_event_id`, {
-        method: 'POST',
-        headers: { ...dbHeaders, 'Prefer': 'return=representation,resolution=ignore-duplicates' },
-        body: JSON.stringify({
-          stripe_event_id: eventId,
-          event_type: eventType,
-          booking_ref: cleanStr(meta.booking_ref, 80),
-          payment_intent_id: eventType.startsWith('payment_intent.') ? cleanStr(obj.id, 120) : cleanStr(obj.payment_intent, 120),
-          payload: event,
-          processed_at: now.toISOString(),
-        }),
-      });
-      await assertDbOk(evRes, 'insert_ovr_payment_events');
-      const inserted = (await evRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-      if (Array.isArray(inserted) && inserted.length === 0) {
+      const checkEvRes = await fetchImpl(
+        `${supabaseUrl}/rest/v1/ovr_payment_events?stripe_event_id=eq.${encodeURIComponent(eventId)}&select=id&limit=1`,
+        { headers: dbHeaders }
+      );
+      await assertDbOk(checkEvRes, 'check_ovr_payment_events');
+      const existingEv = (await checkEvRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (Array.isArray(existingEv) && existingEv.length > 0) {
         return new Response(JSON.stringify({ received: true, duplicate: true, eventId }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -311,12 +356,22 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
     }
 
     const nowIso = now.toISOString();
+    let eventPiId: string | null = eventType.startsWith('payment_intent.')
+      ? cleanStr(obj.id, 120)
+      : cleanStr(obj.payment_intent, 120);
+    let eventChargeId: string | null = eventType === 'payment_intent.succeeded'
+      ? cleanStr(obj.latest_charge, 120)
+      : (eventType === 'charge.refunded' ? cleanStr(obj.id, 120) : cleanStr(obj.charge, 120));
+    let eventRefundId: string | null = eventType === 'charge.refund.updated' ? cleanStr(obj.id, 120) : null;
 
     if (eventType === 'payment_intent.succeeded') {
       const piId = String(obj.id || '');
       const amountReceived = Number(obj.amount_received ?? obj.amount ?? 0);
       const currency = String(obj.currency || '').toLowerCase();
       const bookingRefMeta = cleanStr(meta.booking_ref, 80);
+      const chargeId = cleanStr(obj.latest_charge, 120);
+      eventPiId = cleanStr(piId, 120);
+      eventChargeId = chargeId;
 
       let booking: (OvrBookingRow & Record<string, unknown>) | null = null;
       if (piId) {
@@ -342,7 +397,6 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           throw new Error(`Underpayment for ${booking.booking_ref}: received ${amountReceived}, expected ${expectedTotal}`);
         }
 
-        const chargeId = cleanStr(obj.latest_charge, 120);
         const billing = await fetchStripeBillingDetails(stripeSecret, piId, chargeId, obj, fetchImpl);
         const hydratedName = !isPlaceholderGuestName(booking.guest_name)
           ? normalizeGuestName(String(booking.guest_name))
@@ -352,14 +406,16 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           : (billing.email || normalizeGuestEmail(meta.guest_email) || String(booking.guest_email || ''));
         const hydratedPhone = !isMissingGuestPhone(booking.guest_phone)
           ? cleanGuestPhone(booking.guest_phone)
-          : (billing.phone || cleanGuestPhone(meta.guest_phone) || '');
+          : (billing.phone || cleanGuestPhone(meta.guest_phone) || null);
 
+        const hasDeposit = Number(booking.deposit_amount_cents || 0) > 0;
         const bookingPatch: Record<string, unknown> = {
           payment_status: 'paid',
+          status: 'confirmed',
           guest_name: hydratedName,
           guest_email: hydratedEmail,
           guest_phone: hydratedPhone,
-          stripe_charge_id: chargeId || booking.stripe_charge_id || null,
+          ...(hasDeposit ? { deposit_status: 'collected', deposit_charge_id: chargeId || (booking.deposit_charge_id as string | null) || null } : {}),
           updated_at: nowIso,
         };
         const patchBookingRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`, {
@@ -369,28 +425,66 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
         });
         await assertDbOk(patchBookingRes, 'patch_ovr_bookings_paid');
 
-        const depPatch: Record<string, unknown> = {
-          guest_name: hydratedName,
-          guest_email: hydratedEmail,
-          guest_phone: hydratedPhone,
-          deposit_status: 'collected',
-          deposit_charge_id: chargeId || null,
-          updated_at: nowIso,
-        };
-        const depFilter = booking.booking_ref
-          ? `booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`
-          : `deposit_payment_intent_id=eq.${encodeURIComponent(piId)}`;
-        const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${depFilter}`, {
-          method: 'PATCH',
-          headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-          body: JSON.stringify(depPatch),
-        });
-        await assertDbOk(patchDepRes, 'patch_ovr_security_deposits_hydrate');
+        if (hasDeposit) {
+          const depPatch: Record<string, unknown> = {
+            guest_name: hydratedName,
+            guest_email: hydratedEmail,
+            guest_phone: hydratedPhone,
+            deposit_status: 'collected',
+            deposit_charge_id: chargeId || null,
+            updated_at: nowIso,
+          };
+          const depFilter = booking.booking_ref
+            ? `booking_ref=eq.${encodeURIComponent(String(booking.booking_ref))}`
+            : `deposit_payment_intent_id=eq.${encodeURIComponent(piId)}`;
+          const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${depFilter}`, {
+            method: 'PATCH',
+            headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+            body: JSON.stringify(depPatch),
+          });
+          await assertDbOk(patchDepRes, 'patch_ovr_security_deposits_hydrate');
+        }
 
-        await commitDeferredLoyaltyAndReferral(supabaseUrl, dbHeaders, booking, meta, hydratedEmail || null, fetchImpl);
+        await commitDeferredLoyaltyAndReferral(supabaseUrl, dbHeaders, booking, meta, hydratedEmail || null, fetchImpl, nowIso);
 
+        const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
         const mergedBooking = { ...booking, ...bookingPatch } as OvrBookingRow;
-        await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', getEnv('LODGIFY_API_KEY') || '', fetchImpl);
+        const syncRes = await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', lodgifyApiKey, fetchImpl);
+        if (lodgifyApiKey && syncRes.action === 'failed') {
+          throw new Error(`Lodgify sync failed for ${booking.booking_ref}: ${syncRes.error || 'unknown error'}`);
+        }
+      } else if (piId) {
+        // Standalone Stripe security_deposit_only payment (no ovr_bookings row)
+        const dep = await findDepositRecord(supabaseUrl, dbHeaders, { paymentIntentId: piId, chargeId, refundId: null }, fetchImpl);
+        if (dep) {
+          const expectedDep = Number(dep.deposit_amount_cents || 0);
+          if (expectedDep > 0 && amountReceived < expectedDep) {
+            throw new Error(`Underpayment for deposit ${dep.deposit_ref || dep.id}: received ${amountReceived}, expected ${expectedDep}`);
+          }
+          const billing = await fetchStripeBillingDetails(stripeSecret, piId, chargeId, obj, fetchImpl);
+          const hydratedName = !isPlaceholderGuestName(dep.guest_name)
+            ? normalizeGuestName(String(dep.guest_name))
+            : (billing.name || normalizeGuestName(String(meta.guest_name || '')) || String(dep.guest_name || 'Guest Checkout'));
+          const hydratedEmail = !isPlaceholderGuestEmail(dep.guest_email)
+            ? normalizeGuestEmail(dep.guest_email)
+            : (billing.email || normalizeGuestEmail(meta.guest_email) || String(dep.guest_email || ''));
+          const hydratedPhone = !isMissingGuestPhone(dep.guest_phone)
+            ? cleanGuestPhone(dep.guest_phone)
+            : (billing.phone || cleanGuestPhone(meta.guest_phone) || null);
+          const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(dep.id))}`, {
+            method: 'PATCH',
+            headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+            body: JSON.stringify({
+              guest_name: hydratedName,
+              guest_email: hydratedEmail,
+              guest_phone: hydratedPhone,
+              deposit_status: 'collected',
+              deposit_charge_id: chargeId || dep.deposit_charge_id || null,
+              updated_at: nowIso,
+            }),
+          });
+          await assertDbOk(patchDepRes, 'patch_standalone_deposit_collected');
+        }
       }
     } else if (eventType === 'payment_intent.payment_failed') {
       const piId = String(obj.id || '');
@@ -407,39 +501,129 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
       const refundId = isRefundObj ? cleanStr(obj.id, 120) : null;
       const chargeId = isRefundObj ? cleanStr(obj.charge, 120) : cleanStr(obj.id, 120);
       const piId = cleanStr(obj.payment_intent, 120);
+      eventPiId = piId;
+      eventChargeId = chargeId;
+      eventRefundId = refundId;
+
       const dep = await findDepositRecord(supabaseUrl, dbHeaders, { paymentIntentId: piId, chargeId, refundId }, fetchImpl);
       if (dep) {
-        const refundedCents = isRefundObj
-          ? (String(obj.status || '') === 'succeeded' ? Number(obj.amount || dep.refunded_amount_cents || 0) : Number(dep.refunded_amount_cents || 0))
-          : Number(obj.amount_refunded || dep.refunded_amount_cents || 0);
-        const fullRefund = refundedCents >= Number(dep.deposit_amount_cents || 0) && Number(dep.deposit_amount_cents || 0) > 0;
-        const newStatus = fullRefund ? 'refunded' : (refundedCents > 0 ? 'partially_refunded' : dep.deposit_status);
-        const patchBody: Record<string, unknown> = {
-          deposit_status: newStatus,
-          refunded_amount_cents: refundedCents,
-          updated_at: nowIso,
-        };
-        if (fullRefund) patchBody.deposit_released_at = nowIso;
-        if (refundId) patchBody.stripe_refund_id = refundId;
+        const depositCap = Number(dep.deposit_amount_cents || 0);
+        const chargeAmountCents = isRefundObj ? 0 : Number(obj.amount || 0);
+        let depositRefundedCents = 0;
+        let depositRefundId: string | null = null;
 
-        const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(dep.id))}`, {
-          method: 'PATCH',
-          headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-          body: JSON.stringify(patchBody),
-        });
-        await assertDbOk(patchDepRes, 'patch_deposit_refund_state');
+        if (isRefundObj) {
+          const rStatus = String(obj.status || '').toLowerCase();
+          if (rStatus === 'succeeded' && isDepositAttributedRefund(obj, dep, chargeAmountCents)) {
+            const refundAmt = Math.max(0, Math.round(Number(obj.amount || 0)));
+            const alreadyRecordedSame = refundId && (refundId === dep.stripe_refund_id || refundId === dep.deposit_refund_id);
+            const base = alreadyRecordedSame ? 0 : Number(dep.refunded_amount_cents || 0);
+            depositRefundedCents = Math.min(depositCap, base + refundAmt);
+            depositRefundId = refundId;
+          }
+        } else {
+          let refundsData = Array.isArray((obj.refunds as Record<string, unknown> | undefined)?.data)
+            ? ((obj.refunds as Record<string, unknown>).data as Array<Record<string, unknown>>)
+            : null;
+          if (!refundsData && stripeSecret && chargeId) {
+            const listRes = await fetchImpl(`https://api.stripe.com/v1/refunds?charge=${encodeURIComponent(chargeId)}&limit=100`, {
+              headers: { 'Authorization': `Bearer ${stripeSecret}` },
+            }).catch(() => null);
+            if (listRes?.ok) {
+              const listJson = await listRes.json().catch(() => null);
+              if (Array.isArray(listJson?.data)) refundsData = listJson.data;
+            }
+          }
+          if (refundsData) {
+            let sum = 0;
+            for (const r of refundsData) {
+              const st = String(r?.status || '').toLowerCase();
+              if (st === 'failed' || st === 'canceled') continue;
+              if (!isDepositAttributedRefund(r, dep, chargeAmountCents)) continue;
+              sum += Math.max(0, Math.round(Number(r?.amount || 0)));
+              if (!depositRefundId && r?.id) depositRefundId = cleanStr(r.id, 120);
+            }
+            depositRefundedCents = Math.min(depositCap, sum);
+          } else if ((!dep.booking_ref && !dep.booking_id) || (chargeAmountCents > 0 && chargeAmountCents === depositCap)) {
+            // Standalone deposit-only charge without expanded refund list
+            depositRefundedCents = Math.min(depositCap, Math.max(0, Math.round(Number(obj.amount_refunded || 0))));
+          }
+        }
 
-        if (piId) {
-          const bkPatch: Record<string, unknown> = { deposit_status: newStatus, updated_at: nowIso };
-          if (fullRefund) bkPatch.deposit_released_at = nowIso;
-          const patchBkRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`, {
+        if (depositRefundedCents > 0) {
+          if (depositRefundId) eventRefundId = depositRefundId;
+          const fullRefund = depositCap > 0 && depositRefundedCents >= depositCap;
+          const newStatus = fullRefund ? 'refunded_full' : 'refunded_partial';
+          const patchBody: Record<string, unknown> = {
+            deposit_status: newStatus,
+            refunded_amount_cents: depositRefundedCents,
+            refunded_at: nowIso,
+            updated_at: nowIso,
+          };
+          if (depositRefundId) {
+            patchBody.stripe_refund_id = depositRefundId;
+            patchBody.deposit_refund_id = depositRefundId;
+          }
+
+          const patchDepRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(String(dep.id))}`, {
             method: 'PATCH',
             headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-            body: JSON.stringify(bkPatch),
+            body: JSON.stringify(patchBody),
           });
-          await assertDbOk(patchBkRes, 'patch_booking_refund_state');
+          await assertDbOk(patchDepRes, 'patch_deposit_refund_state');
+
+          const bkFilter = piId
+            ? `stripe_payment_intent_id=eq.${encodeURIComponent(piId)}`
+            : (dep.booking_ref ? `booking_ref=eq.${encodeURIComponent(String(dep.booking_ref))}` : '');
+          if (bkFilter) {
+            const bkPatch: Record<string, unknown> = {
+              deposit_status: newStatus,
+              refunded_amount_cents: depositRefundedCents,
+              refunded_at: nowIso,
+              updated_at: nowIso,
+            };
+            if (fullRefund) bkPatch.deposit_released_at = nowIso;
+            if (depositRefundId) {
+              bkPatch.stripe_refund_id = depositRefundId;
+              bkPatch.deposit_refund_id = depositRefundId;
+            }
+            const patchBkRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?${bkFilter}`, {
+              method: 'PATCH',
+              headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+              body: JSON.stringify(bkPatch),
+            });
+            await assertDbOk(patchBkRes, 'patch_booking_refund_state');
+          }
         }
       }
+    }
+
+    // 2. Record completed event ONLY after all work succeeded. payload_summary holds ZERO guest PII.
+    if (eventId) {
+      const payloadSummary: Record<string, unknown> = {
+        event_type: eventType,
+        object_id: cleanStr(obj.id, 120),
+        status: cleanStr(obj.status, 60),
+        amount_cents: Number(obj.amount_received ?? obj.amount_refunded ?? obj.amount ?? 0),
+        currency: cleanStr(obj.currency, 10),
+        booking_ref: cleanStr(meta.booking_ref, 80),
+        deposit_ref: cleanStr(meta.deposit_ref, 80),
+        checkout_mode: cleanStr(meta.checkout_mode, 40),
+      };
+      const evRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_payment_events?on_conflict=stripe_event_id`, {
+        method: 'POST',
+        headers: { ...dbHeaders, 'Prefer': 'return=representation,resolution=ignore-duplicates' },
+        body: JSON.stringify({
+          stripe_event_id: eventId,
+          event_type: eventType,
+          payment_intent_id: eventPiId,
+          charge_id: eventChargeId,
+          refund_id: eventRefundId,
+          payload_summary: payloadSummary,
+          received_at: nowIso,
+        }),
+      });
+      await assertDbOk(evRes, 'insert_ovr_payment_events');
     }
 
     return new Response(JSON.stringify({ received: true, eventId, eventType }), {

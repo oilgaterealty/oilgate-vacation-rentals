@@ -8,15 +8,11 @@ import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILAB
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
-  'https://www.oilgaterealty.com',
-  'https://oilgaterealty.com',
   'https://oilgaterealty.github.io',
   'http://127.0.0.1:4173',
   'http://localhost:4173',
   'http://127.0.0.1:3000',
-  'http://localhost:3000',
-  'http://localhost:8080',
-  'http://127.0.0.1:8080'
+  'http://localhost:3000'
 ]);
 
 const PROPERTIES: Record<string, { name: string; streetAddress: string; maxGuests: number }> = {
@@ -599,23 +595,31 @@ export async function handleCreatePaymentIntent(
     totalCents
   };
 
-  // Refuse payment creation if page showed a different total than the server total
+  // Refuse payment creation if page is outdated (missing expectedTotalCents) or showed a different total
   if (checkoutMode !== 'security_deposit_only') {
     const rawExpectedTotal = body.expectedTotalCents ?? body.clientTotalCents;
     const rawExpectedStay = body.expectedStayTotalCents;
-    if (rawExpectedTotal !== undefined && rawExpectedTotal !== null && rawExpectedTotal !== '') {
-      const expectedTotalNum = Number(rawExpectedTotal);
-      if (!Number.isInteger(expectedTotalNum) || expectedTotalNum !== totalCents) {
-        return jsonResponse(
-          {
-            error: 'Your stay price just updated. Please review the new total and confirm again.',
-            code: 'price_changed',
-            quote: authoritativeQuote
-          },
-          409,
-          origin
-        );
-      }
+    if (rawExpectedTotal === undefined || rawExpectedTotal === null || rawExpectedTotal === '') {
+      return jsonResponse(
+        {
+          error: 'Please refresh this page to see the current price.',
+          code: 'page_outdated'
+        },
+        409,
+        origin
+      );
+    }
+    const expectedTotalNum = Number(rawExpectedTotal);
+    if (!Number.isInteger(expectedTotalNum) || expectedTotalNum !== totalCents) {
+      return jsonResponse(
+        {
+          error: 'Your stay price just updated. Please review the new total and confirm again.',
+          code: 'price_changed',
+          quote: authoritativeQuote
+        },
+        409,
+        origin
+      );
     }
     if (rawExpectedStay !== undefined && rawExpectedStay !== null && rawExpectedStay !== '') {
       const expectedStayNum = Number(rawExpectedStay);
@@ -688,7 +692,7 @@ export async function handleCreatePaymentIntent(
   if (pointsRedeemed > 0) {
     formParams.set('metadata[points_redeemed]', String(pointsRedeemed));
     formParams.set('metadata[points_discount_cents]', String(pointsDiscountCents));
-    formParams.set('metadata[points_pending_deduction]', 'true');
+    formParams.set('metadata[points_pending_deduction]', String(pointsRedeemed));
   }
   if (referralCode) formParams.set('metadata[referral_code]', referralCode);
   if (lodgifyReservationId) formParams.set('metadata[lodgify_reservation_id]', lodgifyReservationId);
@@ -711,7 +715,7 @@ export async function handleCreatePaymentIntent(
     formParams.set('metadata[guests]', String(guests));
   }
 
-  const idempotencyKey = `ovr4-${bookingRef}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
+  const idempotencyKey = `ovr4-${bookingRef || depositRef || 'dep'}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
 
   const stripeRes = await fetchImpl('https://api.stripe.com/v1/payment_intents', {
     method: 'POST',

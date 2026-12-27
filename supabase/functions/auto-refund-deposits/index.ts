@@ -1,9 +1,10 @@
 // Supabase Edge Function: auto-refund-deposits
 // Scheduled automatic refund runner for stay-tied refundable security deposits.
 // Clean stays require ZERO host action: every collected deposit where
-// now() >= auto_refund_at AND claim_hold = false AND stripe_refund_id IS NULL
-// is automatically refunded in full via Stripe Refunds API with deterministic
-// Idempotency-Key (`ovr-auto-refund-<deposit_id>`).
+// now() >= auto_refund_at AND claim_hold = false AND refund IDs are null is
+// automatically refunded via Stripe (checking existing Stripe refunds first to
+// prevent double refunds) or via PayPal capture refund API for `paypal:` deposits
+// with a fixed PayPal-Request-Id per deposit.
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -12,6 +13,12 @@ const ALLOWED_ORIGINS = new Set([
   'http://localhost:4173',
   'http://127.0.0.1:3000',
   'http://localhost:3000'
+]);
+
+const DEPOSIT_REFUND_PURPOSES = new Set([
+  'auto_refundable_security_deposit_refund',
+  'damage_claim_resolution_refund',
+  'security_deposit_refund'
 ]);
 
 function corsHeaders(origin: string | null): Record<string, string> {
@@ -72,6 +79,79 @@ async function assertPatchOk(res: Response, label: string): Promise<void> {
   }
 }
 
+function isDepositAttributedStripeRefund(r: Record<string, unknown>, row: DepositRow): boolean {
+  const meta = (r?.metadata || {}) as Record<string, unknown>;
+  const purpose = String(meta.purpose || '').trim();
+  if (meta.deposit_id && String(meta.deposit_id) === String(row.id)) return true;
+  if (meta.deposit_ref && String(meta.deposit_ref) === String(row.deposit_ref)) return true;
+  if (DEPOSIT_REFUND_PURPOSES.has(purpose)) return true;
+  if (purpose) return false;
+  return !row.booking_ref && !row.booking_id;
+}
+
+async function findExistingStripeDepositRefunds(
+  stripeSecret: string,
+  row: DepositRow,
+  fetchImpl: typeof fetch
+): Promise<{ totalCents: number; latestRefundId: string | null; latestChargeId: string | null }> {
+  const queryParam = row.deposit_payment_intent_id
+    ? `payment_intent=${encodeURIComponent(row.deposit_payment_intent_id)}`
+    : (row.deposit_charge_id ? `charge=${encodeURIComponent(row.deposit_charge_id)}` : '');
+  if (!queryParam) return { totalCents: 0, latestRefundId: null, latestChargeId: null };
+
+  const res = await fetchImpl(`https://api.stripe.com/v1/refunds?${queryParam}&limit=100`, {
+    headers: { 'Authorization': `Bearer ${stripeSecret}` }
+  });
+  if (!res.ok) return { totalCents: 0, latestRefundId: null, latestChargeId: null };
+  const json = await res.json().catch(() => null);
+  const items = Array.isArray(json?.data) ? (json.data as Array<Record<string, unknown>>) : [];
+  let sum = 0;
+  let latestRefundId: string | null = null;
+  let latestChargeId: string | null = null;
+  for (const r of items) {
+    const st = String(r?.status || '').toLowerCase();
+    if (st === 'failed' || st === 'canceled') continue;
+    if (!isDepositAttributedStripeRefund(r, row)) continue;
+    sum += Math.max(0, Math.round(Number(r?.amount || 0)));
+    if (!latestRefundId && typeof r?.id === 'string') latestRefundId = r.id;
+    if (!latestChargeId && typeof r?.charge === 'string') latestChargeId = r.charge;
+  }
+  return {
+    totalCents: Math.min(Number(row.deposit_amount_cents || 0), sum),
+    latestRefundId,
+    latestChargeId
+  };
+}
+
+async function getPayPalAccessToken(
+  clientId: string,
+  clientSecret: string,
+  apiBase: string,
+  fetchImpl: typeof fetch
+): Promise<string | null> {
+  const basic = btoa(`${clientId}:${clientSecret}`);
+  const res = await fetchImpl(`${apiBase}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: { Authorization: `Basic ${basic}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'grant_type=client_credentials'
+  });
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  return data?.access_token ? String(data.access_token) : null;
+}
+
+function bookingFilterForRow(row: DepositRow): string | null {
+  if (row.booking_ref) return `booking_ref=eq.${encodeURIComponent(row.booking_ref)}`;
+  if (row.deposit_payment_intent_id?.startsWith('paypal-order:')) {
+    const ordId = row.deposit_payment_intent_id.slice('paypal-order:'.length);
+    return `paypal_order_id=eq.${encodeURIComponent(ordId)}`;
+  }
+  if (row.deposit_payment_intent_id) {
+    return `stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`;
+  }
+  return null;
+}
+
 export interface AutoRefundDeps {
   fetchImpl?: typeof fetch;
   env?: (key: string) => string | undefined;
@@ -115,12 +195,13 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
 
   const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
   const stripeMode = getEnv('STRIPE_MODE') === 'live' ? 'live' : 'test';
-  if (!stripeSecret) {
-    return jsonResponse({ error: 'Stripe secret key is not configured.' }, 503, origin);
-  }
   if (stripeMode !== 'live' && stripeSecret.startsWith('sk_live_')) {
     return jsonResponse({ error: 'Refused live Stripe secret key while STRIPE_MODE is not live.' }, 500, origin);
   }
+
+  const paypalClientId = getEnv('PAYPAL_CLIENT_ID') || '';
+  const paypalClientSecret = getEnv('PAYPAL_CLIENT_SECRET') || '';
+  const paypalApiBase = getEnv('PAYPAL_API_BASE') || 'https://api-m.paypal.com';
 
   if (!supabaseUrl || !serviceRoleKey) {
     return jsonResponse({ error: 'Supabase service configuration is missing.' }, 503, origin);
@@ -172,6 +253,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
   let checked = 0;
   let refunded = 0;
   let skippedClaimHold = 0;
+  let paypalAccessToken: string | null = null;
   const errors: Array<{ depositId: string; depositRef: string; error: string }> = [];
   const refundedDeposits: Array<{
     depositId: string;
@@ -179,6 +261,8 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
     amountCents: number;
     refundId?: string;
     idempotencyKey: string;
+    provider?: 'stripe' | 'paypal';
+    recordedExisting?: boolean;
     dryRun?: boolean;
   }> = [];
 
@@ -199,100 +283,202 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       continue;
     }
 
-    const alreadyRefunded = Number(row.refunded_amount_cents || 0);
-    const remainingCents = Number(row.deposit_amount_cents || 0) - alreadyRefunded;
-    if (!Number.isInteger(remainingCents) || remainingCents <= 0) {
+    const depositCap = Number(row.deposit_amount_cents || 0);
+    const alreadyRefundedDb = Math.max(0, Number(row.refunded_amount_cents || 0));
+    const remainingDb = depositCap - alreadyRefundedDb;
+    if (!Number.isInteger(remainingDb) || remainingDb <= 0) {
       continue;
     }
 
-    const idempotencyKey = `ovr-auto-refund-${row.id}`.slice(0, 120);
+    const isPaypalDeposit =
+      (typeof row.deposit_charge_id === 'string' && row.deposit_charge_id.startsWith('paypal:')) ||
+      (typeof row.deposit_payment_intent_id === 'string' && row.deposit_payment_intent_id.startsWith('paypal-order:'));
+
+    const idempotencyKey = isPaypalDeposit
+      ? `ovr-pp-auto-refund-${row.id}`.slice(0, 120)
+      : `ovr-auto-refund-${row.id}`.slice(0, 120);
 
     if (dryRun) {
       refundedDeposits.push({
         depositId: row.id,
         depositRef: row.deposit_ref,
-        amountCents: remainingCents,
+        amountCents: remainingDb,
         idempotencyKey,
+        provider: isPaypalDeposit ? 'paypal' : 'stripe',
         dryRun: true
       });
       continue;
     }
 
-    if (!row.deposit_payment_intent_id && !row.deposit_charge_id) {
-      const missingErr = 'Deposit record is missing a Stripe PaymentIntent or Charge ID.';
+    const recordError = async (errMsg: string) => {
       await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
         headers: dbHeaders,
         body: JSON.stringify({
           auto_refund_attempted_at: nowIso,
-          auto_refund_error: missingErr,
+          auto_refund_error: errMsg.slice(0, 500),
           updated_at: nowIso
         })
       }), 'ovr_security_deposits');
-      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: missingErr });
-      continue;
-    }
-
-    const formParams = new URLSearchParams();
-    if (row.deposit_payment_intent_id) {
-      formParams.set('payment_intent', row.deposit_payment_intent_id);
-    } else if (row.deposit_charge_id) {
-      formParams.set('charge', row.deposit_charge_id);
-    }
-    formParams.set('amount', String(remainingCents));
-    formParams.set('reason', 'requested_by_customer');
-    formParams.set('metadata[purpose]', 'auto_refundable_security_deposit_refund');
-    formParams.set('metadata[auto_refund]', 'true');
-    formParams.set('metadata[deposit_id]', row.id);
-    formParams.set('metadata[deposit_ref]', row.deposit_ref);
-    formParams.set('metadata[property_id]', row.property_id);
-    if (row.checkout_date) {
-      formParams.set('metadata[checkout_date]', row.checkout_date);
-    }
-    if (row.lodgify_reservation_id) {
-      formParams.set('metadata[lodgify_reservation_id]', row.lodgify_reservation_id);
-    }
+      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: errMsg.slice(0, 500) });
+    };
 
     try {
-      const stripeRes = await fetchImpl('https://api.stripe.com/v1/refunds', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${stripeSecret}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Idempotency-Key': idempotencyKey
-        },
-        body: formParams.toString()
-      });
+      const bkFilter = bookingFilterForRow(row);
 
-      const stripeRefund = await stripeRes.json().catch(() => ({}));
-      if (!stripeRes.ok || !stripeRefund?.id) {
-        const stripeErr = String(stripeRefund?.error?.message || `Stripe refund failed (HTTP ${stripeRes.status}).`).slice(0, 500);
+      if (isPaypalDeposit) {
+        if (!row.deposit_charge_id || !row.deposit_charge_id.startsWith('paypal:')) {
+          await recordError('PayPal deposit is missing its capture ID (paypal:<captureId>).');
+          continue;
+        }
+        if (!paypalClientId || !paypalClientSecret) {
+          await recordError('PayPal credentials are not configured for deposit refund.');
+          continue;
+        }
+        if (!paypalAccessToken) {
+          paypalAccessToken = await getPayPalAccessToken(paypalClientId, paypalClientSecret, paypalApiBase, fetchImpl);
+        }
+        if (!paypalAccessToken) {
+          await recordError('Failed to authenticate with PayPal API.');
+          continue;
+        }
+
+        const captureId = row.deposit_charge_id.slice('paypal:'.length).trim();
+        const ppRes = await fetchImpl(`${paypalApiBase}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${paypalAccessToken}`,
+            'Content-Type': 'application/json',
+            'PayPal-Request-Id': idempotencyKey
+          },
+          body: JSON.stringify({
+            amount: {
+              value: (remainingDb / 100).toFixed(2),
+              currency_code: 'USD'
+            }
+          })
+        });
+        const ppRefund = await ppRes.json().catch(() => ({}));
+        if (!ppRes.ok || !ppRefund?.id) {
+          await recordError(String(ppRefund?.message || `PayPal refund failed (HTTP ${ppRes.status}).`));
+          continue;
+        }
+
         await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
           headers: dbHeaders,
           body: JSON.stringify({
+            deposit_status: 'refunded_full',
+            deposit_refund_id: String(ppRefund.id),
+            refunded_amount_cents: depositCap,
+            refunded_at: nowIso,
             auto_refund_attempted_at: nowIso,
-            auto_refund_error: stripeErr,
+            auto_refund_error: null,
             updated_at: nowIso
           })
         }), 'ovr_security_deposits');
-        errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: stripeErr });
+
+        if (bkFilter) {
+          await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?${bkFilter}`, {
+            method: 'PATCH',
+            headers: dbHeaders,
+            body: JSON.stringify({
+              deposit_status: 'refunded_full',
+              deposit_released_at: nowIso,
+              deposit_refund_id: String(ppRefund.id),
+              refunded_amount_cents: depositCap,
+              refunded_at: nowIso,
+              updated_at: nowIso
+            })
+          }), 'ovr_bookings');
+        }
+
+        refunded += 1;
+        refundedDeposits.push({
+          depositId: row.id,
+          depositRef: row.deposit_ref,
+          amountCents: remainingDb,
+          refundId: String(ppRefund.id),
+          idempotencyKey,
+          provider: 'paypal'
+        });
         continue;
       }
 
-      const resolvedChargeId =
-        typeof stripeRefund.charge === 'string' ? stripeRefund.charge : row.deposit_charge_id;
+      // Stripe deposit path
+      if (!stripeSecret) {
+        await recordError('Stripe secret key is not configured.');
+        continue;
+      }
+      if (!row.deposit_payment_intent_id && !row.deposit_charge_id) {
+        await recordError('Deposit record is missing a Stripe PaymentIntent or Charge ID.');
+        continue;
+      }
+
+      // FIX 2: Check Stripe for existing deposit refunds BEFORE issuing a new refund.
+      const existingStripe = await findExistingStripeDepositRefunds(stripeSecret, row, fetchImpl);
+      const effectiveAlready = Math.min(depositCap, Math.max(alreadyRefundedDb, existingStripe.totalCents));
+      const remainingCents = Math.max(0, depositCap - effectiveAlready);
+
+      let refundId: string;
+      let resolvedChargeId = existingStripe.latestChargeId || row.deposit_charge_id;
+      let recordedExisting = false;
+
+      if (remainingCents === 0 && existingStripe.latestRefundId) {
+        refundId = existingStripe.latestRefundId;
+        recordedExisting = true;
+      } else if (remainingCents <= 0) {
+        await recordError('Deposit already fully refunded according to Stripe records.');
+        continue;
+      } else {
+        const formParams = new URLSearchParams();
+        if (row.deposit_payment_intent_id) {
+          formParams.set('payment_intent', row.deposit_payment_intent_id);
+        } else if (row.deposit_charge_id) {
+          formParams.set('charge', row.deposit_charge_id);
+        }
+        formParams.set('amount', String(remainingCents));
+        formParams.set('reason', 'requested_by_customer');
+        formParams.set('metadata[purpose]', 'auto_refundable_security_deposit_refund');
+        formParams.set('metadata[auto_refund]', 'true');
+        formParams.set('metadata[deposit_id]', row.id);
+        formParams.set('metadata[deposit_ref]', row.deposit_ref);
+        formParams.set('metadata[property_id]', row.property_id);
+        if (row.checkout_date) {
+          formParams.set('metadata[checkout_date]', row.checkout_date);
+        }
+        if (row.lodgify_reservation_id) {
+          formParams.set('metadata[lodgify_reservation_id]', row.lodgify_reservation_id);
+        }
+
+        const stripeRes = await fetchImpl('https://api.stripe.com/v1/refunds', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${stripeSecret}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Idempotency-Key': idempotencyKey
+          },
+          body: formParams.toString()
+        });
+
+        const stripeRefund = await stripeRes.json().catch(() => ({}));
+        if (!stripeRes.ok || !stripeRefund?.id) {
+          await recordError(String(stripeRefund?.error?.message || `Stripe refund failed (HTTP ${stripeRes.status}).`));
+          continue;
+        }
+        refundId = String(stripeRefund.id);
+        if (typeof stripeRefund.charge === 'string') resolvedChargeId = stripeRefund.charge;
+      }
 
       await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
         headers: dbHeaders,
         body: JSON.stringify({
           deposit_status: 'refunded_full',
-          deposit_released_at: nowIso,
           deposit_charge_id: resolvedChargeId,
-          deposit_refund_id: stripeRefund.id,
-          stripe_refund_id: stripeRefund.id,
-          refunded_amount_cents: row.deposit_amount_cents,
+          deposit_refund_id: refundId,
+          stripe_refund_id: refundId,
+          refunded_amount_cents: depositCap,
           refunded_at: nowIso,
           auto_refund_attempted_at: nowIso,
           auto_refund_error: null,
@@ -300,24 +486,21 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         })
       }), 'ovr_security_deposits');
 
-      if (row.deposit_payment_intent_id) {
-        await fetchImpl(
-          `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(row.deposit_payment_intent_id)}`,
-          {
-            method: 'PATCH',
-            headers: dbHeaders,
-            body: JSON.stringify({
-              deposit_status: 'refunded_full',
-              deposit_released_at: nowIso,
-              deposit_charge_id: resolvedChargeId,
-              deposit_refund_id: stripeRefund.id,
-              stripe_refund_id: stripeRefund.id,
-              refunded_amount_cents: row.deposit_amount_cents,
-              refunded_at: nowIso,
-              updated_at: nowIso
-            })
-          }
-        );
+      if (bkFilter) {
+        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings?${bkFilter}`, {
+          method: 'PATCH',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            deposit_status: 'refunded_full',
+            deposit_released_at: nowIso,
+            deposit_charge_id: resolvedChargeId,
+            deposit_refund_id: refundId,
+            stripe_refund_id: refundId,
+            refunded_amount_cents: depositCap,
+            refunded_at: nowIso,
+            updated_at: nowIso
+          })
+        }), 'ovr_bookings');
       }
 
       refunded += 1;
@@ -325,21 +508,13 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         depositId: row.id,
         depositRef: row.deposit_ref,
         amountCents: remainingCents,
-        refundId: stripeRefund.id,
-        idempotencyKey
+        refundId,
+        idempotencyKey,
+        provider: 'stripe',
+        ...(recordedExisting ? { recordedExisting: true } : {})
       });
     } catch (err) {
-      const errMsg = String(err instanceof Error ? err.message : err || 'Unexpected auto-refund error.').slice(0, 500);
-      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
-        method: 'PATCH',
-        headers: dbHeaders,
-        body: JSON.stringify({
-          auto_refund_attempted_at: nowIso,
-          auto_refund_error: errMsg,
-          updated_at: nowIso
-        })
-      }), 'ovr_security_deposits');
-      errors.push({ depositId: row.id, depositRef: row.deposit_ref, error: errMsg });
+      await recordError(String(err instanceof Error ? err.message : err || 'Unexpected auto-refund error.'));
     }
   }
 
