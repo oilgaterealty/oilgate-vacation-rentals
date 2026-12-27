@@ -633,3 +633,327 @@ test('5B Item 13 (webhook): refund.updated settled settles matching op_deposit_r
   assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-refund:dep-5b-13w:1')?.event_type, 'op_deposit_refund:settled');
   assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-13w')?.event_type, 'op_deposit_review:resolved');
 });
+
+// ============================================================================
+// GROUP C: refund-security-deposit (#1, #3, #5, #10, #11, #12, #13)
+// ============================================================================
+
+function makeClaimReq(body) {
+  return new Request('https://fake.local/refund-security-deposit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ADMIN_TOKEN}` },
+    body: JSON.stringify(body)
+  });
+}
+
+test('5B Item 12 (claim tool): pause_claim_hold accepts refunded_partial and resolve_partial_refund enforces remaining cap', async () => {
+  const { handleRefundSecurityDeposit } = await import('../supabase/functions/refund-security-deposit/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-5b-12c', booking_ref: 'OVR-BK-5B-12C', property_id: '603326',
+        checkout_mode: 'stay_with_deposit', arrival: '2027-03-01', departure: '2027-03-03',
+        nights: 2, guests: 2, guest_name: 'Fake Guest', guest_email: 'c12@example.invalid',
+        nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+        total_cents: 40000, payment_status: 'paid', deposit_status: 'refunded_partial',
+        refunded_amount_cents: 4000, stripe_payment_intent_id: 'pi_5b_12c'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-5b-12c', deposit_ref: 'OVR-DEP-5B-12C', booking_id: 'bk-5b-12c', booking_ref: 'OVR-BK-5B-12C',
+        property_id: '603326', guest_name: 'Fake Guest', guest_email: 'c12@example.invalid',
+        deposit_amount_cents: 10000, refunded_amount_cents: 4000, deposit_status: 'refunded_partial',
+        claim_hold: false, deposit_payment_intent_id: 'pi_5b_12c', deposit_charge_id: 'ch_5b_12c'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:deposit-ledger:dep-5b-12c',
+        event_type: 'op_deposit_ledger:1',
+        charge_id: 'dep:dep-5b-12c',
+        payload_summary: {
+          deposit_id: 'dep-5b-12c', seq: 1, settled_cents: 4000, pending_cents: 0, reserved_cents: 4000,
+          refunds: { re_5b_12c_1: { cents: 4000, state: 'settled', source: 'stripe' } }
+        }
+      }]
+    }
+  });
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({
+        data: [{ id: 're_5b_12c_1', amount: 4000, status: 'succeeded', charge: 'ch_5b_12c', metadata: { deposit_id: 'dep-5b-12c', purpose: 'damage_claim_resolution_refund' } }],
+        has_more: false
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 200 });
+  };
+  const rHold = await handleRefundSecurityDeposit(
+    makeClaimReq({ depositId: 'dep-5b-12c', action: 'pause_claim_hold', claimHoldReason: 'follow-up inspection' }),
+    { env: makeEnv(), now: () => now, fetchImpl }
+  );
+  assert.equal(rHold.status, 200);
+  assert.equal(db.tables.ovr_security_deposits[0].claim_hold, true);
+
+  const rOver = await handleRefundSecurityDeposit(
+    makeClaimReq({ depositId: 'dep-5b-12c', action: 'resolve_partial_refund', refundAmountCents: 6001 }),
+    { env: makeEnv(), now: () => now, fetchImpl }
+  );
+  assert.equal(rOver.status, 400);
+});
+
+test('5B Items 3 & 5 (claim tool): classify_refund settles ambiguous Stripe and PayPal refunds as stay or deposit', async () => {
+  const { handleRefundSecurityDeposit } = await import('../supabase/functions/refund-security-deposit/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+
+  // Case A: Stripe refund classified as "stay" clears review + auto_refund_error without counting toward deposit
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          id: 'bk-5b-cls-s', booking_ref: 'OVR-BK-5B-CLS-S', property_id: '603326',
+          checkout_mode: 'stay_with_deposit', arrival: '2027-03-01', departure: '2027-03-03',
+          nights: 2, guests: 2, guest_name: 'Fake Guest', guest_email: 'cs@example.invalid',
+          nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+          total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+          stripe_payment_intent_id: 'pi_5b_cls_s'
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-5b-cls-s', deposit_ref: 'OVR-DEP-5B-CLS-S', booking_id: 'bk-5b-cls-s', booking_ref: 'OVR-BK-5B-CLS-S',
+          property_id: '603326', guest_name: 'Fake Guest', guest_email: 'cs@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          deposit_payment_intent_id: 'pi_5b_cls_s', deposit_charge_id: 'ch_5b_cls_s',
+          auto_refund_error: 'ambiguous_refund_attribution'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-review:dep-5b-cls-s',
+          event_type: 'op_deposit_review:needs_review',
+          charge_id: 'dep:dep-5b-cls-s',
+          refund_id: 're_amb_stay',
+          payload_summary: { deposit_id: 'dep-5b-cls-s', deposit_ref: 'OVR-DEP-5B-CLS-S', reason_code: 'ambiguous_refund_attribution' }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds/re_amb_stay')) {
+        return new Response(JSON.stringify({ id: 're_amb_stay', amount: 5000, status: 'succeeded', charge: 'ch_5b_cls_s', payment_intent: 'pi_5b_cls_s' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleRefundSecurityDeposit(
+      makeClaimReq({ depositId: 'dep-5b-cls-s', action: 'classify_refund', refundId: 're_amb_stay', attribution: 'stay' }),
+      { env: makeEnv(), now: () => now, fetchImpl }
+    );
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.attribution, 'stay');
+    assert.equal(db.tables.ovr_security_deposits[0].auto_refund_error, null);
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 0);
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-cls-s')?.event_type, 'op_deposit_review:resolved');
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:refund-attribution:dep-5b-cls-s:re_amb_stay')?.event_type, 'op_refund_attribution:stay');
+  }
+
+  // Case B: PayPal refund classified as "deposit" records settled amount, updates booking, closes review
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_bookings: [{
+          id: 'bk-5b-cls-p', booking_ref: 'OVR-BK-5B-CLS-P', property_id: '603326',
+          checkout_mode: 'stay_with_deposit', arrival: '2027-03-01', departure: '2027-03-03',
+          nights: 2, guests: 2, guest_name: 'Fake Guest', guest_email: 'cp@example.invalid',
+          nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+          total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+          paypal_order_id: 'ORD_5B_CLS_P'
+        }],
+        ovr_security_deposits: [{
+          id: 'dep-5b-cls-p', deposit_ref: 'OVR-DEP-5B-CLS-P', booking_id: 'bk-5b-cls-p', booking_ref: 'OVR-BK-5B-CLS-P',
+          property_id: '603326', guest_name: 'Fake Guest', guest_email: 'cp@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          deposit_payment_intent_id: 'paypal-order:ORD_5B_CLS_P', deposit_charge_id: 'paypal:CAP_5B_CLS_P',
+          auto_refund_error: 'ambiguous_refund_attribution'
+        }],
+        ovr_payment_events: [{
+          stripe_event_id: 'op:deposit-review:dep-5b-cls-p',
+          event_type: 'op_deposit_review:needs_review',
+          charge_id: 'dep:dep-5b-cls-p',
+          refund_id: 'PPR_AMB_DEP',
+          payload_summary: { deposit_id: 'dep-5b-cls-p', deposit_ref: 'OVR-DEP-5B-CLS-P', reason_code: 'ambiguous_refund_attribution' }
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'pp_tok' }), { status: 200 });
+      if (u.includes('/v2/payments/captures/CAP_5B_CLS_P')) {
+        return new Response(JSON.stringify({
+          id: 'CAP_5B_CLS_P',
+          status: 'PARTIALLY_REFUNDED',
+          amount: { value: '400.00', currency_code: 'USD' },
+          refunds: [{ id: 'PPR_AMB_DEP', status: 'COMPLETED', amount: { value: '100.00', currency_code: 'USD' } }]
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleRefundSecurityDeposit(
+      makeClaimReq({ depositId: 'dep-5b-cls-p', action: 'classify_refund', refundId: 'PPR_AMB_DEP', attribution: 'deposit' }),
+      { env: makeEnv(), now: () => now, fetchImpl }
+    );
+    assert.equal(r.status, 200);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'refunded_full');
+    assert.equal(db.tables.ovr_security_deposits[0].refunded_amount_cents, 10000);
+    assert.equal(db.tables.ovr_security_deposits[0].auto_refund_error, null);
+    assert.equal(db.tables.ovr_bookings[0].deposit_status, 'refunded_full');
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-cls-p')?.event_type, 'op_deposit_review:resolved');
+  }
+});
+
+test('5B Items 1, 10, 11 (claim tool): immediate failed refund flags review, 429 stays creating, post-refund ledger failure returns 503', async () => {
+  const { handleRefundSecurityDeposit } = await import('../supabase/functions/refund-security-deposit/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+
+  // Case A: Stripe returns HTTP 200 with status="failed" immediately -> flag review, return 409
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-immfail', deposit_ref: 'OVR-DEP-5B-IMMFAIL', property_id: '603326',
+          guest_name: 'Fake Guest', guest_email: 'imm@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          claim_hold: true, claim_hold_reason: 'damage',
+          deposit_payment_intent_id: 'pi_5b_imm', deposit_charge_id: 'ch_5b_imm'
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 're_imm_fail', status: 'failed', amount: 5000, charge: 'ch_5b_imm' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleRefundSecurityDeposit(
+      makeClaimReq({ depositId: 'dep-5b-immfail', action: 'resolve_partial_refund', refundAmountCents: 5000 }),
+      { env: makeEnv(), now: () => now, fetchImpl }
+    );
+    assert.equal(r.status, 409);
+    const j = await r.json();
+    assert.equal(j.code, 'refund_failed_needs_review');
+    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-immfail')?.event_type, 'op_deposit_review:needs_review');
+  }
+
+  // Case B: Stripe POST returns 429 -> op stays op_deposit_refund:creating (temporary refusal)
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-429c', deposit_ref: 'OVR-DEP-5B-429C', property_id: '603326',
+          guest_name: 'Fake Guest', guest_email: 'c429@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          claim_hold: true, claim_hold_reason: 'damage',
+          deposit_payment_intent_id: 'pi_5b_429c', deposit_charge_id: 'ch_5b_429c'
+        }]
+      }
+    });
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ error: { code: 'rate_limit' } }), { status: 429 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleRefundSecurityDeposit(
+      makeClaimReq({ depositId: 'dep-5b-429c', action: 'resolve_partial_refund', refundAmountCents: 5000 }),
+      { env: makeEnv(), now: () => now, fetchImpl }
+    );
+    assert.equal(r.status, 429);
+    const op = db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-refund:dep-5b-429c:1');
+    assert.equal(op?.event_type, 'op_deposit_refund:creating');
+  }
+
+  // Case C: post-refund ledger write fails -> 503 (never silently writes stale totals)
+  {
+    const db = createStrictFakeSupabase({
+      seed: {
+        ovr_security_deposits: [{
+          id: 'dep-5b-10c', deposit_ref: 'OVR-DEP-5B-10C', property_id: '603326',
+          guest_name: 'Fake Guest', guest_email: 'c10@example.invalid',
+          deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+          claim_hold: true, claim_hold_reason: 'damage',
+          deposit_payment_intent_id: 'pi_5b_10c', deposit_charge_id: 'ch_5b_10c'
+        }]
+      }
+    });
+    let postedRefund = false;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (postedRefund && u.includes('/ovr_payment_events') && (init?.method === 'POST' || init?.method === 'PATCH')) {
+        return new Response('db down', { status: 503 });
+      }
+      if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+      if (u.includes('/v1/refunds') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+      }
+      if (u.includes('/v1/refunds') && init?.method === 'POST') {
+        postedRefund = true;
+        return new Response(JSON.stringify({ id: 're_5b_10c', status: 'succeeded', amount: 5000, charge: 'ch_5b_10c' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    const r = await handleRefundSecurityDeposit(
+      makeClaimReq({ depositId: 'dep-5b-10c', action: 'resolve_partial_refund', refundAmountCents: 5000 }),
+      { env: makeEnv(), now: () => now, fetchImpl }
+    );
+    assert.equal(r.status, 503);
+    assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'collected');
+  }
+});
+
+test('5B Item 13 (claim tool): retain clears auto_refund_error and closes op_deposit_review:needs_review', async () => {
+  const { handleRefundSecurityDeposit } = await import('../supabase/functions/refund-security-deposit/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const db = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-5b-13r', booking_ref: 'OVR-BK-5B-13R', property_id: '603326',
+        checkout_mode: 'stay_with_deposit', arrival: '2027-03-01', departure: '2027-03-03',
+        nights: 2, guests: 2, guest_name: 'Fake Guest', guest_email: 'c13@example.invalid',
+        nightly_rate_cents: 15000, lodging_subtotal_cents: 30000, deposit_amount_cents: 10000,
+        total_cents: 40000, payment_status: 'paid', deposit_status: 'collected',
+        stripe_payment_intent_id: 'pi_5b_13r'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-5b-13r', deposit_ref: 'OVR-DEP-5B-13R', booking_id: 'bk-5b-13r', booking_ref: 'OVR-BK-5B-13R',
+        property_id: '603326', guest_name: 'Fake Guest', guest_email: 'c13@example.invalid',
+        deposit_amount_cents: 10000, refunded_amount_cents: 0, deposit_status: 'collected',
+        claim_hold: true, claim_hold_reason: 'damage', auto_refund_error: 'refund_failed_needs_review',
+        deposit_payment_intent_id: 'pi_5b_13r'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:deposit-review:dep-5b-13r',
+        event_type: 'op_deposit_review:needs_review',
+        charge_id: 'dep:dep-5b-13r',
+        refund_id: 're_5b_13r_fail',
+        payload_summary: { deposit_id: 'dep-5b-13r', deposit_ref: 'OVR-DEP-5B-13R', failed_refund_id: 're_5b_13r_fail', reason_code: 'refund_failed_after_settled' }
+      }]
+    }
+  });
+  const r = await handleRefundSecurityDeposit(
+    makeClaimReq({ depositId: 'dep-5b-13r', action: 'retain', claimHoldReason: 'confirmed damage' }),
+    { env: makeEnv(), now: () => now, fetchImpl: (u, i) => db.handleRequest(u, i) }
+  );
+  assert.equal(r.status, 200);
+  assert.equal(db.tables.ovr_security_deposits[0].deposit_status, 'retained');
+  assert.equal(db.tables.ovr_security_deposits[0].auto_refund_error, null);
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-review:dep-5b-13r')?.event_type, 'op_deposit_review:resolved');
+  assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:deposit-failed-ack:dep-5b-13r:re_5b_13r_fail')?.event_type, 'op_deposit_failed_ack:acked');
+});
