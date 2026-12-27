@@ -659,17 +659,35 @@ export async function handleCreatePaymentIntent(
     const prepPhone = cleanGuestPhone(body.guestPhone) || null;
     const prepReferral = normalizeReferralCode(body.referralCode ?? body.referral_code);
     const prepSaveCard = Boolean(body.saveCard === true && prepOgUser);
+    let prepCustomerId: string | null = null;
+    if (prepSaveCard && prepOgUser) {
+      const custOut = await resolveOrCreateStripeCustomer({
+        stripeSecret,
+        supabaseUrl: requiredDbUrl,
+        serviceRoleKey: requiredDbKey,
+        ogUser: prepOgUser,
+        guestName: prepName,
+        guestEmail: prepEmail,
+        guestPhone: prepPhone || '',
+        saveCard: true,
+        fetchImpl
+      });
+      prepCustomerId = custOut.customerId;
+    }
 
     const updForm = new URLSearchParams();
     if (prepEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(prepEmail)) {
       updForm.set('receipt_email', prepEmail);
     }
+    if (prepSaveCard && prepCustomerId) {
+      updForm.set('customer', prepCustomerId);
+    }
     updForm.set('metadata[guest_name]', prepName);
     if (prepEmail) updForm.set('metadata[guest_email]', prepEmail);
     if (prepPhone) updForm.set('metadata[guest_phone]', prepPhone);
     if (prepReferral) updForm.set('metadata[referral_code]', prepReferral);
-    updForm.set('metadata[save_card]', prepSaveCard ? 'true' : 'false');
-    updForm.set('setup_future_usage', prepSaveCard ? 'off_session' : '');
+    updForm.set('metadata[save_card]', prepSaveCard && prepCustomerId ? 'true' : 'false');
+    updForm.set('setup_future_usage', prepSaveCard && prepCustomerId ? 'off_session' : '');
 
     const updRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(targetPiId)}`, {
       method: 'POST',
@@ -677,7 +695,19 @@ export async function handleCreatePaymentIntent(
       body: updForm.toString()
     }).catch(() => null);
     if (!updRes || !updRes.ok) {
-      safeLog('error', { op: 'prepare_confirm_stripe_update', status: updRes?.status || 503, code: 'pi_update_failed', id: targetPiId });
+      const statusCode = updRes?.status || 503;
+      const errTxt = updRes ? await updRes.text().catch(() => '') : '';
+      // Item 9: if Stripe rejects changing setup_future_usage, cancel the old PI and require rebuild.
+      if (statusCode >= 400 && statusCode < 500 && errTxt.includes('setup_future_usage')) {
+        await cancelUnpaidIntentAndReleasePoints(targetPiId, prepOgUser, 'consent_changed_rebuild');
+        safeLog('error', { op: 'prepare_confirm_consent_rebuild', status: 409, code: 'consent_rebuild_required', id: targetPiId });
+        return jsonResponse(
+          safeErrorPayload('consent_rebuild_required', 'Your save card choice changed. Please confirm again.'),
+          409,
+          origin
+        );
+      }
+      safeLog('error', { op: 'prepare_confirm_stripe_update', status: statusCode, code: 'pi_update_failed', id: targetPiId });
       return jsonResponse(safeErrorPayload('pi_update_failed', 'Unable to update your payment session. Please try again.'), 503, origin);
     }
 
@@ -1072,31 +1102,52 @@ export async function handleCreatePaymentIntent(
         const savedPi = getRes?.ok ? await getRes.json().catch(() => null) : null;
         const savedStatus = String(savedPi?.status || '');
         if (savedPi?.client_secret && ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(savedStatus)) {
-          const sum = claim.row.payload_summary || {};
-          return jsonResponse({
-            clientSecret: savedPi.client_secret,
-            paymentIntentId: savedPi.id || savedPiId,
-            bookingRef: (sum.booking_ref as string | null) ?? null,
-            depositRef: (sum.deposit_ref as string | null) ?? null,
-            checkoutMode,
-            captureMethod: 'automatic',
-            channelSource,
-            lodgifyReservationId: lodgifyReservationId || null,
-            checkinDate: arrival || null,
-            checkoutDate: departure || null,
-            autoRefundAt: depositAmountCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null,
-            autoRefundDelayHours: depositAmountCents > 0 ? autoRefundDelayHours : null,
-            mode: stripeMode,
-            stripeCustomerId: customerId,
-            customerSessionClientSecret,
-            saveCardEnabled: Boolean(saveCard && customerId),
-            referralCode,
-            pointsRedeemed,
-            pointsDiscountCents,
-            quote: authoritativeQuote,
-            previousPaymentIntentCanceled,
-            replayed: true
-          }, 200, origin);
+          // Item 9: keep setup_future_usage synchronized with current saveCard consent on PI reuse.
+          const wantSfu = Boolean(saveCard && customerId);
+          const hasSfu = Boolean(savedPi.setup_future_usage);
+          let consentOk = true;
+          if (wantSfu !== hasSfu) {
+            const syncForm = new URLSearchParams();
+            if (wantSfu && customerId) syncForm.set('customer', customerId);
+            syncForm.set('setup_future_usage', wantSfu ? 'off_session' : '');
+            syncForm.set('metadata[save_card]', wantSfu ? 'true' : 'false');
+            const syncRes = await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(savedPiId)}`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: syncForm.toString()
+            }).catch(() => null);
+            if (!syncRes || !syncRes.ok) {
+              consentOk = false;
+              await cancelUnpaidIntentAndReleasePoints(savedPiId, ogUser, 'consent_changed_rebuild');
+            }
+          }
+          if (consentOk) {
+            const sum = claim.row.payload_summary || {};
+            return jsonResponse({
+              clientSecret: savedPi.client_secret,
+              paymentIntentId: savedPi.id || savedPiId,
+              bookingRef: (sum.booking_ref as string | null) ?? null,
+              depositRef: (sum.deposit_ref as string | null) ?? null,
+              checkoutMode,
+              captureMethod: 'automatic',
+              channelSource,
+              lodgifyReservationId: lodgifyReservationId || null,
+              checkinDate: arrival || null,
+              checkoutDate: departure || null,
+              autoRefundAt: depositAmountCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null,
+              autoRefundDelayHours: depositAmountCents > 0 ? autoRefundDelayHours : null,
+              mode: stripeMode,
+              stripeCustomerId: customerId,
+              customerSessionClientSecret,
+              saveCardEnabled: wantSfu,
+              referralCode,
+              pointsRedeemed,
+              pointsDiscountCents,
+              quote: authoritativeQuote,
+              previousPaymentIntentCanceled,
+              replayed: true
+            }, 200, origin);
+          }
         }
         if (savedStatus === 'succeeded' || savedStatus === 'processing') {
           return jsonResponse(

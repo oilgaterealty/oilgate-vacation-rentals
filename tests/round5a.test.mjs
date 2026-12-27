@@ -2179,3 +2179,115 @@ test('Item 3c: prepare_confirm checks dates+total & saves guest details/referral
     envCli.restore();
   }
 });
+
+// ============================================================================
+// Item 9: Save-card consent honored on reuse and prepare_confirm
+// ============================================================================
+
+test('Item 9: unticking or ticking Save card updates setup_future_usage on reuse and prepare_confirm, or cancels & returns consent_rebuild_required when Stripe rejects', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const userId = 'og-user-item9';
+  const db = createStrictFakeSupabase({
+    seed: {
+      guest_payment_profiles: [{ ogid_user_id: userId, email: 'u9@example.com', stripe_customer_id: 'cus_i9' }]
+    }
+  });
+  let piState = { id: 'pi_i9_1', amount: 52094, status: 'requires_payment_method', client_secret: 'cs_i9_1', setup_future_usage: 'off_session' };
+  const updateBodies = [];
+  let rejectUnset = false;
+  let canceledIds = [];
+  let postCount = 0;
+
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u === `${OGID_SUPABASE_URL}/auth/v1/user`) return new Response(JSON.stringify({ id: userId, email: 'u9@example.com' }), { status: 200 });
+    if (u.startsWith(SUPABASE_URL)) return db.handleRequest(url, init);
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.endsWith('/v1/customer_sessions')) return new Response(JSON.stringify({ client_secret: 'cuss_9' }), { status: 200 });
+    if (u.endsWith('/v1/payment_intents') && init?.method === 'POST') {
+      postCount += 1;
+      const bodyStr = String(init.body || '');
+      const hasSfu = bodyStr.includes('setup_future_usage=off_session');
+      piState = { id: `pi_i9_${postCount}`, amount: 52094, status: 'requires_payment_method', client_secret: `cs_i9_${postCount}`, setup_future_usage: hasSfu ? 'off_session' : null };
+      return new Response(JSON.stringify(piState), { status: 200 });
+    }
+    if (u.endsWith(`/v1/payment_intents/${piState.id}/cancel`) && init?.method === 'POST') {
+      canceledIds.push(piState.id);
+      piState.status = 'canceled';
+      return new Response(JSON.stringify(piState), { status: 200 });
+    }
+    if (u.endsWith(`/v1/payment_intents/${piState.id}`) && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify(piState), { status: 200 });
+    }
+    if (u.endsWith(`/v1/payment_intents/${piState.id}`) && init?.method === 'POST') {
+      const b = String(init.body || '');
+      updateBodies.push(b);
+      if (rejectUnset && b.includes('setup_future_usage=')) {
+        return new Response(JSON.stringify({ error: { message: 'cannot change setup_future_usage' } }), { status: 400 });
+      }
+      if (b.includes('setup_future_usage=off_session')) piState.setup_future_usage = 'off_session';
+      else if (b.includes('setup_future_usage=')) piState.setup_future_usage = null;
+      return new Response(JSON.stringify(piState), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  // 1. Create PI with saveCard: true -> setup_future_usage=off_session
+  const r1 = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-9' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, saveCard: true, expectedTotalCents: 52094, attemptKey: 'att-item9' })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(r1.status, 200);
+  assert.equal(piState.setup_future_usage, 'off_session');
+
+  // 2. Re-calling create with saveCard: false syncs setup_future_usage off on reused PI
+  const rReuse = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-9' },
+      body: JSON.stringify({ mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, saveCard: false, expectedTotalCents: 52094, attemptKey: 'att-item9' })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(rReuse.status, 200);
+  assert.equal(piState.setup_future_usage, null, 'reused PI must clear setup_future_usage when saveCard is false');
+
+  // 3. Toggling saveCard false -> true in prepare_confirm turns setup_future_usage ON
+  const pOn = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-9' },
+      body: JSON.stringify({
+        action: 'prepare_confirm', paymentIntentId: piState.id,
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2,
+        guestName: 'Consent Guest', guestEmail: 'u9@example.com', guestPhone: '3305550199',
+        saveCard: true, expectedTotalCents: 52094, attemptKey: 'att-item9'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(pOn.status, 200);
+  assert.equal(piState.setup_future_usage, 'off_session');
+  assert.ok(updateBodies.some((b) => b.includes('customer=cus_i9')));
+
+  // 4. Stripe rejects clearing setup_future_usage -> cancels PI & returns 409 consent_rebuild_required
+  rejectUnset = true;
+  const pRej = await handleCreatePaymentIntent(
+    new Request('https://fake.local/cpi', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-9' },
+      body: JSON.stringify({
+        action: 'prepare_confirm', paymentIntentId: piState.id,
+        mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2,
+        guestName: 'Consent Guest', guestEmail: 'u9@example.com', guestPhone: '3305550199',
+        saveCard: false, expectedTotalCents: 52094, attemptKey: 'att-item9'
+      })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(pRej.status, 409);
+  assert.equal((await pRej.json()).code, 'consent_rebuild_required');
+  assert.deepEqual(canceledIds, ['pi_i9_1']);
+});
