@@ -90,14 +90,15 @@ wrangler pages deploy ../ovr-site-staged --project-name oilgate-vacation-rentals
 
 ## Public changes from `373e5f2`
 
-Only `deposit.html`, `direct/checkout.html` and `payments/universal-payments.js` change. The four matched asset references use `20261227r8`. Confirm the list with the staging dry run.
+Only `deposit.html`, `direct/checkout.html` and `payments/universal-payments.js` change. The four matched asset references use `20261227r8b`. Confirm the list with the staging dry run.
 
 ## Step 4 — Post-deploy verification
 
-1. Hard-refresh `direct/checkout.html` and confirm `universal-payments.css?v=20261227r8`, `universal-payments.js?v=20261227r8`, and `payments-core.js?v=20261227r8` load with HTTP `200`.
+1. Hard-refresh `direct/checkout.html` and confirm `universal-payments.css?v=20261227r8b`, `universal-payments.js?v=20261227r8b`, and `payments-core.js?v=20261227r8b` load with HTTP `200`.
 2. Verify hidden discount/deposit rows remain visually hidden (no flex override).
 3. Verify multi-night stays with varying nightly rates display plain `N nights` (not `avg × N nights`).
 4. Verify the hourly GitHub Actions failure recipient. A 409 returns a code and reference in `needsPerson` once per UTC day. Check for `stripe_succeeded_booking_unpaid` and `lodgify_dates_unavailable`. Reconcile the payment before taking action. Never issue an automatic stay refund for a date conflict.
+5. Simulate a delayed payment webhook. Check for one photo ID session and one notification per channel. After a minute without confirmation, use **Check for ID link**. A cached PayPal page with a different typed email must send only to the paid booking contacts.
 
 ## Step 5 — Round 8 pre-release checks
 

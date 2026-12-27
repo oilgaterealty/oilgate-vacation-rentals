@@ -522,6 +522,82 @@ test('R8-2 empty browser return keeps an unknown deposit absent, real money visi
   }
 });
 
+test('R8B-1 delayed paid booking retries, check resumes POST, cached PayPal sends once and privately', async () => {
+  const mount = await loadMountUniversalCheckout();
+  const delays = [], posts = [];
+  let ready = false, button;
+  const env = createFakeCheckoutEnv({
+    search: '?booking_ref=BR8&payment_intent_client_secret=pi_return_secret_test',
+    stripe: () => ({ retrievePaymentIntent: async () => ({ paymentIntent: { status: 'succeeded', id: 'pi_return' } }) }),
+    fetchImpl: async (url, init) => {
+      if (!url.includes('didit-create-session')) return Response.json({ status: 'synced' });
+      posts.push([init.method, JSON.parse(init.body).paymentIntentId]);
+      return ready ? Response.json({ verificationUrl: 'https://example.test/id' }) : Response.json({ status: 'pending' }, { status: 409 });
+    }
+  });
+  const card = env.bySelector.get('[data-up-didit-card]');
+  card.querySelector = () => (button = createFakeEl('button'));
+  env.window.setTimeout = (fn, ms) => { delays.push(ms); fn(); };
+  try {
+    await mount({ root: env.root, pricesData: {}, config: { enabled: true, mode: 'test',
+      stripePublishableKey: 'pk_test_12345', paymentIntentEndpoint: 'https://fake.local/create-payment-intent',
+      wallets: { cards: true } } });
+    assert.deepEqual(delays.slice(-6), [1000, 2000, 4000, 8000, 15000, 30000]);
+    assert.match(card.innerHTML, /Photo ID link pending/);
+    assert.doesNotMatch(card.innerHTML, /texted|emailed|link sent/i);
+    ready = true;
+    await button.dispatchEvent('click');
+    assert.match(card.innerHTML, /example.test\/id/);
+    assert.deepEqual(posts, Array(8).fill(['POST', 'pi_return']));
+  } finally { env.restore(); }
+
+  const { derivePaypalRefs } = await import('../supabase/functions/_shared/paypal-binding.ts');
+  const { bookingRef } = await derivePaypalRefs('FAKEORDER');
+  const oldDeno = globalThis.Deno, oldFetch = globalThis.fetch;
+  const vars = { SUPABASE_URL: 'https://fake.local', SUPABASE_SERVICE_ROLE_KEY: 'fake',
+    DIDIT_API_KEY: 'fake', DIDIT_WORKFLOW_ID: 'fake', RESEND_API_KEY: 'fake' };
+  const sessions = [], claims = [], emails = [], requests = [];
+  let handler;
+  try {
+    globalThis.Deno = { env: { get: k => vars[k] }, serve: fn => { handler = fn; } };
+    globalThis.fetch = async (url, init) => {
+      if (url.includes('/ovr_bookings?')) return Response.json([{ payment_status: 'paid', paypal_order_id: 'FAKEORDER',
+        guest_email: 'payer@example.test', guest_phone: '3305550100' }]);
+      if (url.includes('/ovr_payment_events')) {
+        if (init.method === 'POST' && claims.length) return new Response(null, { status: 409 });
+        if (init.method === 'POST') claims.push(JSON.parse(init.body));
+        return Response.json(claims);
+      }
+      if (url.includes('/guest_id_verifications')) {
+        if (init.method === 'POST') sessions.push(JSON.parse(init.body));
+        return Response.json(sessions);
+      }
+      if (url.includes('verification.didit.me')) {
+        requests.push(JSON.parse(init.body).contact_details);
+        return Response.json({ session_id: 'sid', url: 'https://example.test/id' });
+      }
+      if (url.includes('resend.com')) emails.push(...JSON.parse(init.body).to);
+      return Response.json([]);
+    };
+    await import('../supabase/functions/didit-create-session/index.ts?round8b');
+    const post = async data => (await handler(new Request('https://fake.local', { method: 'POST',
+      body: JSON.stringify({ bookingRef, ...data }) }))).json();
+    const legacy = { guestEmail: 'typed@example.test', guestPhone: '3305550199' };
+    assert.deepEqual(await post({}), { status: 'pending' });
+    assert.deepEqual(await post({ ...legacy, bookingRef: 'OVR-603326-20270101-ABCDEF' }), { status: 'pending' });
+    assert.equal(claims.length, 0);
+    for (const result of await Promise.all([post(legacy), post(legacy)])) assert.deepEqual(result, { status: 'pending' });
+    assert.deepEqual(await post(legacy), { status: 'pending' });
+    assert.equal((await post({ orderId: 'FAKEORDER' })).verificationUrl, 'https://example.test/id');
+    assert.deepEqual(emails, ['payer@example.test']);
+    assert.deepEqual(requests, [{ email: 'payer@example.test', phone: '+13305550100', send_notification_emails: true }]);
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldDeno === undefined) delete globalThis.Deno;
+    else globalThis.Deno = oldDeno;
+  }
+});
+
 test('R8B-8 Didit diagnostics log only the booking reference', () => {
   const source = fs.readFileSync(new URL('../supabase/functions/didit-create-session/index.ts', import.meta.url), 'utf8');
   const logs = source.match(/console\.(?:error|warn)\(.*$/gm);
@@ -540,6 +616,7 @@ test('R8-2 Didit resolves paid contact privately and returns nullable server cen
     globalThis.Deno = { env: { get: k => vars[k] }, serve: fn => { handler = fn; } };
     globalThis.fetch = async (url, init) => {
       if (url.includes('/ovr_bookings?')) return Response.json([booking]);
+      if (url.endsWith('/ovr_payment_events')) return Response.json([JSON.parse(init.body)]);
       if (url.includes('verification.didit.me')) return Response.json({ url: 'https://example.test/id', session_id: 'sid' });
       if (url.includes('resend.com')) sent = JSON.parse(init.body).to;
       return Response.json([]);

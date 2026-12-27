@@ -3,6 +3,9 @@
 // skips repeat verified Oilgate ID guests, triggers SMS + Email notifications cleanly,
 // and supports GET status checks for ?didit_return=1 polling.
 
+import { tryClaimOp } from '../_shared/op-journal.ts';
+import { derivePaypalRefs } from '../_shared/paypal-binding.ts';
+
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
   'https://oilgaterealty.github.io',
@@ -269,6 +272,8 @@ Deno.serve(async (req: Request) => {
   try { body = await req.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, origin); }
 
   const bookingRef = String(body.bookingRef || '').trim();
+  const legacy = bookingRef && !body.paymentIntentId && !body.orderId;
+  const pending = () => jsonResponse({ status: 'pending' }, 409, origin);
   let guestName = String(body.guestName || '').trim();
   let guestEmail = String(body.guestEmail || '').trim().toLowerCase();
   let guestPhone = String(body.guestPhone || '').trim();
@@ -281,27 +286,43 @@ Deno.serve(async (req: Request) => {
     if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ status: 'pending_setup' }, 503, origin);
     const query = new URLSearchParams({
       booking_ref: 'eq.' + bookingRef, payment_status: 'eq.paid',
-      select: 'guest_name,guest_email,guest_phone,oilgate_user_id,deposit_cents,deposit_amount_cents,stripe_payment_intent_id,paypal_order_id,payment_status,lodgify_sync_status',
+      select: 'guest_name,guest_email,guest_phone,oilgate_user_id,deposit_cents,deposit_amount_cents,stripe_payment_intent_id,paypal_order_id,payment_status,lodgify_sync_status,didit_session_id,id_verification_status',
       limit: '1'
     });
     const res = await fetch(`${supabaseUrl}/rest/v1/ovr_bookings?${query}`, { headers: dbHeaders }).catch(() => null);
     const rows = res?.ok ? await res.json().catch(() => null) : null;
     const b = Array.isArray(rows) ? rows[0] : null;
-    // A public reference can retrieve status, never contact details or a new identity-session URL.
-    const match = body.paymentIntentId ? body.paymentIntentId === b?.stripe_payment_intent_id
-      : body.orderId ? body.orderId === b?.paypal_order_id
-      : guestEmail && guestEmail === String(b?.guest_email || '').toLowerCase();
-    if (!match || b?.payment_status !== 'paid' || b.lodgify_sync_status === 'needs_review') {
-      return jsonResponse({ status: 'pending' }, 409, origin);
-    }
+    if (b?.payment_status !== 'paid' || b.lodgify_sync_status === 'needs_review') return pending();
+    // Stripe refs have only six random hex digits. Require a matching contact there.
+    // Cached PayPal pages may have the typed email instead of the payer's email.
+    if (legacy) {
+      const sameEmail = guestEmail && guestEmail !== 'pending@example.invalid' &&
+        guestEmail === String(b.guest_email || '').trim().toLowerCase();
+      if (!sameEmail && !(guestEmail && b.paypal_order_id &&
+          (await derivePaypalRefs(b.paypal_order_id)).bookingRef === bookingRef)) return pending();
+    } else if (body.paymentIntentId ? body.paymentIntentId !== b.stripe_payment_intent_id
+        : body.orderId !== b.paypal_order_id) return pending();
     guestName = String(b.guest_name || '');
     guestEmail = String(b.guest_email || '').trim().toLowerCase();
     guestPhone = String(b.guest_phone || '');
     oilgateUserId = String(b.oilgate_user_id || '');
     resolvedDepositCents = bookingDeposit(b);
+    if (b.id_verification_status === 'approved') {
+      return legacy ? pending() : jsonResponse({ status: 'approved', alreadyVerified: true, depositCents: resolvedDepositCents }, 200, origin);
+    }
+    const prior = await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?booking_ref=eq.${encodeURIComponent(bookingRef)}&didit_session_id=not.is.null&select=didit_session_id,didit_url,status&order=created_at.desc&limit=1`,
+      { headers: dbHeaders }).catch(() => null);
+    const sessions = prior?.ok ? await prior.json().catch(() => null) : null;
+    if (!Array.isArray(sessions)) return pending();
+    const existing = sessions[0];
+    if (existing || b.didit_session_id) {
+      if (legacy || !existing || !['pending', 'in_progress', 'in_review', 'approved'].includes(existing.status)) return pending();
+      return jsonResponse({ status: existing.status, sessionId: existing.didit_session_id,
+        verificationUrl: existing.didit_url, depositCents: resolvedDepositCents }, 200, origin);
+    }
   }
 
-  if (!guestEmail && !oilgateUserId) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);
+  if (!guestEmail && !oilgateUserId && !(bookingRef && normalizeUsPhone(guestPhone))) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);
 
   if (supabaseUrl && serviceRoleKey) {
     const pf: string[] = [];
@@ -318,7 +339,7 @@ Deno.serve(async (req: Request) => {
               body: JSON.stringify({ id_verification_status: 'approved', door_code_eligible: true, updated_at: new Date().toISOString() })
             }).catch(() => {});
           }
-          return jsonResponse({ alreadyVerified: true, status: 'approved', depositCents: resolvedDepositCents, doorCodeEligible: true, verifiedAt: profiles[0].id_verified_at || null }, 200, origin);
+          return legacy ? pending() : jsonResponse({ alreadyVerified: true, status: 'approved', depositCents: resolvedDepositCents, doorCodeEligible: true, verifiedAt: profiles[0].id_verified_at || null }, 200, origin);
         }
       }
     }
@@ -329,6 +350,7 @@ Deno.serve(async (req: Request) => {
   const phoneE164 = normalizeUsPhone(guestPhone);
 
   if (!diditApiKey || !diditWorkflowId) {
+    if (legacy) return pending();
     if (supabaseUrl && serviceRoleKey && guestEmail) {
       await fetch(`${supabaseUrl}/rest/v1/guest_id_verifications`, {
         method: 'POST', headers: dbHeaders,
@@ -342,6 +364,15 @@ Deno.serve(async (req: Request) => {
     }
     console.error('[didit-create-session] DIDIT_API_KEY or DIDIT_WORKFLOW_ID missing', { bookingRef });
     return jsonResponse({ configured: false, status: 'pending_setup', error: 'ID verification provider is not configured.', smsStatus: phoneE164 ? 'queued_pending_didit_setup' : 'not_requested' }, 503, origin);
+  }
+
+  if (bookingRef) {
+    // A lost provider reply is ambiguous. Never send a second POST or notification
+    // for the same booking, even when two browser tabs both saw no prior session.
+    const claim = await tryClaimOp({ supabaseUrl, dbHeaders, fetchImpl: fetch }, {
+      key: 'op:didit:' + bookingRef, state: 'op_didit:requested'
+    });
+    if (!claim.claimed) return pending();
   }
 
   const cbUrl = returnUrl.includes('didit_return=')
@@ -372,11 +403,11 @@ Deno.serve(async (req: Request) => {
     });
     diditData = await r.json().catch(() => ({}));
     if (!r.ok || !diditData.session_id || !diditData.url) {
-      return jsonResponse({ configured: true, error: 'Unable to start verification session right now.', status: 'pending' }, 502, origin);
+      return legacy ? pending() : jsonResponse({ configured: true, error: 'Unable to start verification session right now.', status: 'pending' }, 502, origin);
     }
   } catch {
     console.error('[didit-create-session] Didit session request failed', { bookingRef });
-    return jsonResponse({ configured: true, error: 'Verification provider temporarily unreachable.', status: 'pending' }, 502, origin);
+    return legacy ? pending() : jsonResponse({ configured: true, error: 'Verification provider temporarily unreachable.', status: 'pending' }, 502, origin);
   }
 
   const sessionId = String(diditData.session_id);
@@ -425,7 +456,7 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  return jsonResponse({
+  return legacy ? pending() : jsonResponse({
     configured: true, alreadyVerified: false, sessionId, verificationUrl, status: 'pending', depositCents: resolvedDepositCents,
     emailSent: emailResult.sent, smsSent: smsResult.sent, smsStatus: smsResult.status,
     smsProvider: smsResult.sent ? smsResult.status.replace(/^sent_/, '') : (phoneE164 ? 'google_voice_cloud' : null)

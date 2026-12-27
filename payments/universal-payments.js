@@ -23,7 +23,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r8';
+} from './payments-core.js?v=20261227r8b';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -935,7 +935,7 @@ export async function mountUniversalCheckout({
     const isVerified = alreadyVerified || status === 'approved';
     const bookingRef = String(model.bookingRef || '').trim();
     const verificationUrl = String(model.verificationUrl || '').trim();
-    const configured = model.configured !== false;
+    const waitingForLink = !verificationUrl && (model.preparing || model.retryLink);
     const noteText = String(model.note || '').trim();
     const stay = formatStaySummaryData(model);
 
@@ -966,16 +966,15 @@ export async function mountUniversalCheckout({
         '<div class="up-didit-actions"><button type="button" class="up-didit-check-btn" data-up-didit-check>Refresh verification status</button></div></div>' +
         renderStaySummaryBlock(stay, { showStreetAddress: false }) + renderCheckinGrid(stay);
     } else {
-      const bodyCopy = !configured
-        ? 'Complete your 30-second photo ID check before check-in so your smart-lock door code activates at 2:45 PM. Check-in is at 3:00 PM; we will text and email your secure link shortly.'
-        : 'Complete your 30-second photo ID check now to unlock your stay. Check-in is at 3:00 PM and your smart-lock door code activates at 2:45 PM on check-in day once your photo ID is verified. We also texted and emailed you this link so you can finish anytime before check-in.';
       const primaryBtn = verificationUrl
         ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(verificationUrl) + '"' + (verificationUrl.startsWith('#') ? '' : ' target="_blank" rel="noopener noreferrer"') + '>Verify Photo ID Now &rarr;</a>' : '';
       diditCardEl.innerHTML = headHtml +
         '<div class="up-conf-action-box is-amber" data-up-didit-action-box>' +
-        '<h3 class="up-didit-title">1 quick step before check-in: Verify your photo ID (30 sec)</h3>' +
-        '<p class="up-didit-copy">' + bodyCopy + '</p>' +
-        '<div class="up-didit-actions">' + primaryBtn + '<button type="button" class="up-didit-check-btn" data-up-didit-check>I&#39;ve completed ID verification</button></div>' +
+        '<h3 class="up-didit-title">' + (waitingForLink
+          ? (model.preparing ? 'Preparing your photo ID link' : 'Photo ID link pending')
+          : '1 quick step before check-in: Verify your photo ID (30 sec)') + '</h3>' +
+        '<div class="up-didit-actions">' + primaryBtn + '<button type="button" class="up-didit-check-btn" data-up-didit-check' +
+        (model.preparing ? ' disabled' : '') + '>' + (waitingForLink ? 'Check for ID link' : 'I&#39;ve completed ID verification') + '</button></div>' +
         (noteText ? '<p class="up-didit-meta">' + escapeHtml(noteText) + '</p>' : '') +
         '</div>' + renderStaySummaryBlock(stay, { showStreetAddress: false }) + renderCheckinGrid(stay);
     }
@@ -984,6 +983,7 @@ export async function mountUniversalCheckout({
     if (checkBtn) {
       checkBtn.addEventListener('click', () => {
         checkBtn.disabled = true; checkBtn.textContent = 'Checking status...';
+        if (model.retryLink) return model.retryLink();
         pollDiditStatus(bookingRef || state.activeBookingRef || '', { autoPoll: false, sessionId: model.sessionId || '', fallbackModel: model });
       });
     }
@@ -1052,7 +1052,7 @@ export async function mountUniversalCheckout({
       }
     } catch {
       if (normUrlStatus !== 'approved') {
-        renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now. Your link is still active in your text & email.' });
+        renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now.' });
       }
     }
   }
@@ -1101,14 +1101,19 @@ export async function mountUniversalCheckout({
       departure: bookingCtx.departure || saved.departure || state.departure,
       guests: bookingCtx.guests || saved.guests || state.guests
     };
-    renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    const pending = { ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending' };
+    const retryLink = () => triggerDiditVerification(bookingCtx);
+    renderDiditCard({ ...pending, preparing: true });
     try {
-      const res = await fetch(getDiditEndpoint(), {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingRef, paymentIntentId: bookingCtx.paymentIntentId, orderId: bookingCtx.orderId,
-          guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, returnUrl })
-      });
-      const data = await res.json().catch(() => ({}));
+      const body = JSON.stringify({ bookingRef, paymentIntentId: bookingCtx.paymentIntentId, orderId: bookingCtx.orderId,
+        guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, returnUrl });
+      let data;
+      for (const delay of [0, 1000, 2000, 4000, 8000, 15000, 30000]) {
+        if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
+        const res = await fetch(getDiditEndpoint(), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        data = await res.json().catch(() => ({}));
+        if (res.status !== 409 || data.status !== 'pending') break;
+      }
       if (data.verificationUrl || data.sessionId) {
         try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
@@ -1116,11 +1121,11 @@ export async function mountUniversalCheckout({
         ...stayContext, bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
         depositCents: data.depositCents ?? depositCents,
         status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
-        verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
-        note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
+        verificationUrl: data.verificationUrl || '',
+        retryLink: !data.verificationUrl && !data.sessionId && !data.alreadyVerified ? retryLink : null
       });
     } catch {
-      renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending_setup', configured: false });
+      renderDiditCard({ ...pending, retryLink });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');

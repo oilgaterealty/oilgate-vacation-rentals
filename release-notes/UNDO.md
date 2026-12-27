@@ -1,6 +1,6 @@
 # Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 8)
 
-Restore Cloudflare Pages deployment `cb5300b5` (commit `373e5f2`) first. Check for cached `20261227r8` clients. Keep `.github/workflows/ovr-auto-refund-deposits.yml` and Stripe’s `refund.failed` subscription active throughout reconciliation.
+Restore Cloudflare Pages deployment `cb5300b5` (commit `373e5f2`) first. Check for cached `20261227r8` and `20261227r8b` clients. Keep `.github/workflows/ovr-auto-refund-deposits.yml` and Stripe’s `refund.failed` subscription active throughout reconciliation.
 
 Keep the current sweep until every watched order expires or a late capture is fully refunded. Never convert a watched payment into another booking.
 
