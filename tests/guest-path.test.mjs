@@ -2801,6 +2801,73 @@ test('9. v5.css defines #7a4900 light-surface labels, desktop text shadows, and 
 
 });
 
+test('9b. v5.css .tour-cat-count uses #7a4900 and meets WCAG 2.1 AA 4.5:1 contrast on light card and page surfaces', () => {
+  const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+  const countBlock = v5css.match(/\.tour-cat-count\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(countBlock.includes('color: #7a4900'), '.tour-cat-count must use color: #7a4900');
+  assert.equal(countBlock.includes('#b87400'), false, '.tour-cat-count must not use #b87400');
+
+  const fgHex = countBlock.match(/color:\s*(#[0-9a-fA-F]{6})\b/)?.[1];
+  assert.equal(fgHex?.toLowerCase(), '#7a4900', '.tour-cat-count must declare explicit #7a4900 hex color');
+
+  const hexToRgb = (hex) => {
+    const clean = hex.replace('#', '');
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  };
+  const blendOver = (fgRgb, alpha, bgRgb) =>
+    fgRgb.map((c, i) => alpha * c + (1 - alpha) * bgRgb[i]);
+  const relativeLuminance = (rgb) => {
+    const [r, g, b] = rgb.map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (rgbA, rgbB) => {
+    const l1 = relativeLuminance(rgbA);
+    const l2 = relativeLuminance(rgbB);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const fgRgb = hexToRgb(fgHex);
+  const glassTintRgb = hexToRgb('#fcfaf6');
+  const glassAlpha = 0.28;
+  const lightSurfaces = [
+    { name: 'glass card tint #fcfaf6', rgb: glassTintRgb },
+    { name: 'blended --stone-light #f7f4ee', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f7f4ee')) },
+    { name: 'blended .wave-band stop #f9f6f0', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f9f6f0')) },
+    { name: 'blended .wave-band stop #f3efe6', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#f3efe6')) },
+    { name: 'blended .wave-band stop #edf2f7', rgb: blendOver(glassTintRgb, glassAlpha, hexToRgb('#edf2f7')) },
+  ];
+
+  for (const surface of lightSurfaces) {
+    const ratio = contrastRatio(fgRgb, surface.rgb);
+    assert.ok(
+      ratio >= 4.5,
+      `.tour-cat-count (${fgHex}) contrast against ${surface.name} was ${ratio.toFixed(2)}:1, expected >= 4.5:1`
+    );
+  }
+
+  const propertyPages = [
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+  ];
+  let totalTourCounts = 0;
+  for (const file of propertyPages) {
+    const html = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    const matches = html.match(/class="tour-cat-count"/g) || [];
+    assert.equal(matches.length, 9, `${file} must render 9 .tour-cat-count room headings`);
+    totalTourCounts += matches.length;
+  }
+  assert.equal(totalTourCounts, 27, 'All 3 property pages combined must render 27 .tour-cat-count labels');
+});
+
 test('10. Editable HTML pages use production og:image, canonical/noindex metadata, and valid VacationRental JSON-LD', () => {
   const PRODUCTION_ORIGIN = 'https://vacationrentals.oilgaterealty.com';
   const editablePages = [
