@@ -399,24 +399,30 @@ export async function findLodgifyBookingByRef(
 ): Promise<{ status: 'found'; lodgifyBookingId: string } | { status: 'not_found' } | { status: 'unavailable' }> {
   if (!apiKey || !bookingRef) return { status: 'unavailable' };
   try {
-    const res = await fetchImpl(
-      `https://api.lodgify.com/v1/reservation/booking?property_id=${encodeURIComponent(String(propertyId))}&page=1&size=50`,
-      { method: 'GET', headers: { 'X-ApiKey': apiKey, 'Accept': 'application/json' } }
-    );
-    if (!res.ok) return { status: 'unavailable' };
-    const data = await res.json().catch(() => null);
-    const items: Array<Record<string, unknown>> = Array.isArray(data)
-      ? data
-      : (Array.isArray(data?.items) ? data.items : []);
-    for (const item of items) {
-      const hay = JSON.stringify({
-        notes: item?.notes,
-        source_text: item?.source_text,
-        external_id: item?.external_id,
-        id: item?.id
-      });
-      if (hay.includes(bookingRef) && item?.id != null) {
-        return { status: 'found', lodgifyBookingId: String(item.id) };
+    for (let page = 1; page <= 5; page += 1) {
+      const res = await fetchImpl(
+        `https://api.lodgify.com/v1/reservation/booking?property_id=${encodeURIComponent(String(propertyId))}&page=${page}&size=50`,
+        { method: 'GET', headers: { 'X-ApiKey': apiKey, 'Accept': 'application/json' } }
+      );
+      if (!res.ok) return { status: 'unavailable' };
+      const data = await res.json().catch(() => null);
+      const items: Array<Record<string, unknown>> = Array.isArray(data)
+        ? data
+        : (Array.isArray(data?.items) ? data.items : []);
+      for (const item of items) {
+        const hay = JSON.stringify({
+          note: item?.note,
+          notes: item?.notes,
+          source_text: item?.source_text,
+          external_id: item?.external_id,
+          id: item?.id
+        });
+        if (hay.includes(bookingRef) && item?.id != null) {
+          return { status: 'found', lodgifyBookingId: String(item.id) };
+        }
+      }
+      if (items.length < 50) {
+        return { status: 'not_found' };
       }
     }
     return { status: 'not_found' };
@@ -543,10 +549,23 @@ export async function syncPaidBookingToLodgify(
       ? String(existing.payload_summary.lodgify_booking_id)
       : '';
     if (state === 'op_lodgify:synced') {
+      if (booking.lodgify_sync_status !== 'synced' && savedId) {
+        await patchBookingRow({
+          lodgify_booking_id: savedId,
+          lodgify_reservation_id: booking.lodgify_reservation_id || savedId,
+          lodgify_sync_status: 'synced',
+          lodgify_sync_error: null,
+          lodgify_synced_at: nowIso
+        });
+      }
       return { action: 'skipped_already_synced', ...(savedId ? { lodgifyBookingId: savedId } : {}) };
     }
     if (state === 'op_lodgify:needs_review') {
-      return { action: 'needs_review', error: String(existing?.payload_summary?.error_code || 'lodgify_needs_review') };
+      const code = String(existing?.payload_summary?.error_code || 'lodgify_needs_review');
+      if (booking.lodgify_sync_status !== 'needs_review') {
+        await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: code });
+      }
+      return { action: 'needs_review', error: code };
     }
     if (state === 'op_lodgify:created' && savedId) {
       return finishConfirmWithSavedId(savedId);
@@ -556,6 +575,8 @@ export async function syncPaidBookingToLodgify(
         key: opJournalKey,
         fromStates: ['op_lodgify:creating', 'op_lodgify:reconciling'],
         toState: 'op_lodgify:reconciling',
+        receivedAt: nowIso,
+        ...(existing.received_at ? { extraFilters: { received_at: `eq.${encodeURIComponent(String(existing.received_at))}` } } : {}),
         summary: { ...(existing.payload_summary || {}), booking_ref: opKeyRef },
         nowIso
       });
@@ -660,6 +681,7 @@ export async function syncPaidBookingToLodgify(
     depositCents > 0 ? `Includes refundable deposit: $${(depositCents / 100).toFixed(2)}` : null
   ].filter(Boolean);
 
+  const noteText = noteParts.join(' | ');
   const payload = {
     guest: {
       name: normalizedName,
@@ -675,7 +697,8 @@ export async function syncPaidBookingToLodgify(
     status: 'Booked',
     origin: 'api',
     ...(totalAmount !== undefined ? { total: totalAmount, currency_code: 'USD' } : {}),
-    notes: noteParts.join(' | ')
+    note: noteText,
+    notes: noteText
   };
 
   let createdId: string | null = null;
@@ -691,9 +714,9 @@ export async function syncPaidBookingToLodgify(
     if (!createRes.ok) {
       const errCode = safeDbErrorCode('lodgify_create', createRes.status);
       safeLog('error', { op: 'lodgify_create', status: createRes.status, code: errCode, id: opKeyRef });
-      await patchBookingRow({ lodgify_sync_status: 'failed', lodgify_sync_error: errCode });
       // For ambiguous 5xx, keep creating timestamp so stale recovery looks up by ref first instead of double-POSTing.
       if (createRes.status < 500) {
+        await patchBookingRow({ lodgify_sync_status: 'needs_review', lodgify_sync_error: errCode });
         await transitionOp(sb, {
           key: opJournalKey,
           fromStates: ['op_lodgify:creating'],
@@ -703,6 +726,7 @@ export async function syncPaidBookingToLodgify(
         });
         return { action: 'needs_review', error: errCode };
       }
+      await patchBookingRow({ lodgify_sync_status: 'failed', lodgify_sync_error: errCode });
       return { action: 'failed', retryable: true, error: errCode };
     }
     createdId = extractLodgifyId(rawText);

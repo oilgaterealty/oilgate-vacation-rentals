@@ -2,7 +2,7 @@ import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, clea
 import { fetchLodgifyStayPrice, validateStayParams, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
-import { sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with automatic_payment_methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
@@ -727,6 +727,7 @@ export async function handleCreatePaymentIntent(
   const dateTag = arrival ? arrival.replace(/-/g, '') : now.toISOString().slice(0, 10).replace(/-/g, '');
   let attemptHash = '';
   let attemptOpKey: string | null = null;
+  let attemptRetrySeq = 1;
   if (rawAttemptKey) {
     attemptHash = (await sha256Hex([
       'stripe', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
@@ -739,6 +740,7 @@ export async function handleCreatePaymentIntent(
       summary: {
         provider: 'stripe',
         attempt_hash: attemptHash,
+        seq: 1,
         checkout_mode: checkoutMode,
         property_id: propertyId,
         total_cents: totalCents,
@@ -785,13 +787,42 @@ export async function handleCreatePaymentIntent(
           }, 200, origin);
         }
       }
-      if (claim.row.event_type === 'op_checkout:creating') {
+      if (claim.row.event_type === 'op_checkout:failed' || (claim.row.event_type === 'op_checkout:creating' && isStaleOp(claim.row, now.getTime(), 120_000))) {
+        const prevSeq = Number(claim.row.payload_summary?.seq ?? 1);
+        attemptRetrySeq = Number.isInteger(prevSeq) && prevSeq >= 1 ? prevSeq + 1 : 2;
+        const take = await transitionOp(sbCtx, {
+          key: attemptOpKey,
+          fromStates: [claim.row.event_type],
+          toState: 'op_checkout:creating',
+          receivedAt: now.toISOString(),
+          ...(claim.row.received_at ? { extraFilters: { received_at: `eq.${encodeURIComponent(String(claim.row.received_at))}` } } : {}),
+          summary: {
+            provider: 'stripe',
+            attempt_hash: attemptHash,
+            seq: attemptRetrySeq,
+            checkout_mode: checkoutMode,
+            property_id: propertyId,
+            total_cents: totalCents,
+            deposit_amount_cents: depositAmountCents,
+            points_redeemed: pointsRedeemed,
+            oilgate_user_id: ogUser?.id || null
+          },
+          nowIso: now.toISOString()
+        });
+        if (!take.ok) {
+          return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
+        }
+      } else if (claim.row.event_type === 'op_checkout:creating') {
         return jsonResponse(safeErrorPayload('checkout_in_progress', 'Your checkout is already being prepared. Please wait a moment.'), 409, origin);
       }
     }
   }
 
-  const randomSuffix = attemptHash ? attemptHash.slice(0, 6).toUpperCase() : crypto.randomUUID().slice(0, 6).toUpperCase();
+  const randomSuffix = attemptHash
+    ? (attemptRetrySeq > 1
+      ? (await sha256Hex(`${attemptHash}:r${attemptRetrySeq}`)).slice(0, 6).toUpperCase()
+      : attemptHash.slice(0, 6).toUpperCase())
+    : crypto.randomUUID().slice(0, 6).toUpperCase();
   const bookingRef = checkoutMode === 'security_deposit_only'
     ? null
     : `OVR-${propertyId}-${dateTag}-${randomSuffix}`;
@@ -801,6 +832,15 @@ export async function handleCreatePaymentIntent(
 
   const autoRefundAt = depositAmountCents > 0 ? computeAutoRefundAt(departure, autoRefundDelayHours) : null;
   if (depositAmountCents > 0 && !autoRefundAt) {
+    if (attemptOpKey) {
+      await transitionOp(sbCtx, {
+        key: attemptOpKey,
+        fromStates: ['op_checkout:creating'],
+        toState: 'op_checkout:failed',
+        summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: 'invalid_checkout_date' },
+        nowIso: now.toISOString()
+      });
+    }
     return jsonResponse({ error: 'A valid check-out date is required to schedule automatic security deposit refund.' }, 400, origin);
   }
 
@@ -857,7 +897,7 @@ export async function handleCreatePaymentIntent(
   }
 
   const idempotencyKey = attemptHash
-    ? `ovr4-att-${attemptHash}`
+    ? (attemptRetrySeq > 1 ? `ovr4-att-${attemptHash}-r${attemptRetrySeq}` : `ovr4-att-${attemptHash}`)
     : `ovr4-${bookingRef || depositRef || 'dep'}-${totalCents}-usd-${depositAmountCents}-pts${pointsRedeemed}`.slice(0, 120);
 
   // Atomically reserve loyalty points BEFORE creating Stripe PI (Finding 10).
@@ -876,6 +916,15 @@ export async function handleCreatePaymentIntent(
       }
     );
     if (!rsv.ok) {
+      if (attemptOpKey) {
+        await transitionOp(sbCtx, {
+          key: attemptOpKey,
+          fromStates: ['op_checkout:creating'],
+          toState: 'op_checkout:failed',
+          summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: rsv.code },
+          nowIso: now.toISOString()
+        });
+      }
       return jsonResponse(
         safeErrorPayload(rsv.code, rsv.status === 409 ? 'Your reward points balance changed. Please refresh and try again.' : 'Unable to reserve reward points right now.'),
         rsv.status,
@@ -912,7 +961,7 @@ export async function handleCreatePaymentIntent(
         key: attemptOpKey,
         fromStates: ['op_checkout:creating'],
         toState: 'op_checkout:failed',
-        summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: 'stripe_pi_create_failed' },
+        summary: { provider: 'stripe', attempt_hash: attemptHash, seq: attemptRetrySeq, error_code: 'stripe_pi_create_failed' },
         nowIso: now.toISOString()
       });
     }
@@ -931,10 +980,20 @@ export async function handleCreatePaymentIntent(
         key: attemptOpKey,
         fromStates: ['op_checkout:creating'],
         toState: 'op_checkout:failed',
-        summary: { provider: 'stripe', attempt_hash: attemptHash, error_code: 'db_persist_failed' },
+        summary: { provider: 'stripe', attempt_hash: attemptHash, seq: attemptRetrySeq, error_code: 'db_persist_failed' },
         nowIso: now.toISOString()
       });
     }
+    await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(piId)}&payment_status=eq.pending_payment`,
+      {
+        method: 'PATCH',
+        headers: { ...ptsDbHeaders, Prefer: 'return=minimal' },
+        body: JSON.stringify({ payment_status: 'canceled', updated_at: now.toISOString() })
+      }
+    ).catch(() => {
+      safeLog('error', { op: 'stripe_booking_cancel', status: 503, code: 'db_cancel_exception', id: piId });
+    });
     await fetchImpl(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(piId)}/cancel`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${stripeSecret}` }
@@ -1095,6 +1154,7 @@ export async function handleCreatePaymentIntent(
       summary: {
         provider: 'stripe',
         attempt_hash: attemptHash,
+        seq: attemptRetrySeq,
         payment_intent_id: String(stripeJson.id),
         booking_ref: bookingRef,
         deposit_ref: depositRef,

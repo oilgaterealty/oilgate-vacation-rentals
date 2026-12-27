@@ -1242,3 +1242,254 @@ test('Item 4: RELEASE.md and UNDO.md document Cloudflare Pages account check, se
   assert.match(undo, /supabase functions delete stay-quote/);
   assert.match(undo, /supabase functions delete paypal-create-order/);
 });
+
+// ============================================================================
+// ITEM 5: Full diff audit fixes (points retry/legacy, lodgify CAS, checkout op, nowMs, checked deposit PATCH)
+// ============================================================================
+
+test('Item 5a: payment_intent.payment_failed does NOT release points before retry succeeds; pre-release redeemed ledger never double-deducts', async () => {
+  const { handleStripeWebhook } = await import('../supabase/functions/stripe-webhook/index.ts');
+  const now = new Date('2027-03-10T12:00:00.000Z');
+  const nowSec = Math.floor(now.getTime() / 1000);
+
+  // Case 1: payment_failed -> retry succeeded on same PI keeps points deducted once cleanly
+  const db1 = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: 'og-5a', guest_email: 'u5a@example.com', points_balance: 10000, referral_code: 'REF5A1' }],
+      ovr_bookings: [{
+        booking_ref: 'OVR-BK-5A-1', oilgate_user_id: 'og-5a', property_id: '603326',
+        arrival: '2027-04-01', departure: '2027-04-04', nights: 3, guests: 2,
+        guest_name: 'Retry Guest', guest_email: 'u5a@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, total_cents: 51594,
+        points_redeemed: 10000, points_discount_cents: 500,
+        deposit_amount_cents: 10000, deposit_status: 'pending', stripe_payment_intent_id: 'pi_5a_1',
+        payment_status: 'pending_payment'
+      }],
+      ovr_security_deposits: [{
+        id: 'dep-5a-1', deposit_ref: 'OVR-DEP-5A-1', booking_ref: 'OVR-BK-5A-1', property_id: '603326',
+        guest_name: 'Retry Guest', guest_email: 'u5a@example.com',
+        deposit_amount_cents: 10000, deposit_status: 'pending', deposit_payment_intent_id: 'pi_5a_1'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:points:OVR-BK-5A-1', event_type: 'op_points:reserved',
+        charge_id: 'ogid:og-5a',
+        payload_summary: { booking_ref: 'OVR-BK-5A-1', oilgate_user_id: 'og-5a', points_redeemed: 10000, points_discount_cents: 500, balance_done: true }
+      }]
+    }
+  });
+  const fetch1 = async (u, i) => {
+    const s = String(u);
+    if (s.startsWith(SUPABASE_URL)) return db1.handleRequest(u, i);
+    if (s.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-04-01', end: '2027-04-03', available: 1 }] }]), { status: 200 });
+    if (s.endsWith('/v1/reservation/booking') && i?.method === 'POST') return new Response('5501', { status: 200 });
+    if (s.endsWith('/book') && i?.method === 'PUT') return new Response(null, { status: 204 });
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  const failPayload = JSON.stringify({
+    id: 'evt_5a_fail', type: 'payment_intent.payment_failed',
+    data: { object: { id: 'pi_5a_1', metadata: { booking_ref: 'OVR-BK-5A-1', oilgate_user_id: 'og-5a' } } }
+  });
+  const rf = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(failPayload, WEBHOOK_SECRET, nowSec) }, body: failPayload
+  }), { env: makeEnv(), now: () => now, fetchImpl: fetch1 });
+  assert.equal(rf.status, 200);
+  assert.equal(db1.tables.ovr_loyalty_accounts[0].points_balance, 10000, 'payment_failed must NOT release reserved points while PI is still retryable');
+
+  const okPayload = JSON.stringify({
+    id: 'evt_5a_ok', type: 'payment_intent.succeeded',
+    data: { object: { id: 'pi_5a_1', amount_received: 51594, currency: 'usd', latest_charge: 'ch_5a_1', metadata: { booking_ref: 'OVR-BK-5A-1', oilgate_user_id: 'og-5a', points_redeemed: '10000', points_pending_deduction: '10000' } } }
+  });
+  const ro = await handleStripeWebhook(new Request('https://fake.local/wh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': signStripeWebhook(okPayload, WEBHOOK_SECRET, nowSec) }, body: okPayload
+  }), { env: makeEnv(), now: () => now, fetchImpl: fetch1 });
+  assert.equal(ro.status, 200);
+  assert.equal(db1.tables.ovr_loyalty_accounts[0].points_balance, 10000);
+  assert.equal(db1.tables.ovr_bookings[0].lodgify_sync_status, 'synced');
+  assert.equal(db1.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:points:OVR-BK-5A-1').event_type, 'op_points:deducted');
+
+  // Case 2: Pre-release booking with an existing random-UUID redeemed ledger row MUST NOT double-deduct
+  const { finalizePointsRedemption } = await import('../supabase/functions/_shared/loyalty-redemption.ts');
+  const db2 = createStrictFakeSupabase({
+    seed: {
+      ovr_loyalty_accounts: [{ oilgate_user_id: 'og-5a-leg', guest_email: 'leg@example.com', points_balance: 20000, referral_code: 'REF5AL' }],
+      ovr_loyalty_ledger: [{
+        id: crypto.randomUUID(), oilgate_user_id: 'og-5a-leg', booking_ref: 'OVR-BK-5A-LEG',
+        entry_type: 'redemption', points_delta: -10000, usd_value_cents: 500, status: 'redeemed'
+      }]
+    }
+  });
+  const resLeg = await finalizePointsRedemption(
+    { supabaseUrl: SUPABASE_URL, dbHeaders: { 'Content-Type': 'application/json' }, fetchImpl: (u, i) => db2.handleRequest(u, i) },
+    { bookingRef: 'OVR-BK-5A-LEG', oilgateUserId: 'og-5a-leg', points: 10000, discountCents: 500, provider: 'stripe', nowIso: now.toISOString() }
+  );
+  assert.equal(resLeg.ok, true);
+  assert.equal(resLeg.code, 'already_deducted');
+  assert.equal(db2.tables.ovr_loyalty_accounts[0].points_balance, 20000, 'pre-release redeemed row must NOT be deducted a second time');
+});
+
+test('Item 5b: Lodgify 4xx sets needs_review on booking, stale reconcile uses received_at CAS, note+notes & pagination lookup, op-journal convergence', async () => {
+  const { syncPaidBookingToLodgify, findLodgifyBookingByRef } = await import('../supabase/functions/_shared/lodgify.ts');
+  const nowMs = Date.parse('2027-03-10T12:00:00.000Z');
+  const staleAt = new Date(nowMs - 10 * 60 * 1000).toISOString();
+
+  // 1. 4xx sets ovr_bookings.lodgify_sync_status = 'needs_review' (matching op_lodgify:needs_review)
+  const db1 = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-5b-4xx', booking_ref: 'OVR-BK-5B-4XX', property_id: '603326', checkout_mode: 'stay_with_deposit',
+        arrival: '2027-04-01', departure: '2027-04-04', nights: 3, guests: 2,
+        guest_name: 'Four XX', guest_email: 'fourxx@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+        payment_status: 'paid', stripe_payment_intent_id: 'pi_5b_4xx'
+      }]
+    }
+  });
+  const r4xx = await syncPaidBookingToLodgify(
+    SUPABASE_URL, { 'Content-Type': 'application/json' }, db1.tables.ovr_bookings[0], 'Stripe', LODGIFY_KEY,
+    async (u, i) => {
+      const s = String(u);
+      if (s.startsWith(SUPABASE_URL)) return db1.handleRequest(u, i);
+      if (s.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-04-01', end: '2027-04-03', available: 1 }] }]), { status: 200 });
+      if (s.endsWith('/v1/reservation/booking') && i?.method === 'POST') return new Response('bad request', { status: 422 });
+      throw new Error(`Unexpected: ${s}`);
+    },
+    { nowMs }
+  );
+  assert.equal(r4xx.action, 'needs_review');
+  assert.equal(db1.tables.ovr_bookings[0].lodgify_sync_status, 'needs_review', '4xx must mark booking needs_review, not failed');
+
+  // 2. Concurrent stale reconcile takeover -> single winner via received_at CAS
+  const db2 = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-5b-cas', booking_ref: 'OVR-BK-5B-CAS', property_id: '603326', checkout_mode: 'stay_with_deposit',
+        arrival: '2027-04-01', departure: '2027-04-04', nights: 3, guests: 2,
+        guest_name: 'Cas Guest', guest_email: 'cas@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+        payment_status: 'paid', stripe_payment_intent_id: 'pi_5b_cas'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:lodgify:OVR-BK-5B-CAS', event_type: 'op_lodgify:creating',
+        received_at: staleAt, payload_summary: { booking_ref: 'OVR-BK-5B-CAS', started_at: staleAt, updated_at: staleAt }
+      }]
+    }
+  });
+  const barrier = createAsyncBarrier(2);
+  let opReads = 0;
+  let lookupCalls = 0;
+  const fetch2 = async (u, i) => {
+    const s = String(u);
+    if (s.startsWith(SUPABASE_URL)) {
+      if (s.includes('op%3Alodgify%3AOVR-BK-5B-CAS') && (!i?.method || i.method === 'GET') && opReads < 2) {
+        opReads += 1;
+        const res = db2.handleRequest(u, i);
+        await barrier();
+        return res;
+      }
+      return db2.handleRequest(u, i);
+    }
+    if (s.includes('/v1/reservation/booking?property_id=')) {
+      lookupCalls += 1;
+      return new Response(JSON.stringify([{ id: 7070, note: 'Ref: OVR-BK-5B-CAS' }]), { status: 200 });
+    }
+    if (s.endsWith('/book') && i?.method === 'PUT') return new Response(null, { status: 204 });
+    throw new Error(`Unexpected: ${s}`);
+  };
+  await Promise.all([
+    syncPaidBookingToLodgify(SUPABASE_URL, { 'Content-Type': 'application/json' }, db2.tables.ovr_bookings[0], 'Stripe', LODGIFY_KEY, fetch2, { nowMs }),
+    syncPaidBookingToLodgify(SUPABASE_URL, { 'Content-Type': 'application/json' }, db2.tables.ovr_bookings[0], 'Stripe', LODGIFY_KEY, fetch2, { nowMs })
+  ]);
+  assert.equal(lookupCalls, 1, 'exactly one worker must win stale op_lodgify reconciliation');
+  assert.equal(db2.tables.ovr_bookings[0].lodgify_sync_status, 'synced');
+
+  // 3. findLodgifyBookingByRef checks singular `note` and paginates to page 2
+  const page1 = Array.from({ length: 50 }, (_, idx) => ({ id: 100 + idx, note: `Other ${idx}` }));
+  const found = await findLodgifyBookingByRef('603326', 'OVR-PAGE2-TARGET', LODGIFY_KEY, async (u) => {
+    if (String(u).includes('page=1')) return new Response(JSON.stringify(page1), { status: 200 });
+    if (String(u).includes('page=2')) return new Response(JSON.stringify([{ id: 9992, note: 'Ref: OVR-PAGE2-TARGET' }]), { status: 200 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  });
+  assert.deepEqual(found, { status: 'found', lodgifyBookingId: '9992' });
+
+  // 4. Op-journal synced converges unsynced booking row
+  const db3 = createStrictFakeSupabase({
+    seed: {
+      ovr_bookings: [{
+        id: 'bk-5b-conv', booking_ref: 'OVR-BK-5B-CONV', property_id: '603326', checkout_mode: 'stay_with_deposit',
+        arrival: '2027-04-01', departure: '2027-04-04', nights: 3, guests: 2,
+        guest_name: 'Conv', guest_email: 'conv@example.com',
+        nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, total_cents: 52094,
+        payment_status: 'paid', stripe_payment_intent_id: 'pi_5b_conv', lodgify_sync_status: 'pending'
+      }],
+      ovr_payment_events: [{
+        stripe_event_id: 'op:lodgify:OVR-BK-5B-CONV', event_type: 'op_lodgify:synced',
+        payload_summary: { booking_ref: 'OVR-BK-5B-CONV', lodgify_booking_id: '6655' }
+      }]
+    }
+  });
+  const rConv = await syncPaidBookingToLodgify(
+    SUPABASE_URL, { 'Content-Type': 'application/json' }, db3.tables.ovr_bookings[0], 'Stripe', LODGIFY_KEY,
+    (u, i) => db3.handleRequest(u, i), { nowMs }
+  );
+  assert.equal(rConv.action, 'skipped_already_synced');
+  assert.equal(db3.tables.ovr_bookings[0].lodgify_sync_status, 'synced');
+  assert.equal(db3.tables.ovr_bookings[0].lodgify_booking_id, '6655');
+});
+
+test('Item 5c: checkout attempt op transitions to failed on early error, retries after failed/stale, cancels booking on deposit insert failure', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+
+  // 1. Booking succeeds, deposit insert fails -> PI canceled AND booking row canceled AND attempt op failed (retryable!)
+  const db = createStrictFakeSupabase();
+  let failDepOnce = true;
+  let piCreates = 0;
+  let piCancels = 0;
+  const fetchImpl = async (u, i) => {
+    const s = String(u);
+    if (s.startsWith(SUPABASE_URL)) {
+      if (s.includes('/ovr_security_deposits') && i?.method === 'POST' && failDepOnce) {
+        failDepOnce = false;
+        return new Response('db down', { status: 500 });
+      }
+      return db.handleRequest(u, i);
+    }
+    if (s.includes('/v2/availability/')) return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-01', end: '2027-02-03', available: 1 }] }]), { status: 200 });
+    if (s.includes('/v2/quote/')) return new Response(JSON.stringify([{
+      property_id: 603326, date_arrival: '2027-02-01', date_departure: '2027-02-04', currency_code: 'USD', amount_gross: 420.94,
+      room_types: [{ room_type_id: 670117, people: 2, price_types: [{ type: 0, subtotal: 375, prices: [{ amount: 375 }] }, { type: 4, subtotal: 45.94, prices: [{ amount: 45.94 }] }] }]
+    }]), { status: 200 });
+    if (s.endsWith('/v1/payment_intents') && i?.method === 'POST') {
+      piCreates += 1;
+      return new Response(JSON.stringify({ id: `pi_5c_${piCreates}`, client_secret: `cs_5c_${piCreates}` }), { status: 200 });
+    }
+    if (s.endsWith('/cancel') && i?.method === 'POST') {
+      piCancels += 1;
+      return new Response(JSON.stringify({ status: 'canceled' }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${s}`);
+  };
+  const body = JSON.stringify({
+    mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    guests: 2, expectedTotalCents: 52094, attemptKey: 'att-5c-retry'
+  });
+  const r1 = await handleCreatePaymentIntent(new Request('https://fake.local/cpi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }), { env: makeEnv(), now, fetchImpl });
+  assert.equal(r1.status, 503);
+  assert.equal(piCancels, 1);
+  assert.equal(db.tables.ovr_bookings[0].payment_status, 'canceled', 'booking row must be canceled when deposit persist fails');
+  const attOp = db.tables.ovr_payment_events.find((e) => e.stripe_event_id.startsWith('op:checkout:stripe:'));
+  assert.equal(attOp.event_type, 'op_checkout:failed');
+
+  // Retry with the same attemptKey MUST succeed (not get stuck in op_checkout:creating)
+  const r2 = await handleCreatePaymentIntent(new Request('https://fake.local/cpi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }), { env: makeEnv(), now, fetchImpl });
+  assert.equal(r2.status, 200);
+});
+
+test('Item 5d: auto-refund-deposits & refund-security-deposit verify representation=1 row on final deposit PATCH; paypal-capture-order passes deterministic nowMs', async () => {
+  const autoSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/auto-refund-deposits/index.ts'), 'utf8');
+  const rsdSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/refund-security-deposit/index.ts'), 'utf8');
+  const ppSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/paypal-capture-order/index.ts'), 'utf8');
+  assert.match(autoSrc, /assertPatchMatchedOne/);
+  assert.match(rsdSrc, /assertPatchMatchedOne/);
+  assert.match(ppSrc, /nowMs:\s*now\.getTime\(\)/);
+});

@@ -121,10 +121,15 @@ interface DepositRow extends DepositRowLike {
   property_id: string;
 }
 
-async function assertPatchOk(res: Response, label: string): Promise<void> {
+async function assertPatchMatchedOne(res: Response, label: string): Promise<void> {
   if (!res.ok) {
     safeLog('error', { op: `db_patch_${label}`, status: res.status, code: 'db_write_failed' });
     throw new SafeOperationError('deposit_patch', 'db_write_failed', res.status >= 500 ? res.status : 502);
+  }
+  const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+  if (!Array.isArray(rows) || rows.length !== 1) {
+    safeLog('error', { op: `db_patch_${label}`, status: 409, code: 'deposit_patch_mismatch' });
+    throw new SafeOperationError('deposit_patch', 'deposit_patch_mismatch', 409);
   }
 }
 
@@ -278,9 +283,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           updated_at: nowIso
         };
         await syncLinkedBookingForDeposit(sb, row, patch);
-        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
-          headers: dbHeaders,
+          headers: { ...dbHeaders, Prefer: 'return=representation' },
           body: JSON.stringify(patch)
         }), 'ovr_security_deposits');
 
@@ -315,9 +320,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           updated_at: nowIso
         };
         await syncLinkedBookingForDeposit(sb, row, patch);
-        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
-          headers: dbHeaders,
+          headers: { ...dbHeaders, Prefer: 'return=representation' },
           body: JSON.stringify(patch)
         }), 'ovr_security_deposits');
         await transitionOp(sb, {
@@ -365,9 +370,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
         updated_at: nowIso
       };
       await syncLinkedBookingForDeposit(sb, row, patch);
-      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
-        headers: dbHeaders,
+        headers: { ...dbHeaders, Prefer: 'return=representation' },
         body: JSON.stringify(patch)
       }), 'ovr_security_deposits');
 
@@ -566,9 +571,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
             updated_at: nowIso
           };
           await syncLinkedBookingForDeposit(sb, row, { ...depPatch, ...(isFull ? { deposit_released_at: nowIso } : {}) });
-          await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+          await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
             method: 'PATCH',
-            headers: dbHeaders,
+            headers: { ...dbHeaders, Prefer: 'return=representation' },
             body: JSON.stringify(depPatch)
           }), 'ovr_security_deposits');
         }
@@ -607,9 +612,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           };
           await syncLinkedBookingForDeposit(sb, row, patch);
           const { deposit_released_at: _drop, ...depPatch } = patch;
-          await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+          await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
             method: 'PATCH',
-            headers: dbHeaders,
+            headers: { ...dbHeaders, Prefer: 'return=representation' },
             body: JSON.stringify(depPatch)
           }), 'ovr_security_deposits');
           return jsonResponse({
@@ -779,9 +784,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           ...(nextStatus === 'refunded_full' ? { deposit_released_at: nowIso } : {})
         };
         await syncLinkedBookingForDeposit(sb, row, bkPatch);
-        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
-          headers: dbHeaders,
+          headers: { ...dbHeaders, Prefer: 'return=representation' },
           body: JSON.stringify(depPatch)
         }), 'ovr_security_deposits');
       }
@@ -878,9 +883,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           updated_at: nowIso
         };
         await syncLinkedBookingForDeposit(sb, row, { ...depPatch, ...(isFull ? { deposit_released_at: nowIso } : {}) });
-        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
-          headers: dbHeaders,
+          headers: { ...dbHeaders, Prefer: 'return=representation' },
           body: JSON.stringify(depPatch)
         }), 'ovr_security_deposits');
       }
@@ -918,9 +923,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
           updated_at: nowIso
         };
         await syncLinkedBookingForDeposit(sb, row, { ...depPatch, deposit_released_at: nowIso });
-        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
-          headers: dbHeaders,
+          headers: { ...dbHeaders, Prefer: 'return=representation' },
           body: JSON.stringify(depPatch)
         }), 'ovr_security_deposits');
         return jsonResponse({
@@ -1118,9 +1123,9 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
         ...(nextStatus === 'refunded_full' ? { deposit_released_at: nowIso } : {})
       };
       await syncLinkedBookingForDeposit(sb, row, bkPatch);
-      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
-        headers: dbHeaders,
+        headers: { ...dbHeaders, Prefer: 'return=representation' },
         body: JSON.stringify(depPatch)
       }), 'ovr_security_deposits');
     }

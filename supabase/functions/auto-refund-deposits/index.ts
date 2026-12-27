@@ -90,10 +90,15 @@ interface DepositRow extends DepositRowLike {
   stripe_refund_id: string | null;
 }
 
-async function assertPatchOk(res: Response, label: string): Promise<void> {
+async function assertPatchMatchedOne(res: Response, label: string): Promise<void> {
   if (!res.ok) {
     safeLog('error', { op: `auto_refund_patch_${label}`, status: res.status, code: 'db_write_failed' });
     throw new SafeOperationError('auto_refund_patch', 'db_write_failed', res.status >= 500 ? res.status : 502);
+  }
+  const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+  if (!Array.isArray(rows) || rows.length !== 1) {
+    safeLog('error', { op: `auto_refund_patch_${label}`, status: 409, code: 'deposit_patch_mismatch' });
+    throw new SafeOperationError('auto_refund_patch', 'deposit_patch_mismatch', 409);
   }
 }
 
@@ -815,9 +820,9 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
     const recordError = async (row: DepositRow, errCode: string, status?: number) => {
       const safeCode = safeDbErrorCode(errCode, status);
       safeLog('error', { op: 'auto_refund_deposit', status: status || 500, code: safeCode, id: row.id });
-      await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+      await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
         method: 'PATCH',
-        headers: dbHeaders,
+        headers: { ...dbHeaders, Prefer: 'return=representation' },
         body: JSON.stringify({
           auto_refund_attempted_at: nowIso,
           auto_refund_error: safeCode,
@@ -1055,9 +1060,9 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
               refunded_at: nowIso,
               updated_at: nowIso
             });
-            await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+            await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
               method: 'PATCH',
-              headers: dbHeaders,
+              headers: { ...dbHeaders, Prefer: 'return=representation' },
               body: JSON.stringify(depPatch)
             }), 'ovr_security_deposits');
           }
@@ -1286,9 +1291,9 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           refunded_at: nowIso,
           updated_at: nowIso
         });
-        await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+        await assertPatchMatchedOne(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
-          headers: dbHeaders,
+          headers: { ...dbHeaders, Prefer: 'return=representation' },
           body: JSON.stringify(depPatch)
         }), 'ovr_security_deposits');
       }
@@ -1333,11 +1338,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
     getPaypalToken: getPaypalTokenMemo
   });
 
-  const status = errors.length > 0
-    ? 500
-    : (!dryRun && needsPerson.length > 0 ? 409 : 200);
-
-  return jsonResponse({
+  const responsePayload = {
       ok: errors.length === 0 && (dryRun || needsPerson.length === 0),
       mode: stripeMode,
       dryRun,
@@ -1350,8 +1351,15 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       refundedDeposits,
       sweep,
       needsPerson
-    },
-    status,
+    };
+
+  if (errors.length === 0 && !dryRun && needsPerson.length > 0) {
+    return jsonResponse(responsePayload, 409, origin);
+  }
+
+  return jsonResponse(
+    responsePayload,
+    errors.length > 0 ? 500 : 200,
     origin
   );
 }

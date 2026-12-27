@@ -506,7 +506,8 @@ export async function handlePaypalCaptureOrder(
             existingRow,
             fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
             lodgifyApiKey,
-            fetchImpl
+            fetchImpl,
+            { nowMs: now.getTime() }
           );
           return jsonResponse({
             ok: true,
@@ -1145,7 +1146,8 @@ export async function handlePaypalCaptureOrder(
       bookingRow,
       fundingSource === 'venmo' ? 'Venmo (PayPal)' : 'PayPal',
       lodgifyApiKey,
-      fetchImpl
+      fetchImpl,
+      { nowMs: now.getTime() }
     );
   }
 

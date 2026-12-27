@@ -87,7 +87,11 @@ async function casAdjustBalance(
   return { ok: false, status: 409 };
 }
 
-export async function reservePoints(sb: SupabaseCtx, input: PointsOpInput): Promise<PointsOpResult> {
+export async function reservePoints(
+  sb: SupabaseCtx,
+  input: PointsOpInput,
+  opts: { allowFromReleased?: boolean } = {}
+): Promise<PointsOpResult> {
   const pts = Math.max(0, Math.floor(Number(input.points) || 0));
   if (pts <= 0 || !input.bookingRef || !input.oilgateUserId) {
     return { ok: true, code: 'no_points', status: 200, alreadyDone: true };
@@ -131,19 +135,21 @@ export async function reservePoints(sb: SupabaseCtx, input: PointsOpInput): Prom
     if (state === 'op_points:insufficient') {
       return { ok: false, code: 'insufficient_points', status: 409 };
     }
-    if (state === 'op_points:balance_failed' || state === 'op_points:released') {
-      // Only take over balance_failed atomically via CAS.
+    if (state === 'op_points:balance_failed' || (opts.allowFromReleased && state === 'op_points:released')) {
+      // Only take over balance_failed (or released on retry-succeeded payment) atomically via CAS.
       const take = await transitionOp(sb, {
         key: opKey,
-        fromStates: ['op_points:balance_failed'],
+        fromStates: [state],
         toState: 'op_points:reserving',
         summary: { ...(existing?.payload_summary || {}), ledger_id: ledgerId, balance_done: false },
         nowIso
       });
       if (!take.ok) {
-        return { ok: false, code: state === 'op_points:released' ? 'points_released' : 'points_busy', status: state === 'op_points:released' ? 409 : 503, retryable: state !== 'op_points:released' };
+        return { ok: false, code: 'points_busy', status: 503, retryable: true };
       }
       canDoBalance = true;
+    } else if (state === 'op_points:released') {
+      return { ok: false, code: 'points_released', status: 409, retryable: false };
     } else {
       return { ok: false, code: 'points_busy', status: 503, retryable: true };
     }
@@ -259,8 +265,73 @@ export async function finalizePointsRedemption(sb: SupabaseCtx, input: PointsOpI
   if (cur.row?.event_type === 'op_points:deducted') {
     return { ok: true, code: 'already_deducted', status: 200, alreadyDone: true, ledgerId };
   }
+  if (cur.row?.event_type === 'op_points:needs_review') {
+    return { ok: true, code: 'points_needs_review', status: 200, alreadyDone: true, ledgerId };
+  }
 
-  if (!cur.row || cur.row.event_type === 'op_points:balance_failed' || cur.row.event_type === 'op_points:reserving') {
+  // Pre-release legacy guard: check for any existing redeemed ledger row by booking_ref (random UUID)
+  // before deducting points so old bookings never double-deduct.
+  if (!cur.row) {
+    try {
+      const legRes = await sb.fetchImpl(
+        `${sb.supabaseUrl}/rest/v1/ovr_loyalty_ledger?booking_ref=eq.${encodeURIComponent(input.bookingRef)}&entry_type=eq.redemption&status=eq.redeemed&select=id&limit=1`,
+        { headers: sb.dbHeaders }
+      );
+      if (!legRes.ok) {
+        return { ok: false, code: 'ledger_check_failed', status: 503, retryable: true };
+      }
+      const legRows = (await legRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (Array.isArray(legRows) && legRows[0]?.id) {
+        await tryClaimOp(sb, {
+          key: opKey,
+          state: 'op_points:deducted',
+          paymentIntentId: input.paymentId || null,
+          chargeId: `ogid:${input.oilgateUserId}`,
+          summary: {
+            provider: input.provider,
+            booking_ref: input.bookingRef,
+            oilgate_user_id: input.oilgateUserId,
+            points_redeemed: pts,
+            points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
+            ledger_id: String(legRows[0].id),
+            balance_done: true
+          },
+          nowIso
+        });
+        return { ok: true, code: 'already_deducted', status: 200, alreadyDone: true, ledgerId: String(legRows[0].id) };
+      }
+    } catch {
+      return { ok: false, code: 'ledger_check_exception', status: 503, retryable: true };
+    }
+  }
+
+  if (cur.row?.event_type === 'op_points:released') {
+    const rsv = await reservePoints(sb, input, { allowFromReleased: true });
+    if (!rsv.ok) {
+      if (rsv.code === 'insufficient_points') {
+        await transitionOp(sb, {
+          key: opKey,
+          fromStates: ['op_points:insufficient', 'op_points:released'],
+          toState: 'op_points:needs_review',
+          chargeId: `ogid:${input.oilgateUserId}`,
+          summary: {
+            provider: input.provider,
+            booking_ref: input.bookingRef,
+            oilgate_user_id: input.oilgateUserId,
+            points_redeemed: pts,
+            points_discount_cents: Math.max(0, Math.floor(Number(input.discountCents) || 0)),
+            ledger_id: ledgerId,
+            balance_done: false,
+            reason_code: 'points_insufficient_after_payment'
+          },
+          nowIso
+        });
+        safeLog('error', { op: 'points_finalize', status: 409, code: 'points_needs_review', id: input.bookingRef });
+        return { ok: true, code: 'points_needs_review', status: 200, ledgerId };
+      }
+      return rsv;
+    }
+  } else if (!cur.row || cur.row.event_type === 'op_points:balance_failed' || cur.row.event_type === 'op_points:reserving') {
     // Either legacy checkout without pre-reservation or crashed balance decrement -> reserve & complete atomically.
     const res = await reservePoints(sb, input);
     if (!res.ok) return res;

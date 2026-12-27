@@ -554,10 +554,11 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           }
         );
         await assertDbOk(failDepRes, 'patch_ovr_security_deposits_failed');
-        // Release reserved points ONLY if booking transitioned out of pending/processing (or canceled event on unpaid).
+        // Release reserved points ONLY when the PaymentIntent is permanently canceled.
+        // On payment_intent.payment_failed, Stripe keeps the PI open for another card attempt.
         const relRef = String(transitionedRows[0]?.booking_ref || cleanStr(meta.booking_ref, 80) || '').trim();
         const relOwner = String(transitionedRows[0]?.oilgate_user_id || cleanStr(meta.oilgate_user_id, 120) || '').trim();
-        if (transitionedRows.length > 0 && relRef) {
+        if (eventType === 'payment_intent.canceled' && transitionedRows.length > 0 && relRef) {
           await releasePointsReservation(
             { supabaseUrl, dbHeaders, fetchImpl },
             { bookingRef: relRef, oilgateUserId: relOwner || null, reason: nextStatus, nowIso }
