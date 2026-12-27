@@ -278,7 +278,10 @@ async function upsertDepositRow(opts: {
     `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(orderKey)}&select=id,deposit_ref,deposit_amount_cents,deposit_charge_id,deposit_status&limit=1`,
     { headers: dbHeaders }
   );
-  if (checkRes.ok) {
+  if (!checkRes.ok) {
+    throw new SafeOperationError('paypal_deposit_check', 'db_unavailable', 503);
+  }
+  {
     const existingRows = (await checkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
     if (Array.isArray(existingRows) && existingRows[0]) {
       const ex = existingRows[0];
@@ -420,14 +423,28 @@ export async function handlePaypalCaptureOrder(
   let pendingDepositRow: Record<string, unknown> | null = null;
   const derivedRefs = await derivePaypalRefs(orderId);
   const opRead = await readOp({ supabaseUrl, dbHeaders, fetchImpl }, `op:paypal:${orderId}`);
-  const opSummary = opRead.ok && opRead.row?.payload_summary ? opRead.row.payload_summary : null;
+  if (!opRead.ok) {
+    safeLog('error', { op: 'paypal_capture_read_op', status: opRead.status || 503, code: 'db_unavailable', id: orderId });
+    return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
+  }
+  const opSummary = opRead.row?.payload_summary ? opRead.row.payload_summary : null;
 
   if (checkoutMode === 'security_deposit_only') {
-    const existingDepRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&select=id,deposit_ref,deposit_amount_cents,deposit_charge_id,deposit_status&limit=1`,
-      { headers: dbHeaders }
-    );
-    if (existingDepRes.ok) {
+    let existingDepRes: Response;
+    try {
+      existingDepRes = await fetchImpl(
+        `${supabaseUrl}/rest/v1/ovr_security_deposits?deposit_payment_intent_id=eq.${encodeURIComponent(`paypal-order:${orderId}`)}&select=id,deposit_ref,deposit_amount_cents,deposit_charge_id,deposit_status&limit=1`,
+        { headers: dbHeaders }
+      );
+    } catch {
+      safeLog('error', { op: 'paypal_capture_read_deposit', status: 503, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
+    }
+    if (!existingDepRes.ok) {
+      safeLog('error', { op: 'paypal_capture_read_deposit', status: existingDepRes.status, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
+    }
+    {
       const rows = (await existingDepRes.json().catch(() => [])) as Array<Record<string, unknown>>;
       if (Array.isArray(rows) && rows[0]) {
         const dep = rows[0];
@@ -451,11 +468,21 @@ export async function handlePaypalCaptureOrder(
       }
     }
   } else {
-    const existingRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,payment_status,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
-      { headers: dbHeaders }
-    );
-    if (existingRes.ok) {
+    let existingRes: Response;
+    try {
+      existingRes = await fetchImpl(
+        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,payment_status,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
+        { headers: dbHeaders }
+      );
+    } catch {
+      safeLog('error', { op: 'paypal_capture_read_booking', status: 503, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
+    }
+    if (!existingRes.ok) {
+      safeLog('error', { op: 'paypal_capture_read_booking', status: existingRes.status, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
+    }
+    {
       const rows = (await existingRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
       if (Array.isArray(rows) && rows[0]) {
         const existingRow = rows[0];
@@ -995,10 +1022,13 @@ export async function handlePaypalCaptureOrder(
   let bookingRow: (OvrBookingRow & Record<string, unknown>) | null = null;
   let alreadyCaptured = false;
 
-  if (pendingBookingRow?.id) {
-    // Transition pre-persisted pending row -> paid without overwriting authoritative breakdown (Finding 13).
+  const patchPendingBookingToPaid = async (
+    targetRow: OvrBookingRow & Record<string, unknown>
+  ): Promise<{ ok: boolean; row: (OvrBookingRow & Record<string, unknown>) | null; alreadyPaid: boolean; status: number }> => {
+    const rowId = String(targetRow.id || '');
+    if (!rowId) return { ok: false, row: null, alreadyPaid: false, status: 500 };
     const patchRes = await fetchImpl(
-      `${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(String(pendingBookingRow.id))}&payment_status=in.(pending_payment,processing,failed)`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(rowId)}&payment_status=in.(pending_payment,processing,failed)`,
       {
         method: 'PATCH',
         headers: { ...dbHeaders, Prefer: 'return=representation' },
@@ -1010,18 +1040,43 @@ export async function handlePaypalCaptureOrder(
           payment_status: 'paid',
           status: 'confirmed',
           payment_method_type: fundingSource,
-          referral_code: referralCode || pendingBookingRow.referral_code || null,
+          referral_code: referralCode || targetRow.referral_code || null,
           updated_at: nowIso
         })
       }
     );
     if (!patchRes.ok) {
-      safeLog('error', { op: 'paypal_capture_patch_booking', status: patchRes.status, code: 'db_unavailable', id: orderId });
-      return jsonResponse(safeErrorPayload('booking_persist_failed', 'Failed to finalize booking record.'), patchRes.status >= 500 ? patchRes.status : 500, origin);
+      return { ok: false, row: null, alreadyPaid: false, status: patchRes.status >= 500 ? patchRes.status : 500 };
     }
     const patched = (await patchRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
-    bookingRow = Array.isArray(patched) && patched[0] ? patched[0] : pendingBookingRow;
-    if (!Array.isArray(patched) || patched.length === 0) alreadyCaptured = true;
+    if (Array.isArray(patched) && patched.length === 1 && patched[0]) {
+      return { ok: true, row: patched[0], alreadyPaid: false, status: 200 };
+    }
+    // 0 rows matched: verify current row state; only treat as alreadyCaptured if paid/refunded.
+    const verifyRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/ovr_bookings?id=eq.${encodeURIComponent(rowId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,payment_status,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
+      { headers: dbHeaders }
+    ).catch(() => null);
+    if (verifyRes?.ok) {
+      const vRows = (await verifyRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
+      const vRow = Array.isArray(vRows) ? vRows[0] : null;
+      const vStatus = String(vRow?.payment_status || '');
+      if (vRow && (vStatus === 'paid' || vStatus === 'refunded')) {
+        return { ok: true, row: vRow, alreadyPaid: true, status: 200 };
+      }
+    }
+    return { ok: false, row: null, alreadyPaid: false, status: 503 };
+  };
+
+  if (pendingBookingRow?.id) {
+    // Transition pre-persisted pending row -> paid without overwriting authoritative breakdown (Finding 13).
+    const patchOutcome = await patchPendingBookingToPaid(pendingBookingRow);
+    if (!patchOutcome.ok || !patchOutcome.row) {
+      safeLog('error', { op: 'paypal_capture_patch_booking', status: patchOutcome.status, code: 'db_unavailable', id: orderId });
+      return jsonResponse(safeErrorPayload('booking_persist_failed', 'Failed to finalize booking record.'), patchOutcome.status, origin);
+    }
+    bookingRow = patchOutcome.row;
+    alreadyCaptured = patchOutcome.alreadyPaid;
   } else {
     const insertRes = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_bookings`, {
       method: 'POST',
@@ -1066,16 +1121,28 @@ export async function handlePaypalCaptureOrder(
       })
     });
     if (!insertRes.ok) {
-      // Handle concurrent duplicate capture cleanly via unique index on paypal_order_id
+      // Handle concurrent duplicate capture or pre-existing pending row cleanly (Item 4).
       const retryRes = await fetchImpl(
-        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
+        `${supabaseUrl}/rest/v1/ovr_bookings?paypal_order_id=eq.${encodeURIComponent(orderId)}&select=id,booking_ref,oilgate_user_id,property_id,checkout_mode,arrival,departure,guests,guest_name,guest_email,guest_phone,nightly_rate_cents,lodging_subtotal_cents,estimated_tax_cents,total_cents,deposit_cents,deposit_amount_cents,deposit_status,deposit_charge_id,points_redeemed,points_discount_cents,referral_code,payment_status,paypal_order_id,lodgify_reservation_id,lodgify_booking_id,lodgify_sync_status&limit=1`,
         { headers: dbHeaders }
       );
       if (retryRes.ok) {
         const existingRows = (await retryRes.json().catch(() => [])) as Array<OvrBookingRow & Record<string, unknown>>;
         if (Array.isArray(existingRows) && existingRows[0]) {
-          bookingRow = existingRows[0];
-          alreadyCaptured = true;
+          const exRow = existingRows[0];
+          const exStatus = String(exRow.payment_status || '');
+          if (exStatus === 'paid' || exStatus === 'refunded') {
+            bookingRow = exRow;
+            alreadyCaptured = true;
+          } else {
+            const patchOutcome = await patchPendingBookingToPaid(exRow);
+            if (!patchOutcome.ok || !patchOutcome.row) {
+              safeLog('error', { op: 'paypal_capture_patch_conflict_booking', status: patchOutcome.status, code: 'db_unavailable', id: orderId });
+              return jsonResponse(safeErrorPayload('booking_persist_failed', 'Failed to finalize booking record.'), patchOutcome.status, origin);
+            }
+            bookingRow = patchOutcome.row;
+            alreadyCaptured = patchOutcome.alreadyPaid;
+          }
         }
       }
       if (!bookingRow) {

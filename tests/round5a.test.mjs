@@ -743,3 +743,137 @@ test('Item 12c: customerSessionClientSecret is passed to stripe.elements only fo
     envAuth.restore();
   }
 });
+
+// ============================================================================
+// Item 4: Opening DB read errors return 503 before PayPal capture + update pending row
+// ============================================================================
+
+test('Item 4: paypal-capture-order returns 503 before capture when opening DB reads fail', async () => {
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { signOrderBinding } = await import('../supabase/functions/_shared/paypal-binding.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const customId = await signOrderBinding({
+    mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    guests: 2, totalCents: 52094, depositAmountCents: 10000, pointsDiscountCents: 0,
+    lodgifyReservationId: null, oilgateUserId: null, currency: 'USD'
+  }, 'sign_fake_r5a');
+
+  for (const failTarget of ['op', 'bookings', 'deposits']) {
+    const db = createStrictFakeSupabase();
+    let capturePosts = 0;
+    const mode = failTarget === 'deposits' ? 'security_deposit_only' : 'stay_with_deposit';
+    const orderId = `PP-ITEM4-READFAIL-${failTarget}`;
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(SUPABASE_URL)) {
+        if (failTarget === 'op' && u.includes('ovr_payment_events')) return new Response('err', { status: 500 });
+        if (failTarget === 'bookings' && u.includes('ovr_bookings')) return new Response('err', { status: 500 });
+        if (failTarget === 'deposits' && u.includes('ovr_security_deposits')) return new Response('err', { status: 500 });
+        return db.handleRequest(url, init);
+      }
+      if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+      if (u.endsWith(`/v2/checkout/orders/${orderId}/capture`)) {
+        capturePosts += 1;
+        return new Response('{}', { status: 201 });
+      }
+      if (u.endsWith(`/v2/checkout/orders/${orderId}`)) {
+        return new Response(JSON.stringify({
+          id: orderId, status: 'APPROVED',
+          purchase_units: [{ amount: { currency_code: 'USD', value: mode === 'security_deposit_only' ? '100.00' : '520.94' }, custom_id: customId }]
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected: ${u}`);
+    };
+    const res = await handlePaypalCaptureOrder(
+      new Request('https://fake.local/pp-cap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId, mode, propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+          guests: 2, ...(mode === 'security_deposit_only' ? { lodgifyReservationId: 'RES-4' } : {})
+        })
+      }),
+      { env: makeEnv(), now, fetchImpl }
+    );
+    assert.equal(res.status, 503, `opening read fail (${failTarget}) must return 503`);
+    assert.equal(capturePosts, 0, `opening read fail (${failTarget}) must not capture PayPal`);
+  }
+});
+
+test('Item 4: pending row hit via insert 409 conflict is updated to paid with guest details and 1-row check', async () => {
+  const { handlePaypalCaptureOrder } = await import('../supabase/functions/paypal-capture-order/index.ts');
+  const { signOrderBinding, derivePaypalRefs } = await import('../supabase/functions/_shared/paypal-binding.ts');
+  const now = () => new Date('2027-01-10T12:00:00.000Z');
+  const orderId = 'PP-ITEM4-CONFLICT';
+  const refs = await derivePaypalRefs(orderId);
+  const customId = await signOrderBinding({
+    mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04',
+    guests: 2, totalCents: 52094, depositAmountCents: 10000, pointsDiscountCents: 0,
+    lodgifyReservationId: null, oilgateUserId: null, currency: 'USD'
+  }, 'sign_fake_r5a');
+  const db = createStrictFakeSupabase();
+  // Seed pending row with pending@example.invalid and simulate first GET returning empty (race)
+  db.tables.ovr_bookings.push({
+    id: 'bk-item4-conflict',
+    booking_ref: refs.bookingRef,
+    property_id: '603326',
+    arrival: '2027-02-01', departure: '2027-02-04', nights: 3, guests: 2,
+    guest_name: 'Pending Guest Details', guest_email: 'pending@example.invalid', guest_phone: null,
+    nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, cleaning_fee_cents: 0, estimated_tax_cents: 4594,
+    deposit_amount_cents: 10000, deposit_cents: 10000, deposit_status: 'pending',
+    total_cents: 52094, currency: 'usd', stripe_mode: 'test',
+    payment_status: 'pending_payment', payment_method_type: 'paypal', paypal_order_id: orderId
+  });
+  db.tables.ovr_payment_events.push({
+    stripe_event_id: `op:paypal:${orderId}`,
+    event_type: 'op_paypal:pending',
+    payment_intent_id: `paypal-order:${orderId}`,
+    payload_summary: { order_id: orderId, booking_ref: refs.bookingRef, nightly_rate_cents: 12500, lodging_subtotal_cents: 37500, estimated_tax_cents: 4594, deposit_amount_cents: 10000, total_cents: 52094 }
+  });
+  let bookingGets = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith(SUPABASE_URL)) {
+      if (u.includes('/rest/v1/ovr_bookings?paypal_order_id=') && (!init?.method || init.method === 'GET')) {
+        bookingGets += 1;
+        if (bookingGets === 1) return new Response('[]', { status: 200 });
+      }
+      return db.handleRequest(url, init);
+    }
+    if (u.includes('/v2/availability/')) return makeAvailResponse('603326', '2027-02-01', '2027-02-04');
+    if (u.includes('/v2/quote/')) return makeQuoteResponse('603326', '2027-02-01', '2027-02-04', 2, 670117, 375, 45.94);
+    if (u.includes('/v1/oauth2/token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
+    if (u.endsWith(`/v2/checkout/orders/${orderId}`) && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({
+        id: orderId, status: 'APPROVED',
+        purchase_units: [{ amount: { currency_code: 'USD', value: '520.94' }, custom_id: customId }]
+      }), { status: 200 });
+    }
+    if (u.endsWith(`/v2/checkout/orders/${orderId}/capture`) && init?.method === 'POST') {
+      return new Response(JSON.stringify({
+        id: orderId, status: 'COMPLETED',
+        payer: { name: { given_name: 'Real', surname: 'Guest' }, email_address: 'real4@example.com' },
+        purchase_units: [{
+          amount: { currency_code: 'USD', value: '520.94' }, custom_id: customId,
+          payments: { captures: [{ id: 'CAP-4-CONFLICT', status: 'COMPLETED', amount: { currency_code: 'USD', value: '520.94' } }] }
+        }]
+      }), { status: 201 });
+    }
+    if (u.includes('/v1/reservation/booking')) return new Response('84004', { status: 200 });
+    if (u.endsWith('/book')) return new Response(null, { status: 204 });
+    throw new Error(`Unexpected: ${u}`);
+  };
+  const res = await handlePaypalCaptureOrder(
+    new Request('https://fake.local/pp-cap', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId, mode: 'stay_with_deposit', propertyId: '603326', arrival: '2027-02-01', departure: '2027-02-04', guests: 2, guestPhone: '3305550144' })
+    }),
+    { env: makeEnv(), now, fetchImpl }
+  );
+  assert.equal(res.status, 200);
+  const row = db.tables.ovr_bookings.find((b) => b.id === 'bk-item4-conflict');
+  assert.equal(row.payment_status, 'paid', 'pending row hit on insert conflict MUST be patched to paid');
+  assert.equal(row.guest_email, 'real4@example.com');
+  assert.equal(row.guest_name, 'Real Guest');
+  assert.equal(row.guest_phone, '3305550144');
+});
