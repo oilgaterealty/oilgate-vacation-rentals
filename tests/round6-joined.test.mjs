@@ -251,6 +251,26 @@ test('R7-B3 sync stays departing today, exclude past and cancelled refunded stay
   assert.deepEqual(result.needsPerson.map(x => x.ref), ['BR4']);
 });
 
+test('R7-B10 change request ID only after definite PayPal decline', async () => {
+  const h = createJoinedHarness();
+  const transport = h.fetchImpl;
+  const ids = [];
+  h.fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/capture')) ids.push(new Headers(init.headers).get('PayPal-Request-Id'));
+    return transport(url, init);
+  };
+  const { capture } = await r7Paypal(h);
+  h.paypal.nextCaptureStatus = 422;
+  h.paypal.nextCaptureBody = { details: [{ issue: 'INSTRUMENT_DECLINED' }] };
+  assert.equal((await capture()).status, 422);
+  h.paypal.nextCaptureStatus = 500;
+  assert.equal((await capture()).status, 202);
+  assert.equal((await capture()).status, 200);
+  assert.equal(ids.length, 3);
+  assert.notEqual(ids[0], ids[1]);
+  assert.equal(ids[1], ids[2]);
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);

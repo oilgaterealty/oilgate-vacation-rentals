@@ -768,8 +768,10 @@ export async function mountUniversalCheckout({
     } catch { return null; }
   }
 
-  function savePendingBookingContext(overrideRef) {
+  function savePendingBookingContext(overrideRef, capturedCents) {
     try {
+      const quote = computeQuote();
+      const totalCents = Number(capturedCents ?? state.effectiveTotalCents ?? quote?.totalCents ?? 0);
       const ctx = {
         bookingRef: overrideRef || state.activeBookingRef || state.activeDepositRef || '',
         guestName: state.guestName || '',
@@ -781,9 +783,9 @@ export async function mountUniversalCheckout({
         departure: state.departure || '',
         guests: Number(state.guests || 2),
         nights: calcNightsIso(state.arrival, state.departure),
-        totalCents: Number(computeQuote()?.totalCents || 0),
-        totalDisplay: computeQuote()?.formatted?.total || '',
-        depositCents: Number(computeQuote()?.depositAmountCents || 0),
+        totalCents,
+        totalDisplay: totalCents > 0 ? formatUsd(totalCents) : '',
+        depositCents: Number(quote?.depositAmountCents || 0),
         isDepositOnly: Boolean(isDepositOnly),
         savedAt: new Date().toISOString()
       };
@@ -1055,11 +1057,11 @@ export async function mountUniversalCheckout({
     const oilgateUserId = String(bookingCtx.oilgateUserId || saved.oilgateUserId || getCurrentOilgateUserId() || '').trim();
     const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
     const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
-    let totalDisplay = '';
+    let totalDisplay = bookingCtx.totalCents > 0 ? formatUsd(bookingCtx.totalCents) : saved.totalDisplay || '';
     let liveDepositCents = 0;
     try {
       const liveQ = computeQuote();
-      totalDisplay = liveQ?.formatted?.total || '';
+      if (!totalDisplay && state.effectiveTotalCents > 0) totalDisplay = formatUsd(state.effectiveTotalCents);
       liveDepositCents = Number(liveQ?.depositAmountCents || 0);
     } catch {}
     const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
@@ -1382,6 +1384,7 @@ export async function mountUniversalCheckout({
       }
     }
     state.pointsDiscountCents = appliedDiscountCents;
+    state.effectiveTotalCents = effectiveTotalCents;
     state.redeemPoints = appliedPoints;
     if (pointsRow) pointsRow.hidden = appliedDiscountCents <= 0;
     if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
@@ -2283,9 +2286,10 @@ export async function mountUniversalCheckout({
           msgEl.className = 'up-form-msg is-success';
           msgEl.textContent = 'Payment captured cleanly.';
           clearCheckoutAttempt();
-          savePendingBookingContext(bookingRef);
+          savePendingBookingContext(bookingRef, captureData?.totalCents);
           triggerDiditVerification({
             bookingRef,
+            totalCents: captureData?.totalCents,
             guestName: normalizeGuestName(state.guestName),
             guestEmail: state.guestEmail,
             guestPhone: state.guestPhone,
@@ -2708,7 +2712,7 @@ export async function mountUniversalCheckout({
             clearCheckoutAttempt();
             hideReturnControls();
             const bookingRef = urlParams.get('booking_ref') || loadPendingBookingContext()?.bookingRef || paymentIntent.id;
-            await triggerDiditVerification({ bookingRef });
+            await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.className = 'up-status-banner is-info';

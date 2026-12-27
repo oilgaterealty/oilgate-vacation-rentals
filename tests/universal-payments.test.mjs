@@ -78,6 +78,17 @@ test('R7-A3 card and express returns round-trip the checkout without contact dat
   assert.match(checkoutSrc, /if \(isDepositOnly\) return;\s+const .*?loadPendingBookingContext/);
 });
 
+test('R7-B13 confirmation stores the reduced amount and honors the captured total', () => {
+  const save = Function('window', 'state', 'computeQuote', 'getCurrentOilgateUserId', 'calcNightsIso',
+    'isDepositOnly', 'OVR_LAST_BOOKING_KEY', 'formatUsd',
+    checkoutSrc.slice(checkoutSrc.indexOf('function savePendingBookingContext('), checkoutSrc.indexOf('function loadPendingBookingContext('))
+    + ';return savePendingBookingContext')({}, { pointsDiscountCents: 200, effectiveTotalCents: 43475 },
+      () => ({ totalCents: 43675, formatted: { total: '$436.75' } }), () => null, () => 3, false, 'test', n => '$' + (n / 100).toFixed(2));
+  assert.equal(save('BR').totalCents, 43475);
+  assert.equal(save('BR').totalDisplay, '$434.75');
+  assert.equal(save('BR', 43000).totalDisplay, '$430.00');
+});
+
 function makeFakeServerQuote({ propertyId, arrival, departure, guests = 2, roomRateCents = 37500, discountCents = 0, taxCents = 4594 }) {
   return {
     propertyId,

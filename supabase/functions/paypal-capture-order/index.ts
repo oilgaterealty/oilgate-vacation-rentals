@@ -467,11 +467,12 @@ export async function handlePaypalCaptureOrder(
     return jsonResponse(safeErrorPayload('db_unavailable', 'Unable to verify order state right now. No payment was taken.'), 503, origin);
   }
   const opSummary = opRead.row?.payload_summary ? opRead.row.payload_summary : null;
+  const captureTry = Number(opSummary?.seq || 0);
   const reopenAfterRefusal = async () => {
     if (!opRead.row) return;
     await transitionOp({ supabaseUrl, dbHeaders, fetchImpl }, {
       key: opRead.row.stripe_event_id, fromStates: ['op_paypal:processing'],
-      toState: 'op_paypal:pending', summary: { ...opSummary, reason_code: 'capture_declined' }, nowIso
+      toState: 'op_paypal:pending', summary: { ...opSummary, seq: captureTry + 1, reason_code: 'capture_declined' }, nowIso
     });
   };
 
@@ -1001,7 +1002,7 @@ export async function handlePaypalCaptureOrder(
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
             Accept: 'application/json',
-            'PayPal-Request-Id': `ovr-pp-capture-${orderId}`
+            'PayPal-Request-Id': `ovr-pp-capture-${orderId}${captureTry ? '-try' + captureTry : ''}`
           }
         });
       } catch {
