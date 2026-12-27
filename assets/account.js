@@ -34,7 +34,7 @@ const PREVIEW_DATA = {
         guests: 4,
         total_cents: 26800,
         deposit_cents: 10000,
-        deposit_status: 'held',
+        deposit_status: 'collected',
         deposit_released_at: null,
         id_verified: true,
         id_verification_status: 'approved',
@@ -149,7 +149,7 @@ function initialsOf(name, email) {
 function formatDepositBadge(status, depositCents, releasedAt) {
   const rawCents = Number(depositCents);
   const cents = Number.isFinite(rawCents) ? rawCents : 0;
-  const s = String(status || (cents > 0 ? 'held' : 'none')).toLowerCase();
+  const s = String(status || (cents > 0 ? 'collected' : 'none')).toLowerCase();
   if (cents <= 0 || s === 'none' || s === 'not_applicable') {
     return '<span class="acct-badge acct-badge--muted">$0 Deposit Waived</span>';
   }
@@ -157,8 +157,8 @@ function formatDepositBadge(status, depositCents, releasedAt) {
   if (s === 'inspection_pending') {
     return `<span class="acct-badge acct-badge--navy">${esc(amt)} Deposit &middot; Inspection pending</span>`;
   }
-  if (s === 'held' || s === 'collected') {
-    return `<span class="acct-badge acct-badge--navy">${esc(amt)} Refundable Deposit &middot; Held</span>`;
+  if (s === 'held' || s === 'collected' || s === 'charged' || s === 'paid') {
+    return `<span class="acct-badge acct-badge--navy">${esc(amt)} Refundable Deposit &middot; Charged</span>`;
   }
   if (s === 'released' || s === 'refunded_full') {
     const relDate = releasedAt ? ' on ' + fmtDate(releasedAt) : '';
@@ -323,7 +323,7 @@ function renderDashboard(root, data) {
           <p class="acct-loyalty-rule">100 pts/$1 earned &middot; 2,000 pts = $1 redeemed &mdash; up to 100% of any stay.</p>
           <div class="acct-welcome-box">
             <div class="acct-welcome-top"><span>$25 Welcome Bonus</span>${welcomeStatus}</div>
-            <div class="acct-progress-track" role="progressbar" aria-valuenow="${welcomePct}" aria-valuemin="0" aria-valuemax="100">
+            <div class="acct-progress-track" role="progressbar" aria-label="$25 Welcome Bonus progress" aria-valuenow="${welcomePct}" aria-valuemin="0" aria-valuemax="100">
               <div class="acct-progress-fill" style="width:${welcomePct}%"></div>
             </div>
             <p class="acct-welcome-note">${esc(welcomeNote)}</p>

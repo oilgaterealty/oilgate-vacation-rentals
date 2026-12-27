@@ -47,7 +47,11 @@
   transform: scale(1.06);
   border-color: var(--gold, #fea802);
   box-shadow: 0 4px 14px rgba(1, 18, 36, 0.45);
-  outline: none;
+}
+
+.og-acct-btn:focus-visible {
+  outline: 3px solid #FEA802;
+  outline-offset: 2px;
 }
 
 .og-acct-btn svg,
@@ -149,7 +153,11 @@
 .og-acct-item:focus-visible {
   background: #f5f2eb;
   color: #012342;
-  outline: none;
+}
+
+.og-acct-item:focus-visible {
+  outline: 3px solid #FEA802;
+  outline-offset: 2px;
 }
 
 .og-acct-item--danger {
@@ -228,6 +236,16 @@
   background: #f7f4ee;
 }
 
+.og-auth-close:focus-visible,
+.og-auth-tab:focus-visible,
+.og-auth-submit:focus-visible,
+.og-auth-google:focus-visible,
+.og-acct-remove-btn:focus-visible,
+.og-auth-field input:focus-visible {
+  outline: 3px solid #FEA802;
+  outline-offset: 2px;
+}
+
 .og-auth-sub {
   margin: 0 0 14px;
   font-size: 13.5px;
@@ -286,6 +304,11 @@
   outline: none;
   border-color: #012342;
   box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.25);
+}
+
+.og-auth-field input:focus-visible {
+  outline: 3px solid #FEA802;
+  outline-offset: 2px;
 }
 
 .og-auth-submit {

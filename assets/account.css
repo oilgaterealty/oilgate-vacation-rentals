@@ -138,6 +138,11 @@
   transition: background 0.15s ease, transform 0.12s ease, border-color 0.15s ease;
 }
 .acct-btn:active { transform: translateY(1px); }
+.acct-btn:focus-visible,
+.acct-main a:focus-visible {
+  outline: 3px solid #FEA802;
+  outline-offset: 2px;
+}
 .acct-btn--primary {
   background: #012342;
   color: #ffffff;
@@ -487,6 +492,10 @@
   color: #012342;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
+}
+.acct-ref-input:focus-visible {
+  outline: 3px solid #FEA802;
+  outline-offset: 2px;
 }
 .acct-ref-stats {
   display: grid;

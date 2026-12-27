@@ -191,14 +191,46 @@ function mountAccountUi() {
   backdrop.hidden = true;
   backdrop.setAttribute('role', 'dialog');
   backdrop.setAttribute('aria-modal', 'true');
-  backdrop.innerHTML = '<div class="og-auth-modal" data-og-modal-body></div>';
+  backdrop.setAttribute('aria-labelledby', 'og-auth-dialog-title');
+  backdrop.innerHTML = '<div class="og-auth-modal" data-og-modal-body tabindex="-1"></div>';
   document.body.appendChild(backdrop);
 
   const btn = wrap.querySelector('[data-og-acct-btn]');
   const menu = wrap.querySelector('[data-og-acct-menu]');
   const modalBody = backdrop.querySelector('[data-og-modal-body]');
+  const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  let modalReturnFocusEl = null;
+
+  const getModalFocusable = () =>
+    Array.from(modalBody.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+      el => !el.hidden && el.getClientRects().length > 0 && el.tabIndex >= 0
+    );
+
+  const captureModalOpener = () => {
+    if (!backdrop.hidden) return;
+    const active = document.activeElement;
+    modalReturnFocusEl =
+      active && active !== document.body && active instanceof HTMLElement && !menu.contains(active)
+        ? active
+        : btn;
+  };
+
+  const focusFirstInModal = () => {
+    const focusable = getModalFocusable();
+    if (focusable.length) focusable[0].focus();
+    else modalBody.focus();
+  };
+
   const closeMenu = () => { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); };
-  const closeModal = () => { backdrop.hidden = true; };
+  const closeModal = () => {
+    if (backdrop.hidden) return;
+    backdrop.hidden = true;
+    const target = modalReturnFocusEl && modalReturnFocusEl.isConnected && !menu.contains(modalReturnFocusEl)
+      ? modalReturnFocusEl
+      : btn;
+    modalReturnFocusEl = null;
+    if (target && typeof target.focus === 'function') target.focus();
+  };
 
   const renderButton = () => {
     const signedIn = Boolean(state.session?.access_token);
@@ -242,19 +274,21 @@ function mountAccountUi() {
   };
 
   const openAuthModal = (initialTab = 'signin') => {
+    captureModalOpener();
     closeMenu();
     let tab = initialTab;
-    const renderAuth = () => {
+    const TAB_ORDER = ['signin', 'signup', 'magic'];
+    const renderAuth = (focusActiveTab = false) => {
       modalBody.innerHTML = `
         <div class="og-auth-head">
-          <h2 class="og-auth-title">Oilgate ID</h2>
+          <h2 class="og-auth-title" id="og-auth-dialog-title">Oilgate ID</h2>
           <button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button>
         </div>
         <p class="og-auth-sub">Sign in once across Oilgate to pre-fill guest details, save cards for future stays, and view your reservations.</p>
-        <div class="og-auth-tabs" role="tablist">
-          <button type="button" class="og-auth-tab ${tab === 'signin' ? 'is-active' : ''}" data-og-tab="signin">Sign In</button>
-          <button type="button" class="og-auth-tab ${tab === 'signup' ? 'is-active' : ''}" data-og-tab="signup">Create Account</button>
-          <button type="button" class="og-auth-tab ${tab === 'magic' ? 'is-active' : ''}" data-og-tab="magic">Magic Link</button>
+        <div class="og-auth-tabs" role="tablist" aria-label="Oilgate ID sign-in options">
+          <button type="button" role="tab" aria-selected="${tab === 'signin' ? 'true' : 'false'}" tabindex="${tab === 'signin' ? '0' : '-1'}" class="og-auth-tab ${tab === 'signin' ? 'is-active' : ''}" data-og-tab="signin">Sign In</button>
+          <button type="button" role="tab" aria-selected="${tab === 'signup' ? 'true' : 'false'}" tabindex="${tab === 'signup' ? '0' : '-1'}" class="og-auth-tab ${tab === 'signup' ? 'is-active' : ''}" data-og-tab="signup">Create Account</button>
+          <button type="button" role="tab" aria-selected="${tab === 'magic' ? 'true' : 'false'}" tabindex="${tab === 'magic' ? '0' : '-1'}" class="og-auth-tab ${tab === 'magic' ? 'is-active' : ''}" data-og-tab="magic">Magic Link</button>
         </div>
         <form data-og-auth-form>
           ${tab === 'signup' ? '<div class="og-auth-field"><label for="og-auth-name">Full name</label><input id="og-auth-name" name="fullName" type="text" autocomplete="name" required placeholder="Your full name"></div>' : ''}
@@ -267,8 +301,34 @@ function mountAccountUi() {
       `;
       modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
       modalBody.querySelectorAll('[data-og-tab]').forEach(tBtn => {
-        tBtn.addEventListener('click', () => { tab = tBtn.getAttribute('data-og-tab'); renderAuth(); });
+        tBtn.addEventListener('click', () => {
+          tab = tBtn.getAttribute('data-og-tab');
+          renderAuth(true);
+        });
+        tBtn.addEventListener('keydown', e => {
+          const idx = TAB_ORDER.indexOf(tab);
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            tab = TAB_ORDER[(idx + 1) % TAB_ORDER.length];
+            renderAuth(true);
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            tab = TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length];
+            renderAuth(true);
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            tab = TAB_ORDER[0];
+            renderAuth(true);
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            tab = TAB_ORDER[TAB_ORDER.length - 1];
+            renderAuth(true);
+          }
+        });
       });
+      if (focusActiveTab) {
+        modalBody.querySelector(`[data-og-tab="${tab}"]`)?.focus();
+      }
       modalBody.querySelector('[data-og-google]')?.addEventListener('click', () => {
         const redirectTo = encodeURIComponent(window.location.href.split('#')[0]);
         window.location.href = `${OGID_URL}/auth/v1/authorize?provider=google&redirect_to=${redirectTo}`;
@@ -335,14 +395,16 @@ function mountAccountUi() {
     };
     renderAuth();
     backdrop.hidden = false;
+    focusFirstInModal();
   };
 
   const openPanelModal = (panel) => {
+    captureModalOpener();
     closeMenu();
     const p = state.profile || {};
     if (panel === 'profile') {
       modalBody.innerHTML = `
-        <div class="og-auth-head"><h2 class="og-auth-title">Profile &amp; Phone</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div>
+        <div class="og-auth-head"><h2 class="og-auth-title" id="og-auth-dialog-title">Profile &amp; Phone</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div>
         <p class="og-auth-sub">Saved to your Oilgate ID and auto-filled at direct checkout.</p>
         <form data-og-profile-form>
           <div class="og-auth-field"><label for="og-p-name">Full name</label><input id="og-p-name" name="fullName" type="text" value="${esc(p.fullName || '')}" required></div>
@@ -381,7 +443,7 @@ function mountAccountUi() {
         const listHtml = state.savedCards.length
           ? state.savedCards.map(c => `<div class="og-acct-card-row"><div><strong>${esc(c.brand.toUpperCase())}</strong> &bull;&bull;&bull;&bull; ${esc(c.last4)} <span style="color:#535c67">(${String(c.expMonth).padStart(2, '0')}/${esc(c.expYear)})</span></div><button type="button" class="og-acct-remove-btn" data-remove-pm="${esc(c.id)}">Remove</button></div>`).join('')
           : '<p class="og-auth-sub">No saved cards yet. Check "Save card for future stays (Oilgate ID)" during checkout to save a card securely with Stripe.</p>';
-        modalBody.innerHTML = `<div class="og-auth-head"><h2 class="og-auth-title">Saved Cards</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div><div class="og-acct-list">${listHtml}</div>`;
+        modalBody.innerHTML = `<div class="og-auth-head"><h2 class="og-auth-title" id="og-auth-dialog-title">Saved Cards</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div><div class="og-acct-list">${listHtml}</div>`;
         modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
         modalBody.querySelectorAll('[data-remove-pm]').forEach(rBtn => {
           rBtn.addEventListener('click', async () => {
@@ -394,7 +456,7 @@ function mountAccountUi() {
             if (res.ok) {
               const d = await res.json();
               state.savedCards = d.savedCards || [];
-              notify(); renderCards();
+              notify(); renderCards(); focusFirstInModal();
             }
           });
         });
@@ -404,10 +466,11 @@ function mountAccountUi() {
       const listHtml = state.stays.length
         ? state.stays.map(s => `<div class="og-acct-card-row"><div><strong>${esc(PROP_NAMES[s.property_id] || s.property_id)}</strong><br><span style="color:#535c67">${esc(s.arrival)} to ${esc(s.departure)} &middot; ${esc(s.guests)} guests</span></div><span style="font-size:12px;font-weight:700;color:#012342">${esc(String(s.payment_status || '').replace(/_/g, ' '))}</span></div>`).join('')
         : '<p class="og-auth-sub">No direct reservations found for this Oilgate ID email yet.</p>';
-      modalBody.innerHTML = `<div class="og-auth-head"><h2 class="og-auth-title">My Stays</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div><div class="og-acct-list">${listHtml}</div>`;
+      modalBody.innerHTML = `<div class="og-auth-head"><h2 class="og-auth-title" id="og-auth-dialog-title">My Stays</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div><div class="og-acct-list">${listHtml}</div>`;
       modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
     }
     backdrop.hidden = false;
+    focusFirstInModal();
   };
 
   btn.addEventListener('click', () => {
@@ -440,7 +503,37 @@ function mountAccountUi() {
 
   document.addEventListener('click', e => { if (!menu.hidden && !wrap.contains(e.target)) closeMenu(); });
   backdrop.addEventListener('click', e => { if (e.target === backdrop) closeModal(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeMenu(); closeModal(); } });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (!menu.hidden) {
+        closeMenu();
+        btn.focus();
+      }
+      if (!backdrop.hidden) {
+        closeModal();
+      }
+      return;
+    }
+    if (e.key === 'Tab' && !backdrop.hidden) {
+      const focusable = getModalFocusable();
+      if (!focusable.length) {
+        e.preventDefault();
+        modalBody.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !modalBody.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !modalBody.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
 
   listeners.add(() => { renderButton(); if (!menu.hidden) renderMenu(); });
   const signOut = () => {

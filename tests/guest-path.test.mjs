@@ -2344,6 +2344,247 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     }
   });
 
+  for (const viewport of VIEWPORTS) {
+    test(`account.html signed-out mode on ${viewport.label}: noindex, footer, Pepper mount, layout & focus ring`, async () => {
+      const page = await openIsolatedPage(cdp, localOrigin, viewport, networkAudit);
+      try {
+        await page.navigate(`${localOrigin}/account.html`);
+        await page.waitForCondition(
+          `Boolean(document.querySelector('[data-acct-signed-out]') && document.querySelector('.pepper-fab') && document.querySelector('.og-acct-btn'))`,
+          { description: `account.html signed-out gate, Pepper fab, and Oilgate ID button on ${viewport.label}` }
+        );
+
+        const state = await page.evaluate(`(() => {
+          const robots = document.querySelector('meta[name="robots"]')?.getAttribute('content') || '';
+          const footer = document.querySelector('footer.site-footer');
+          const brandFooter = footer?.querySelector('oilgate-brand-footer');
+          const concierge = document.querySelector('aside[data-concierge]');
+          const pepperFab = document.querySelector('.pepper-fab');
+          const acctBtn = document.querySelector('.og-acct-btn');
+          const acctSvg = acctBtn?.querySelector('svg');
+          const acctRect = acctBtn?.getBoundingClientRect();
+          const svgRect = acctSvg?.getBoundingClientRect();
+          return {
+            robots,
+            hasFooter: Boolean(footer),
+            hasBrandFooter: Boolean(brandFooter),
+            hasConcierge: Boolean(concierge),
+            hasPepperFab: Boolean(pepperFab),
+            overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+            acctBtnWidth: acctRect ? Math.round(acctRect.width) : 0,
+            acctBtnHeight: acctRect ? Math.round(acctRect.height) : 0,
+            acctSvgWidth: svgRect ? Math.round(svgRect.width) : 0,
+            acctSvgHeight: svgRect ? Math.round(svgRect.height) : 0,
+          };
+        })()`);
+
+        assert.equal(state.robots, 'noindex', 'account.html must include <meta name="robots" content="noindex">');
+        assert.equal(state.hasFooter, true, 'account.html must render <footer class="site-footer">');
+        assert.equal(state.hasBrandFooter, true, 'account.html footer must contain <oilgate-brand-footer>');
+        assert.equal(state.hasConcierge, true, 'account.html must include <aside data-concierge>');
+        assert.equal(state.hasPepperFab, true, 'Pepper concierge .pepper-fab must mount on account.html');
+        assert.ok(state.overflowPx <= 1, `account.html must not overflow horizontally on ${viewport.label} (overflow=${state.overflowPx}px)`);
+        assert.equal(state.acctBtnWidth, 27, '.og-acct-btn width must remain 27px');
+        assert.equal(state.acctBtnHeight, 27, '.og-acct-btn height must remain 27px');
+        assert.equal(state.acctSvgWidth, 15, '.og-acct-btn svg width must remain 15px');
+        assert.equal(state.acctSvgHeight, 15, '.og-acct-btn svg height must remain 15px');
+
+        // Verify keyboard :focus-visible renders 3px solid #FEA802 on .acct-btn
+        await page.evaluate(`document.querySelector('[data-acct-signin]').focus()`);
+        await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+        await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+        const focusStyle = await page.evaluate(`(() => {
+          const el = document.activeElement;
+          const cs = el ? getComputedStyle(el) : null;
+          return {
+            matchesAcctBtn: Boolean(el?.classList?.contains('acct-btn')),
+            matchesFocusVisible: Boolean(el?.matches?.(':focus-visible')),
+            outlineColor: cs?.outlineColor || '',
+            outlineWidth: cs?.outlineWidth || '',
+            outlineStyle: cs?.outlineStyle || '',
+          };
+        })()`);
+        assert.equal(focusStyle.matchesAcctBtn, true, 'Tabbing from Sign In button should move to Create Oilgate ID .acct-btn');
+        assert.equal(focusStyle.matchesFocusVisible, true, 'Keyboard-focused .acct-btn must match :focus-visible');
+        assert.equal(focusStyle.outlineStyle, 'solid', '.acct-btn:focus-visible outline style must be solid');
+        assert.equal(focusStyle.outlineWidth, '3px', '.acct-btn:focus-visible outline width must be 3px');
+        assert.equal(focusStyle.outlineColor, 'rgb(254, 168, 2)', '.acct-btn:focus-visible outline color must be #FEA802');
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  test('account.html?preview_signed_in=1: refunded-charge deposit copy, named progressbar, mounts & focus rings', async () => {
+    const page = await openIsolatedPage(cdp, localOrigin, VIEWPORTS[1], networkAudit);
+    try {
+      await page.navigate(`${localOrigin}/account.html?preview_signed_in=1`);
+      await page.waitForCondition(
+        `Boolean(document.querySelector('[data-acct-signed-in]') && document.querySelector('.pepper-fab'))`,
+        { description: 'account.html?preview_signed_in=1 dashboard and Pepper mount' }
+      );
+
+      const snapshot = await page.evaluate(`(() => {
+        const badges = Array.from(document.querySelectorAll('.acct-stay-meta .acct-badge')).map(b => b.textContent.trim());
+        const progress = document.querySelector('[role="progressbar"]');
+        return {
+          badges,
+          hasHeldWording: badges.some(t => /\\bheld\\b/i.test(t)),
+          hasChargedDeposit: badges.some(t => /Refundable Deposit.*(?:Charged|Paid)/i.test(t)),
+          progressbarLabel: progress?.getAttribute('aria-label') || '',
+          progressbarNow: progress?.getAttribute('aria-valuenow') || '',
+          hasFooter: Boolean(document.querySelector('footer.site-footer oilgate-brand-footer')),
+          hasPepperFab: Boolean(document.querySelector('.pepper-fab')),
+        };
+      })()`);
+
+      assert.equal(snapshot.hasHeldWording, false, `Deposit badges must not use "Held" wording: ${JSON.stringify(snapshot.badges)}`);
+      assert.equal(snapshot.hasChargedDeposit, true, `Upcoming deposit badge must describe a refunded charge: ${JSON.stringify(snapshot.badges)}`);
+      assert.ok(snapshot.progressbarLabel.length > 0, 'role="progressbar" must expose a non-empty aria-label');
+      assert.equal(snapshot.progressbarNow, '60', 'Preview welcome bonus progressbar should reflect 60% progress');
+      assert.equal(snapshot.hasFooter, true, 'Signed-in account view must include footer with <oilgate-brand-footer>');
+      assert.equal(snapshot.hasPepperFab, true, 'Signed-in account view must mount Pepper .pepper-fab');
+
+      // Keyboard focus on #acct-ref-url input displays 3px solid #FEA802 ring
+      await page.evaluate(`document.querySelector('[data-acct-copy-ref]').focus()`);
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: 8, windowsVirtualKeyCode: 9 });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', modifiers: 8, windowsVirtualKeyCode: 9 });
+      const refInputFocus = await page.evaluate(`(() => {
+        const el = document.activeElement;
+        const cs = el ? getComputedStyle(el) : null;
+        return {
+          id: el?.id || '',
+          outlineColor: cs?.outlineColor || '',
+          outlineWidth: cs?.outlineWidth || '',
+          outlineStyle: cs?.outlineStyle || '',
+        };
+      })()`);
+      assert.equal(refInputFocus.id, 'acct-ref-url', 'Shift+Tab from Copy Link should focus #acct-ref-url');
+      assert.equal(refInputFocus.outlineStyle, 'solid', '.acct-ref-input:focus-visible outline style must be solid');
+      assert.equal(refInputFocus.outlineWidth, '3px', '.acct-ref-input:focus-visible outline width must be 3px');
+      assert.equal(refInputFocus.outlineColor, 'rgb(254, 168, 2)', '.acct-ref-input:focus-visible outline color must be #FEA802');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('Oilgate ID modal: aria-labelledby, focus move, Tab/Shift+Tab focus trap, tab ARIA + arrow keys & Escape focus restore', async () => {
+    const page = await openIsolatedPage(cdp, localOrigin, VIEWPORTS[1], networkAudit);
+    try {
+      await page.navigate(`${localOrigin}/account.html`);
+      await page.waitForCondition(
+        `Boolean(document.querySelector('[data-acct-signin]') && document.querySelector('.og-auth-backdrop'))`,
+        { description: 'account.html signed-out button and Oilgate ID modal backdrop' }
+      );
+
+      // Focus opener button and open modal
+      await page.evaluate(`(() => {
+        const opener = document.querySelector('[data-acct-signin]');
+        opener.focus();
+        opener.click();
+      })()`);
+
+      await page.waitForCondition(
+        `!document.querySelector('.og-auth-backdrop').hidden`,
+        { description: 'Oilgate ID modal opened' }
+      );
+
+      // 1. Dialog semantics & initial focus inside modal
+      const dialogState = await page.evaluate(`(() => {
+        const backdrop = document.querySelector('.og-auth-backdrop');
+        const modal = document.querySelector('.og-auth-modal');
+        const labelledBy = backdrop.getAttribute('aria-labelledby');
+        const titleEl = labelledBy ? document.getElementById(labelledBy) : null;
+        const tabs = Array.from(modal.querySelectorAll('.og-auth-tab')).map(t => ({
+          tab: t.getAttribute('data-og-tab'),
+          role: t.getAttribute('role'),
+          selected: t.getAttribute('aria-selected'),
+          tabindex: t.getAttribute('tabindex'),
+        }));
+        return {
+          role: backdrop.getAttribute('role'),
+          ariaModal: backdrop.getAttribute('aria-modal'),
+          labelledBy,
+          titleText: titleEl?.textContent?.trim() || '',
+          focusInsideModal: modal.contains(document.activeElement),
+          tabs,
+        };
+      })()`);
+
+      assert.equal(dialogState.role, 'dialog', 'backdrop must have role="dialog"');
+      assert.equal(dialogState.ariaModal, 'true', 'backdrop must have aria-modal="true"');
+      assert.equal(dialogState.labelledBy, 'og-auth-dialog-title', 'backdrop must set aria-labelledby to active h2 title id');
+      assert.equal(dialogState.titleText, 'Oilgate ID', 'aria-labelledby must point to the Oilgate ID dialog heading');
+      assert.equal(dialogState.focusInsideModal, true, 'Opening Oilgate ID modal must move focus inside the dialog');
+      assert.deepEqual(dialogState.tabs, [
+        { tab: 'signin', role: 'tab', selected: 'true', tabindex: '0' },
+        { tab: 'signup', role: 'tab', selected: 'false', tabindex: '-1' },
+        { tab: 'magic', role: 'tab', selected: 'false', tabindex: '-1' },
+      ]);
+
+      // 2. ArrowRight and ArrowLeft switch auth tabs with aria-selected, roving tabindex, and focus follow
+      const afterArrowRight = await page.evaluate(`(() => {
+        const activeTab = document.querySelector('.og-auth-tab[data-og-tab="signin"]');
+        activeTab.focus();
+        activeTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        const signupTab = document.querySelector('.og-auth-tab[data-og-tab="signup"]');
+        return {
+          activeIsSignup: document.activeElement === signupTab,
+          signupSelected: signupTab?.getAttribute('aria-selected'),
+          signupTabindex: signupTab?.getAttribute('tabindex'),
+          signinSelected: document.querySelector('.og-auth-tab[data-og-tab="signin"]')?.getAttribute('aria-selected'),
+          signinTabindex: document.querySelector('.og-auth-tab[data-og-tab="signin"]')?.getAttribute('tabindex'),
+          hasFullNameField: Boolean(document.querySelector('#og-auth-name')),
+        };
+      })()`);
+      assert.equal(afterArrowRight.activeIsSignup, true, 'ArrowRight must move focus to Create Account tab');
+      assert.equal(afterArrowRight.signupSelected, 'true', 'Create Account tab must set aria-selected="true"');
+      assert.equal(afterArrowRight.signupTabindex, '0', 'Create Account tab must set tabindex="0"');
+      assert.equal(afterArrowRight.signinSelected, 'false', 'Sign In tab must set aria-selected="false"');
+      assert.equal(afterArrowRight.signinTabindex, '-1', 'Sign In tab must set tabindex="-1"');
+      assert.equal(afterArrowRight.hasFullNameField, true, 'Switching to Create Account must render full name input');
+
+      const afterArrowLeft = await page.evaluate(`(() => {
+        const signupTab = document.querySelector('.og-auth-tab[data-og-tab="signup"]');
+        signupTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+        const signinTab = document.querySelector('.og-auth-tab[data-og-tab="signin"]');
+        return {
+          activeIsSignin: document.activeElement === signinTab,
+          signinSelected: signinTab?.getAttribute('aria-selected'),
+        };
+      })()`);
+      assert.equal(afterArrowLeft.activeIsSignin, true, 'ArrowLeft must move focus back to Sign In tab');
+      assert.equal(afterArrowLeft.signinSelected, 'true', 'Sign In tab must be aria-selected="true" after ArrowLeft');
+
+      // 3. Focus trap: Tab on last focusable element wraps to first; Shift+Tab on first wraps to last
+      const trapCheck = await page.evaluate(`(() => {
+        const first = document.querySelector('[data-og-close]');
+        const last = document.querySelector('[data-og-google]');
+        last.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        const wrappedToFirst = document.activeElement === first;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+        const wrappedToLast = document.activeElement === last;
+        return { wrappedToFirst, wrappedToLast };
+      })()`);
+      assert.equal(trapCheck.wrappedToFirst, true, 'Tab on last modal control must wrap focus to first modal control');
+      assert.equal(trapCheck.wrappedToLast, true, 'Shift+Tab on first modal control must wrap focus to last modal control');
+
+      // 4. Escape closes modal and restores focus to opener button
+      const escapeCheck = await page.evaluate(`(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        return {
+          hidden: document.querySelector('.og-auth-backdrop').hidden,
+          restoredToOpener: document.activeElement === document.querySelector('[data-acct-signin]'),
+        };
+      })()`);
+      assert.equal(escapeCheck.hidden, true, 'Escape must close Oilgate ID modal');
+      assert.equal(escapeCheck.restoredToOpener, true, 'Closing Oilgate ID modal must restore focus to the opener button');
+    } finally {
+      await page.close();
+    }
+  });
+
   test('CDP Fetch blocker prevented all external network requests and zero local 404 responses occurred', () => {
     assert.deepEqual(
       networkAudit.externalResponsesBypassed,
