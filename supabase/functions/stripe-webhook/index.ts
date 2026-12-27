@@ -164,8 +164,13 @@ async function findDepositRecord(
     filters.push(`deposit_refund_id=eq.${encodeURIComponent(refundId)}`);
   }
   for (const filter of filters) {
-    const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${filter}&limit=1`, { headers: dbHeaders }).catch(() => null);
-    const rows = res?.ok ? await res.json().catch(() => null) : null;
+    let rows: unknown;
+    try {
+      const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${filter}&limit=1`, { headers: dbHeaders });
+      rows = res.ok ? await res.json() : null;
+    } catch {
+      throw new SafeOperationError('stripe_webhook_deposit_read', 'deposit_read_failed', 503);
+    }
     if (!Array.isArray(rows)) throw new SafeOperationError('stripe_webhook_deposit_read', 'deposit_read_failed', 503);
     if (rows[0]) return rows[0];
   }

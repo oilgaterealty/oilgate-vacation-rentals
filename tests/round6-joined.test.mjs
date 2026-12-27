@@ -190,6 +190,13 @@ test('R7-B5 a failed deposit lookup leaves Stripe event retryable', async () => 
   const pi = { id: 'pi_test_retry', currency: 'usd', amount: 10000, amount_received: 10000, metadata: {} };
   assert.equal((await r7Webhook(h, pi, 'succeeded')).status, 503);
   assert.equal(h.db.tables.ovr_payment_events.length, 0);
+  const original = h.fetchImpl;
+  h.fetchImpl = (url, init) => {
+    if (url.includes('/ovr_security_deposits?')) throw new Error('lookup unavailable');
+    return original(url, init);
+  };
+  assert.equal((await r7Webhook(h, pi, 'succeeded')).status, 503);
+  assert.equal(h.db.tables.ovr_payment_events.length, 0);
 });
 
 test('R7-B2 filter old pending orders before the limit and close only stale 404s', async () => {
