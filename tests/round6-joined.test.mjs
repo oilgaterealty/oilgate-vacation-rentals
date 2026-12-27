@@ -428,6 +428,43 @@ test('R7-B14 unpaid Stripe success alerts once per day inside the age window onl
   assert.ok(h.db.tables.ovr_bookings.every(row => row.payment_status === 'pending_payment'));
 });
 
+test('R8-4 bounded Lodgify retries look up the reference before a single concurrent resend', async () => {
+  const { syncPaidBookingToLodgify } = await import('../supabase/functions/_shared/lodgify.ts');
+  for (const scenario of ['busy', 'known503', 'found', 'timeout', 'unknown503', 'limit']) {
+    const h = createJoinedHarness();
+    const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+    assert.equal((await r7Post(handleCreatePaymentIntent, h, r7Cart())).status, 200);
+    const booking = h.db.tables.ovr_bookings[0];
+    Object.assign(booking, { payment_status: 'paid', booking_ref: 'R8-REF' });
+    const calls = [];
+    const fake = async (url, init) => {
+      if (url.includes('/reservation/booking?')) {
+        calls.push('lookup');
+        return Response.json(scenario === 'found' ? [{ id: 876, note: 'Ref: R8-REF' }] : []);
+      }
+      if (url.endsWith('/reservation/booking') && init.method === 'POST') {
+        calls.push('post');
+        if (scenario === 'timeout') throw new Error('timeout');
+        if (scenario === 'limit' || calls.length === 1) {
+          return Response.json(scenario === 'known503' ? { created: false } : {}, { status: scenario.endsWith('503') ? 503 : 429 });
+        }
+      }
+      return h.fetchImpl(url, init);
+    };
+    const sync = () => syncPaidBookingToLodgify(SUPABASE_URL, {}, booking, 'Stripe', LODGIFY_KEY, fake, { nowMs: +h.now() });
+    assert.equal((await sync()).retryable, true);
+    for (let i = 0; i < 4; i++) {
+      h.advanceMs(3600000);
+      await Promise.all([sync(), sync()]);
+    }
+    const retry = ['busy', 'known503'].includes(scenario);
+    assert.deepEqual(calls, scenario === 'limit' ? ['post','lookup','post','lookup','post']
+      : retry ? ['post','lookup','post'] : ['post','lookup'], scenario);
+    assert.equal(h.db.tables.ovr_bookings[0].lodgify_sync_status,
+      retry || scenario === 'found' ? 'synced' : 'needs_review', scenario);
+  }
+});
+
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
   const now = () => new Date(currentMs);
