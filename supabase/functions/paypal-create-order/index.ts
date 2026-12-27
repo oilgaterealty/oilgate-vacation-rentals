@@ -540,7 +540,15 @@ export async function handlePaypalCreateOrder(
           const hasSubmittedCap = exCaps.some((c: Record<string, unknown>) =>
             ['COMPLETED', 'PENDING'].includes(String(c?.status || '').toUpperCase())
           );
-          if (existingStatus === 'COMPLETED' || hasSubmittedCap) {
+          // PayPal keeps the order COMPLETED after a full refund. A watch or
+          // local closure alone is never proof that a submitted capture was returned.
+          const state = journal.row?.event_type;
+          const cap = exCaps.length === 1 && existingOrder?.purchase_units?.length === 1 ? exCaps[0] : null;
+          const returned = existingOrder?.id === savedOrderId && cap?.id &&
+            ((['op_paypal:returned', 'op_paypal:closed'].includes(state || '') && cap.status === 'REFUNDED') ||
+             (state === 'op_paypal:returned' && cap.status === 'COMPLETED' && journal.row?.refund_id &&
+              journal.row.payload_summary?.capture_id === cap.id));
+          if (!returned && (existingStatus === 'COMPLETED' || hasSubmittedCap)) {
             return jsonResponse(
               safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'),
               409,

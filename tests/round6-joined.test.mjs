@@ -526,6 +526,32 @@ test('R8-1 PayPal outage retry races card, never re-captures, refunds a late set
   assert.equal(h.lodgify.bookingsCreated, 0);
 });
 
+test('R8B-2 only confirmed PayPal returns reopen a completed order', async () => {
+  const { handlePaypalCreateOrder: create } = await import('../supabase/functions/paypal-create-order/index.ts');
+  for (const state of ['watch', 'returned', 'closed']) {
+    const h = createJoinedHarness();
+    const { orderId } = await r7Paypal(h);
+    const order = h.paypal.orders.get(orderId);
+    const op = h.db.tables.ovr_payment_events.find(r => r.stripe_event_id === 'op:paypal:' + orderId);
+    op.event_type = 'op_paypal:' + state;
+    const cap = { id: 'late', status: 'PENDING', amount: order.purchase_units[0].amount };
+    order.status = 'COMPLETED';
+    order.purchase_units[0].payments.captures.push(cap);
+    const retry = () => r7Post(create, h, r7Cart());
+    assert.equal((await retry()).status, 409);
+    cap.status = 'COMPLETED';
+    assert.equal((await retry()).status, 409);
+    if (state === 'watch') continue;
+    if (state === 'returned') {
+      op.refund_id = 'confirmed-refund';
+      op.payload_summary.capture_id = cap.id;
+    } else cap.status = 'REFUNDED';
+    const next = await retry();
+    assert.equal(next.status, 200);
+    assert.notEqual((await next.json()).orderId, orderId);
+  }
+});
+
 test('R8-1 card retry recovers a completed PayPal capture instead of charging again', async () => {
   const { handleCreatePaymentIntent: create } = await import('../supabase/functions/create-payment-intent/index.ts');
   const h = createJoinedHarness();
