@@ -633,3 +633,31 @@ test('29. Real-guest Apple Pay billing hydration & backend confirmation dates hy
   assert.ok(upSrc.includes("const b = data.booking && typeof data.booking === 'object' ? data.booking : null;"), 'pollDiditStatus must hydrate from data.booking');
   assert.ok(upSrc.includes('Loading confirmed dates'), 'confirmation screen must show loading state instead of defaultDates');
 });
+
+test('30. Account Photo ID handler uses camelCase Didit request/response contract matching didit-create-session', () => {
+  const acctJs = fs.readFileSync(path.join(ROOT, 'assets/account.js'), 'utf8');
+  const handlerMatch = acctJs.match(/verifyBtn\?\.addEventListener\('click',\s*async\s*\(\)\s*=>\s*\{[\s\S]*?\n  \}\);/);
+  assert.ok(handlerMatch, 'assets/account.js must define verifyBtn click handler');
+  const handler = handlerMatch[0];
+
+  // Must send camelCase request keys matching supabase/functions/didit-create-session/index.ts
+  assert.ok(handler.includes('bookingRef: firstStay?.booking_ref || undefined'), 'account.js must send bookingRef with undefined fallback when no upcoming stay');
+  assert.ok(handler.includes('guestEmail: p.email'), 'account.js must send guestEmail');
+  assert.ok(handler.includes('guestName: p.name'), 'account.js must send guestName');
+  assert.ok(handler.includes('guestPhone: p.phone'), 'account.js must send guestPhone');
+  assert.ok(handler.includes('oilgateUserId: p.oilgate_user_id'), 'account.js must send oilgateUserId');
+  assert.ok(handler.includes('returnUrl: `${window.location.origin}/account.html?didit_return=1`'), 'account.js must send returnUrl');
+
+  // Must not send legacy snake_case request keys in the Didit POST payload
+  for (const snakeKey of ['booking_ref:', 'guest_email:', 'guest_name:', 'guest_phone:', 'oilgate_user_id:', 'return_url:']) {
+    assert.equal(handler.includes(snakeKey), false, `account.js Didit handler must not send snake_case key ${snakeKey}`);
+  }
+
+  // Must check res.ok and read camelCase response keys (alreadyVerified, verificationUrl)
+  assert.ok(handler.includes('if (!res.ok) throw new Error(out.error'), 'account.js must check res.ok and throw out.error on non-2xx responses');
+  assert.ok(handler.includes('if (out.alreadyVerified)'), 'account.js must check out.alreadyVerified');
+  assert.ok(handler.includes('if (out.verificationUrl) { window.location.href = out.verificationUrl; return; }'), 'account.js must redirect using out.verificationUrl');
+  assert.equal(handler.includes('out.already_verified'), false, 'account.js must not read snake_case out.already_verified');
+  assert.equal(handler.includes('out.didit_url'), false, 'account.js must not read snake_case out.didit_url');
+});
+

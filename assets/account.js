@@ -387,15 +387,16 @@ function renderDashboard(root, data) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(token ? { 'Authorization': `Bearer ${token}` } : {}) },
         body: JSON.stringify({
-          booking_ref: firstStay?.booking_ref || null,
-          guest_email: p.email, guest_name: p.name, guest_phone: p.phone,
-          oilgate_user_id: p.oilgate_user_id,
-          return_url: `${window.location.origin}/account.html?didit_return=1`
+          bookingRef: firstStay?.booking_ref || undefined,
+          guestEmail: p.email, guestName: p.name, guestPhone: p.phone,
+          oilgateUserId: p.oilgate_user_id,
+          returnUrl: `${window.location.origin}/account.html?didit_return=1`
         })
       });
       const out = await res.json().catch(() => ({}));
-      if (out.already_verified) { await loadAndRender(root); return; }
-      if (out.didit_url) { window.location.href = out.didit_url; return; }
+      if (!res.ok) throw new Error(out.error || 'Unable to start verification right now.');
+      if (out.alreadyVerified) { await loadAndRender(root); return; }
+      if (out.verificationUrl) { window.location.href = out.verificationUrl; return; }
       throw new Error(out.error || 'Unable to start verification right now.');
     } catch (err) {
       if (diditMsg) { diditMsg.hidden = false; diditMsg.textContent = err?.message || 'Unable to start Photo ID verification right now.'; }
