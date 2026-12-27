@@ -53,6 +53,31 @@ test('R7-A2 documented checkout-only deposit links preserve departure and use th
   assert.equal(initialCheckout('?mode=deposit').departure, '');
 });
 
+test('R7-A3 card and express returns round-trip the checkout without contact data', () => {
+  const build = Function(checkoutSrc.slice(checkoutSrc.indexOf('function checkoutReturnUrl('),
+    checkoutSrc.indexOf('export async function mountUniversalCheckout')) + ';return checkoutReturnUrl')();
+  for (const checkoutMode of ['stay_with_deposit', 'security_deposit_only']) {
+    const propertyId = Object.keys(PROPERTIES).find(id => id !== '603326');
+    const state = { ...initialCheckout(''), propertyId, checkoutMode, arrival: '2030-03-03', departure: '2030-03-08',
+      guests: 4, activeBookingRef: 'BR-7', channelSource: 'airbnb', lodgifyReservationId: 'RES-7',
+      guestEmail: 'private@example.invalid', guestName: 'Private', guestPhone: '5550100' };
+    const url = new URL(build('https://example.test/direct/checkout.html?secret=private', state));
+    assert.equal(url.pathname, '/direct/checkout.html');
+    assert.deepEqual([...url.searchParams.keys()].sort(),
+      ['booking_ref', 'channel', 'checkin', 'checkout', 'guests', 'mode', 'reservation', 'stay']);
+    assert.equal(url.searchParams.get('booking_ref'), 'BR-7');
+    assert.doesNotMatch(url.href, /private|5550100/i);
+    const returned = initialCheckout(url.search + '&payment_intent_client_secret=fake');
+    for (const key of ['propertyId', 'arrival', 'departure', 'guests', 'checkoutMode', 'channelSource', 'lodgifyReservationId']) {
+      assert.equal(returned[key], state[key], key);
+    }
+  }
+  assert.equal(checkoutSrc.match(/return_url: checkoutReturnUrl\(/g)?.length, 2);
+  const missing = initialCheckout('?payment_intent_client_secret=fake');
+  assert.ok(!missing.propertyId && !missing.arrival && !missing.departure);
+  assert.match(checkoutSrc, /if \(isDepositOnly\) return;\s+const .*?loadPendingBookingContext/);
+});
+
 function makeFakeServerQuote({ propertyId, arrival, departure, guests = 2, roomRateCents = 37500, discountCents = 0, taxCents = 4594 }) {
   return {
     propertyId,

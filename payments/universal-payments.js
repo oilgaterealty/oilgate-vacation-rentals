@@ -259,6 +259,17 @@ function renderMethodButtons(wallets) {
     .join('');
 }
 
+function checkoutReturnUrl(page, state) {
+  const url = new URL(page, typeof window === 'undefined' ? undefined : window.location.href);
+  url.hash = '';
+  url.search = new URLSearchParams({
+    stay: state.propertyId, checkin: state.arrival, checkout: state.departure,
+    guests: String(state.guests), mode: state.checkoutMode, reservation: state.lodgifyReservationId,
+    channel: state.channelSource, booking_ref: state.activeBookingRef || state.activeDepositRef || ''
+  }).toString();
+  return url.href;
+}
+
 export async function mountUniversalCheckout({
   root,
   config = null,
@@ -291,7 +302,8 @@ export async function mountUniversalCheckout({
 
   const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
   const isDepositOnly = checkoutMode === 'security_deposit_only';
-  const fallbackDates = isDepositOnly ? { arrival: '', departure: '' } : defaultDates();
+  const stripeReturn = urlParams.has('payment_intent_client_secret');
+  const fallbackDates = isDepositOnly || stripeReturn ? { arrival: '', departure: '' } : defaultDates();
   const includeDeposit =
     checkoutMode !== 'stay_only' && resolvedConfig?.securityDeposit?.enabled !== false;
 
@@ -311,7 +323,7 @@ export async function mountUniversalCheckout({
     checkoutMode,
     propertyId:
       urlMode.propertyId ||
-      (PROPERTIES[initialSelection?.propertyId] ? initialSelection.propertyId : '603326'),
+      (PROPERTIES[initialSelection?.propertyId] ? initialSelection.propertyId : stripeReturn ? '' : '603326'),
     arrival: urlMode.invalidArrival
       ? (urlMode.rawArrival || '')
       : (urlMode.arrival || initialSelection?.arrival || fallbackDates.arrival),
@@ -320,7 +332,7 @@ export async function mountUniversalCheckout({
       : (urlMode.departure || initialSelection?.departure || fallbackDates.departure),
     guests: urlMode.invalidGuests
       ? Number(urlMode.rawGuests || 0)
-      : Number(urlMode.guests || initialSelection?.guests || 2),
+      : Number(urlMode.guests || initialSelection?.guests || (stripeReturn ? 0 : 2)),
     urlParamError: urlMode.hasInvalidParams ? (urlMode.paramErrors[0] || 'Please check your dates and guest count.') : '',
     serverQuote: null,
     quoteStatus: 'idle',
@@ -1033,7 +1045,9 @@ export async function mountUniversalCheckout({
   }
 
   async function triggerDiditVerification(bookingCtx = {}) {
-    const saved = loadPendingBookingContext() || {};
+    if (isDepositOnly) return;
+    const previous = loadPendingBookingContext() || {};
+    const saved = !bookingCtx.bookingRef || bookingCtx.bookingRef === previous.bookingRef ? previous : {};
     const bookingRef = String(bookingCtx.bookingRef || saved.bookingRef || state.activeBookingRef || '').trim();
     const guestName = String(bookingCtx.guestName || saved.guestName || state.guestName || '').trim();
     const guestEmail = String(bookingCtx.guestEmail || saved.guestEmail || state.guestEmail || '').trim();
@@ -1049,7 +1063,13 @@ export async function mountUniversalCheckout({
       liveDepositCents = Number(liveQ?.depositAmountCents || 0);
     } catch {}
     const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
-    renderDiditCard({ bookingRef, guestPhone, propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId, arrival: bookingCtx.arrival || saved.arrival || state.arrival, departure: bookingCtx.departure || saved.departure || state.departure, guests: bookingCtx.guests || saved.guests || state.guests, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    const stayContext = {
+      propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId,
+      arrival: bookingCtx.arrival || saved.arrival || state.arrival,
+      departure: bookingCtx.departure || saved.departure || state.departure,
+      guests: bookingCtx.guests || saved.guests || state.guests
+    };
+    renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
     try {
       const res = await fetch(getDiditEndpoint(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1060,13 +1080,13 @@ export async function mountUniversalCheckout({
         try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
       renderDiditCard({
-        bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
+        ...stayContext, bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
         status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
         verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
         note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
       });
     } catch {
-      renderDiditCard({ bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
+      renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
@@ -1953,7 +1973,7 @@ export async function mountUniversalCheckout({
           const { error, paymentIntent } = await stripe.confirmPayment({
             elements: walletElements,
             confirmParams: {
-              return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+              return_url: checkoutReturnUrl(resolvedConfig.returnUrl || window.location.href, state),
               payment_method_data: {
                 billing_details: {
                   name: evName || state.guestName,
@@ -2472,7 +2492,7 @@ export async function mountUniversalCheckout({
       if (state.arrival && departureInput) {
         const nextIso = addDaysIso(state.arrival, 1);
         departureInput.min = nextIso;
-        if (departureInput.value && departureInput.value <= state.arrival) {
+        if (!isDepositOnly && departureInput.value && departureInput.value <= state.arrival) {
           state.departure = nextIso;
           departureInput.value = nextIso;
         }
@@ -2583,7 +2603,7 @@ export async function mountUniversalCheckout({
       const { error, paymentIntent } = await state.stripeInstance.confirmPayment({
         elements: state.elements,
         confirmParams: {
-          return_url: resolvedConfig.returnUrl || window.location.href.split('?')[0],
+          return_url: checkoutReturnUrl(resolvedConfig.returnUrl || window.location.href, state),
           payment_method_data: {
             billing_details: {
               name: normalizeGuestName(state.guestName),
@@ -2687,11 +2707,8 @@ export async function mountUniversalCheckout({
               : `Payment and refundable security deposit received (${paymentIntent.id}). Check your email for arrival details.`;
             clearCheckoutAttempt();
             hideReturnControls();
-            const savedCtx = loadPendingBookingContext() || {};
-            await triggerDiditVerification({
-              ...savedCtx,
-              bookingRef: savedCtx.bookingRef || paymentIntent.id
-            });
+            const bookingRef = urlParams.get('booking_ref') || loadPendingBookingContext()?.bookingRef || paymentIntent.id;
+            await triggerDiditVerification({ bookingRef });
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.className = 'up-status-banner is-info';
@@ -2702,6 +2719,11 @@ export async function mountUniversalCheckout({
           } else {
             returnStatusEl.className = 'up-status-banner is-error';
             returnStatusEl.textContent = 'Payment was not completed. Please choose a payment method and try again.';
+            if (!state.propertyId || !state.departure || (!isDepositOnly && (!state.arrival || !state.guests))) {
+              returnStatusEl.textContent = 'Payment was not completed. Reopen your original checkout link to try again.';
+              hideReturnControls();
+              stopForStripeReturn = true;
+            }
           }
         }
       } catch {
