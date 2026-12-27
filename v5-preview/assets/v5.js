@@ -563,19 +563,154 @@
   };
   loadPaymentsConfig();
 
-  document.querySelectorAll('form[data-book]').forEach(form => {
+  const MAX_NIGHTS = 90;
+  const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+  const parseIsoDate = (str) => {
+    if (typeof str !== 'string') return null;
+    const m = ISO_DATE_RE.exec(str.trim());
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const d = new Date(year, month - 1, day);
+    if (
+      Number.isNaN(d.getTime()) ||
+      d.getFullYear() !== year ||
+      d.getMonth() + 1 !== month ||
+      d.getDate() !== day
+    ) {
+      return null;
+    }
+    return { year, month, day, date: d, utcMs: Date.UTC(year, month - 1, day) };
+  };
+  const addDaysIso = (isoStr, days) => {
+    const parsed = parseIsoDate(isoStr);
+    if (!parsed) return '';
+    return iso(new Date(parsed.year, parsed.month - 1, parsed.day + days));
+  };
+  const diffNights = (inParsed, outParsed) => Math.round((outParsed.utcMs - inParsed.utcMs) / 86400000);
+
+  document.querySelectorAll('form[data-book]').forEach((form, formIdx) => {
+    form.noValidate = true;
     const inEl = form.querySelector('[name="arrival"]');
     const outEl = form.querySelector('[name="departure"]');
     const msg = form.querySelector('[data-book-msg]');
+    if (msg) {
+      const msgId = msg.id || msg.getAttribute?.('id') || (inEl?.id ? `${inEl.id}-msg` : `book-msg-${formIdx + 1}`);
+      msg.id = msgId;
+      msg.setAttribute?.('id', msgId);
+    }
+
     const minIn = iso(new Date());
+    const minOut = addDaysIso(minIn, 1);
     if (inEl) inEl.min = minIn;
-    if (outEl) outEl.min = minIn;
+    if (outEl) outEl.min = minOut;
+
+    const clearFieldError = (el) => {
+      if (!el) return;
+      el.removeAttribute?.('aria-invalid');
+      if (msg?.id) {
+        const existing = (el.getAttribute?.('aria-describedby') || '').trim();
+        if (existing) {
+          const remaining = existing.split(/\s+/).filter(token => token && token !== msg.id);
+          if (remaining.length) el.setAttribute?.('aria-describedby', remaining.join(' '));
+          else el.removeAttribute?.('aria-describedby');
+        }
+      }
+    };
+
+    const clearAllErrors = () => {
+      clearFieldError(inEl);
+      clearFieldError(outEl);
+      if (msg) msg.textContent = '';
+    };
+
+    const showFieldError = (el, message) => {
+      clearFieldError(inEl);
+      clearFieldError(outEl);
+      if (el) {
+        el.setAttribute?.('aria-invalid', 'true');
+        if (msg?.id) {
+          const existing = (el.getAttribute?.('aria-describedby') || '').trim();
+          const tokens = existing ? existing.split(/\s+/).filter(Boolean) : [];
+          if (!tokens.includes(msg.id)) tokens.push(msg.id);
+          el.setAttribute?.('aria-describedby', tokens.join(' '));
+        }
+        el.focus?.();
+      }
+      if (msg) msg.textContent = message;
+    };
+
+    const validateDates = () => {
+      const todayIso = iso(new Date());
+      const arrival = (inEl?.value || '').trim();
+      const departure = (outEl?.value || '').trim();
+      if (!arrival && !departure) {
+        return { ok: false, el: inEl, message: 'Please select both check-in and check-out dates.' };
+      }
+      if (!arrival) {
+        return { ok: false, el: inEl, message: 'Please select a check-in date.' };
+      }
+      if (!departure) {
+        return { ok: false, el: outEl, message: 'Please select a check-out date.' };
+      }
+      const parsedIn = parseIsoDate(arrival);
+      if (!parsedIn) {
+        return { ok: false, el: inEl, message: 'Please enter a valid check-in date.' };
+      }
+      const parsedOut = parseIsoDate(departure);
+      if (!parsedOut) {
+        return { ok: false, el: outEl, message: 'Please enter a valid check-out date.' };
+      }
+      if (arrival < todayIso) {
+        return { ok: false, el: inEl, message: 'Check-in date cannot be in the past.' };
+      }
+      const nights = diffNights(parsedIn, parsedOut);
+      if (nights < 1) {
+        return { ok: false, el: outEl, message: 'Check-out must be after check-in.' };
+      }
+      if (nights > MAX_NIGHTS) {
+        return { ok: false, el: outEl, message: `Stays over ${MAX_NIGHTS} nights require a direct request.` };
+      }
+      return { ok: true, arrival, departure, nights };
+    };
+
+    const handleFieldEdit = (editedEl) => {
+      const result = validateDates();
+      if (result.ok) {
+        clearAllErrors();
+        return;
+      }
+      const todayIso = iso(new Date());
+      const tomorrowIso = addDaysIso(todayIso, 1);
+      if (editedEl === inEl && inEl?.getAttribute?.('aria-invalid') === 'true') {
+        const val = (inEl.value || '').trim();
+        if (parseIsoDate(val) && val >= todayIso) {
+          clearFieldError(inEl);
+          if (msg) msg.textContent = '';
+        }
+      } else if (editedEl === outEl && outEl?.getAttribute?.('aria-invalid') === 'true') {
+        const outVal = (outEl.value || '').trim();
+        const parsedOut = parseIsoDate(outVal);
+        const inVal = (inEl?.value || '').trim();
+        const parsedIn = parseIsoDate(inVal);
+        const outValid = parsedOut && (
+          parsedIn
+            ? (diffNights(parsedIn, parsedOut) >= 1 && diffNights(parsedIn, parsedOut) <= MAX_NIGHTS)
+            : outVal >= tomorrowIso
+        );
+        if (outValid) {
+          clearFieldError(outEl);
+          if (msg) msg.textContent = '';
+        }
+      }
+    };
 
     const applyBookingQueryParams = () => {
       const qs = new URLSearchParams(location.search);
-      const isoRe = /^\d{4}-\d{2}-\d{2}$/;
-      const rawIn = qs.get('checkin') || qs.get('arrival') || '';
-      const rawOut = qs.get('checkout') || qs.get('departure') || '';
+      const rawIn = (qs.get('checkin') || qs.get('arrival') || '').trim();
+      const rawOut = (qs.get('checkout') || qs.get('departure') || '').trim();
       const rawGuests = qs.get('guests') || qs.get('adults') || '';
       const rawUnit = (qs.get('unit') || qs.get('stay') || qs.get('property') || '').trim().toLowerCase();
 
@@ -603,47 +738,106 @@
         if ([...guestsEl.options].some(o => o.value === clamped)) guestsEl.value = clamped;
       }
 
-      if (inEl && isoRe.test(rawIn)) {
-        inEl.value = rawIn;
-        if (outEl) {
-          const next = new Date(`${rawIn}T12:00:00`);
-          next.setDate(next.getDate() + 1);
-          const nextIso = iso(next);
-          outEl.min = nextIso;
-          outEl.value = (isoRe.test(rawOut) && rawOut > rawIn) ? rawOut : nextIso;
+      if (!rawIn && !rawOut) return;
+
+      const todayIso = iso(new Date());
+      const tomorrowIso = addDaysIso(todayIso, 1);
+
+      if (rawIn) {
+        const parsedIn = parseIsoDate(rawIn);
+        if (!parsedIn) {
+          if (inEl) inEl.value = '';
+          if (outEl) {
+            outEl.value = '';
+            outEl.min = tomorrowIso;
+          }
+          if (msg) msg.textContent = 'The dates in this link are not valid. Please choose your check-in and check-out dates.';
+          return;
         }
+        if (rawIn < todayIso) {
+          if (inEl) inEl.value = '';
+          if (outEl) {
+            outEl.value = '';
+            outEl.min = tomorrowIso;
+          }
+          if (msg) msg.textContent = 'The check-in date in this link is in the past. Please choose your check-in and check-out dates.';
+          return;
+        }
+
+        if (inEl) inEl.value = rawIn;
+        const nextIso = addDaysIso(rawIn, 1);
+        if (outEl) outEl.min = nextIso;
+
+        if (!rawOut) {
+          if (outEl) outEl.value = nextIso;
+          if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
+          return;
+        }
+
+        const parsedOut = parseIsoDate(rawOut);
+        if (!parsedOut) {
+          if (outEl) outEl.value = '';
+          if (msg) msg.textContent = 'The check-out date in this link is not valid. Please choose a valid check-out date.';
+          return;
+        }
+
+        const nights = diffNights(parsedIn, parsedOut);
+        if (nights < 1) {
+          if (outEl) outEl.value = '';
+          if (msg) msg.textContent = 'Check-out must be after check-in. Please choose a valid check-out date.';
+          return;
+        }
+        if (nights > MAX_NIGHTS) {
+          if (outEl) outEl.value = '';
+          if (msg) msg.textContent = `Stays over ${MAX_NIGHTS} nights require a direct request. Please choose a check-out date within ${MAX_NIGHTS} nights of check-in.`;
+          return;
+        }
+
+        if (outEl) outEl.value = rawOut;
         if (msg) msg.textContent = 'Your stay dates are pre-filled — click Reserve to continue.';
+        return;
+      }
+
+      const parsedOutOnly = parseIsoDate(rawOut);
+      if (!parsedOutOnly || rawOut < tomorrowIso) {
+        if (outEl) outEl.value = '';
+        if (msg) msg.textContent = 'The dates in this link are not valid. Please choose your check-in and check-out dates.';
+      } else if (outEl) {
+        outEl.value = rawOut;
       }
     };
     applyBookingQueryParams();
 
     inEl?.addEventListener('change', () => {
-      if (inEl.value && outEl) {
-        const next = new Date(`${inEl.value}T12:00:00`);
-        next.setDate(next.getDate() + 1);
-        const nextIso = iso(next);
-        outEl.min = nextIso;
-        if (!outEl.value || outEl.value <= inEl.value) outEl.value = nextIso;
+      const val = (inEl.value || '').trim();
+      const parsedIn = parseIsoDate(val);
+      if (parsedIn && outEl) {
+        const nextIso = addDaysIso(val, 1);
+        if (nextIso) {
+          outEl.min = nextIso;
+          const parsedOut = parseIsoDate((outEl.value || '').trim());
+          if (!parsedOut || diffNights(parsedIn, parsedOut) < 1) outEl.value = nextIso;
+        }
+      } else if (!val && outEl) {
+        outEl.min = addDaysIso(iso(new Date()), 1);
       }
+      handleFieldEdit(inEl);
     });
+    inEl?.addEventListener('input', () => handleFieldEdit(inEl));
+    outEl?.addEventListener('change', () => handleFieldEdit(outEl));
+    outEl?.addEventListener('input', () => handleFieldEdit(outEl));
 
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const stay = form.querySelector('[name="stay"]')?.value || '603326';
       const guests = form.querySelector('[name="guests"]')?.value || '2';
-      const arrival = inEl?.value || '';
-      const departure = outEl?.value || '';
-      if (!arrival || !departure) {
-        if (msg) msg.textContent = 'Please select both check-in and check-out dates.';
-        inEl?.focus?.();
+      const check = validateDates();
+      if (!check.ok) {
+        showFieldError(check.el, check.message);
         return;
       }
-      if (departure <= arrival) {
-        if (msg) msg.textContent = 'Check-out must be after check-in.';
-        outEl?.focus?.();
-        return;
-      }
-      if (msg) msg.textContent = '';
+      clearAllErrors();
+      const { arrival, departure } = check;
 
       const forcePilot = new URLSearchParams(location.search).get('checkout') === 'pilot';
       if (forcePilot || paymentsConfigCache?.enabled !== false) {

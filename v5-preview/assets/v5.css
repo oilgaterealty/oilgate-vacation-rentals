@@ -285,6 +285,10 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   color: var(--navy);
   font: 600 14.5px var(--sans);
 }
+.bfield input[aria-invalid="true"] {
+  border-color: #b42318;
+  box-shadow: 0 0 0 2px rgba(180, 35, 24, 0.28);
+}
 
 /* Visual Rental Picker (v3 radii) */
 .stay-picker { position: relative; }

@@ -8,14 +8,28 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const V5_JS_SRC = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.js'), 'utf8');
 
+const pad2 = n => String(n).padStart(2, '0');
+function localIsoOffset(days = 0) {
+  const now = new Date();
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+const FUTURE_U1_IN = localIsoOffset(10);
+const FUTURE_U1_OUT = localIsoOffset(12);
+const FUTURE_U2_IN = localIsoOffset(20);
+const FUTURE_U2_OUT = localIsoOffset(23);
+const FUTURE_PG_IN = localIsoOffset(30);
+const FUTURE_PG_OUT = localIsoOffset(33);
+
 const PROPERTY_PAGES = [
   {
     file: 'unit-1-at-oilgate-at-oakdale.html',
     name: 'Oakdale / Unit 1',
     stayId: '603326',
-    mismatchQuery: '?stay=728474&checkin=2026-06-10&checkout=2026-06-12&guests=4&ref=FRIEND25',
-    expectedArrival: '2026-06-10',
-    expectedDeparture: '2026-06-12',
+    mismatchQuery: `?stay=728474&checkin=${FUTURE_U1_IN}&checkout=${FUTURE_U1_OUT}&guests=4&ref=FRIEND25`,
+    expectedArrival: FUTURE_U1_IN,
+    expectedDeparture: FUTURE_U1_OUT,
     expectedGuests: '4',
     expectedRef: 'FRIEND25',
   },
@@ -23,9 +37,9 @@ const PROPERTY_PAGES = [
     file: 'unit-2-at-oilgate-at-oakdale.html',
     name: 'Oakdale / Unit 2',
     stayId: '603323',
-    mismatchQuery: '?unit=unit-1&arrival=2026-07-01&departure=2026-07-04&adults=5',
-    expectedArrival: '2026-07-01',
-    expectedDeparture: '2026-07-04',
+    mismatchQuery: `?unit=unit-1&arrival=${FUTURE_U2_IN}&departure=${FUTURE_U2_OUT}&adults=5`,
+    expectedArrival: FUTURE_U2_IN,
+    expectedDeparture: FUTURE_U2_OUT,
     expectedGuests: '5',
     expectedRef: null,
   },
@@ -33,9 +47,9 @@ const PROPERTY_PAGES = [
     file: 'oilgate-at-parkgate.html',
     name: 'Oilgate at Parkgate',
     stayId: '728474',
-    mismatchQuery: '?property=603326&checkin=2026-08-15&checkout=2026-08-18&guests=3',
-    expectedArrival: '2026-08-15',
-    expectedDeparture: '2026-08-18',
+    mismatchQuery: `?property=603326&checkin=${FUTURE_PG_IN}&checkout=${FUTURE_PG_OUT}&guests=3`,
+    expectedArrival: FUTURE_PG_IN,
+    expectedDeparture: FUTURE_PG_OUT,
     expectedGuests: '3',
     expectedRef: null,
   },
@@ -60,9 +74,10 @@ function createClassList(initial = []) {
   };
 }
 
-function createElement({ id = '', attrs = {}, dataset = {}, value = '', textContent = '', options = [] } = {}) {
+function createElement({ id = '', attrs = {}, dataset = {}, value = '', textContent = '', options = [], onFocus = null } = {}) {
   const listeners = new Map();
   const attrMap = new Map(Object.entries(attrs));
+  if (id && !attrMap.has('id')) attrMap.set('id', id);
   const el = {
     id,
     value,
@@ -70,12 +85,20 @@ function createElement({ id = '', attrs = {}, dataset = {}, value = '', textCont
     src: '',
     alt: '',
     hidden: false,
+    noValidate: false,
     textContent,
     dataset: { ...dataset },
     options,
     classList: createClassList(),
     getAttribute: k => (attrMap.has(k) ? attrMap.get(k) : null),
-    setAttribute: (k, v) => attrMap.set(k, String(v)),
+    setAttribute: (k, v) => {
+      attrMap.set(k, String(v));
+      if (k === 'id') el.id = String(v);
+    },
+    removeAttribute: k => {
+      attrMap.delete(k);
+      if (k === 'id') el.id = '';
+    },
     addEventListener: (type, fn) => {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -87,16 +110,20 @@ function createElement({ id = '', attrs = {}, dataset = {}, value = '', textCont
     click() {
       this.dispatchEvent({ type: 'click', target: this, preventDefault() {} });
     },
-    focus() {},
+    focus() {
+      if (onFocus) onFocus(el);
+    },
     contains() { return false; },
   };
   return el;
 }
 
 function runV5Runtime({ pathname, search, stayId, withStayPicker = false, pickerOptionIds = ['603326', '603323', '728474'] }) {
+  let focusedEl = null;
+  const trackFocus = (el) => { focusedEl = el; };
   const stayInput = createElement({ value: stayId, attrs: { name: 'stay', type: 'hidden' } });
-  const arrivalInput = createElement({ attrs: { name: 'arrival', type: 'date' } });
-  const departureInput = createElement({ attrs: { name: 'departure', type: 'date' } });
+  const arrivalInput = createElement({ id: `stay-${stayId}-in`, attrs: { name: 'arrival', type: 'date' }, onFocus: trackFocus });
+  const departureInput = createElement({ id: `stay-${stayId}-out`, attrs: { name: 'departure', type: 'date' }, onFocus: trackFocus });
   const guestsSelect = createElement({
     value: '2',
     attrs: { name: 'guests' },
@@ -265,15 +292,18 @@ function runV5Runtime({ pathname, search, stayId, withStayPicker = false, picker
   vm.runInNewContext(V5_JS_SRC, sandbox, { filename: 'v5-preview/assets/v5.js' });
 
   const submitForm = () => {
+    assignedUrl = null;
+    focusedEl = null;
     let prevented = false;
     form.dispatchEvent({
       type: 'submit',
       preventDefault() { prevented = true; },
     });
-    return { prevented, assignedUrl };
+    return { prevented, assignedUrl, focusedEl };
   };
 
   return {
+    form,
     stayInput,
     arrivalInput,
     departureInput,
@@ -284,6 +314,7 @@ function runV5Runtime({ pathname, search, stayId, withStayPicker = false, picker
     triggerMeta,
     localStorage,
     submitForm,
+    getFocusedEl: () => focusedEl,
   };
 }
 
@@ -365,7 +396,7 @@ test('4. Homepage index.html?unit=parkgate still selects Parkgate (728474) in [d
 
   const state = runV5Runtime({
     pathname: '/index.html',
-    search: '?unit=parkgate&checkin=2026-06-10&checkout=2026-06-12&guests=4',
+    search: `?unit=parkgate&checkin=${FUTURE_U1_IN}&checkout=${FUTURE_U1_OUT}&guests=4`,
     stayId: '603326',
     withStayPicker: true,
   });
@@ -374,8 +405,8 @@ test('4. Homepage index.html?unit=parkgate still selects Parkgate (728474) in [d
   assert.equal(state.triggerName.textContent, 'Oilgate at Parkgate', 'index.html?unit=parkgate must update visible picker label');
   const parkgateOpt = state.pickerOptions.find(o => o.dataset.id === '728474');
   assert.equal(parkgateOpt.getAttribute('aria-selected'), 'true', 'Parkgate option must be aria-selected="true"');
-  assert.equal(state.arrivalInput.value, '2026-06-10');
-  assert.equal(state.departureInput.value, '2026-06-12');
+  assert.equal(state.arrivalInput.value, FUTURE_U1_IN);
+  assert.equal(state.departureInput.value, FUTURE_U1_OUT);
   assert.equal(state.guestsSelect.value, '4');
 
   const { assignedUrl } = state.submitForm();
@@ -387,13 +418,221 @@ test('4. Homepage index.html?unit=parkgate still selects Parkgate (728474) in [d
 test('5. Stay picker without a matching option leaves hidden input[name="stay"] unchanged', () => {
   const state = runV5Runtime({
     pathname: '/index.html',
-    search: '?stay=728474&checkin=2026-06-10&checkout=2026-06-12',
+    search: `?stay=728474&checkin=${FUTURE_U1_IN}&checkout=${FUTURE_U1_OUT}`,
     stayId: '603326',
     withStayPicker: true,
     pickerOptionIds: ['603326', '603323'],
   });
 
   assert.equal(state.stayInput.value, '603326', 'Missing matching option in [data-stay-picker] must not overwrite stay input');
-  assert.equal(state.arrivalInput.value, '2026-06-10', 'Date pre-fill must still work when target option is absent');
-  assert.equal(state.departureInput.value, '2026-06-12', 'Check-out pre-fill must still work when target option is absent');
+  assert.equal(state.arrivalInput.value, FUTURE_U1_IN, 'Date pre-fill must still work when target option is absent');
+  assert.equal(state.departureInput.value, FUTURE_U1_OUT, 'Check-out pre-fill must still work when target option is absent');
+});
+
+test('6. Property booking forms declare novalidate, enable form.noValidate, and initialize outEl.min to tomorrow', () => {
+  const todayIso = localIsoOffset(0);
+  const tomorrowIso = localIsoOffset(1);
+
+  for (const page of PROPERTY_PAGES) {
+    const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
+    assert.match(
+      html,
+      /<form\b[^>]*\bdata-book\b[^>]*\bnovalidate\b/i,
+      `${page.file} must set novalidate on <form data-book>`
+    );
+
+    const state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: '',
+      stayId: page.stayId,
+    });
+    assert.equal(state.form.noValidate, true, `${page.file} must set form.noValidate = true in v5.js`);
+    assert.equal(state.arrivalInput.min, todayIso, `${page.file} must initialize arrival min to today`);
+    assert.equal(state.departureInput.min, tomorrowIso, `${page.file} must initialize departure min to tomorrow`);
+  }
+});
+
+test('7. Submitting empty, past, reversed, or 91-night dates blocks navigation and sets accessible inline errors across all property pages', () => {
+  const yesterday = localIsoOffset(-1);
+  const today = localIsoOffset(0);
+  const in5 = localIsoOffset(5);
+  const in3 = localIsoOffset(3);
+  const in95 = localIsoOffset(95);
+  const in96 = localIsoOffset(96);
+
+  for (const page of PROPERTY_PAGES) {
+    const state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: '',
+      stayId: page.stayId,
+    });
+
+    // Empty submission
+    let res = state.submitForm();
+    assert.equal(res.prevented, true, `${page.file} empty submit must call preventDefault`);
+    assert.equal(res.assignedUrl, null, `${page.file} empty submit must not navigate`);
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), 'true', `${page.file} empty submit must mark arrival aria-invalid`);
+    assert.equal(state.arrivalInput.getAttribute('aria-describedby'), state.msgEl.id, `${page.file} must link arrival via aria-describedby`);
+    assert.equal(res.focusedEl, state.arrivalInput, `${page.file} empty submit must focus arrival`);
+    assert.match(state.msgEl.textContent, /check-in and check-out/i, `${page.file} empty submit must show inline error`);
+
+    // Missing check-out only
+    state.arrivalInput.value = in5;
+    state.departureInput.value = '';
+    res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${page.file} missing check-out must not navigate`);
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), 'true', `${page.file} missing check-out must mark departure aria-invalid`);
+    assert.equal(state.departureInput.getAttribute('aria-describedby'), state.msgEl.id);
+    assert.equal(res.focusedEl, state.departureInput, `${page.file} missing check-out must focus departure`);
+    assert.match(state.msgEl.textContent, /check-out/i);
+
+    // Past check-in date
+    state.arrivalInput.value = yesterday;
+    state.departureInput.value = in5;
+    res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${page.file} past check-in must not navigate`);
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), 'true', `${page.file} past check-in must mark arrival aria-invalid`);
+    assert.equal(state.arrivalInput.getAttribute('aria-describedby'), state.msgEl.id);
+    assert.equal(res.focusedEl, state.arrivalInput, `${page.file} past check-in must focus arrival`);
+    assert.match(state.msgEl.textContent, /past/i, `${page.file} past check-in must explain past date error`);
+
+    // Reversed dates (check-out before check-in)
+    state.arrivalInput.value = in5;
+    state.departureInput.value = in3;
+    res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${page.file} reversed dates must not navigate`);
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), 'true', `${page.file} reversed dates must mark departure aria-invalid`);
+    assert.equal(state.departureInput.getAttribute('aria-describedby'), state.msgEl.id);
+    assert.equal(res.focusedEl, state.departureInput, `${page.file} reversed dates must focus departure`);
+    assert.match(state.msgEl.textContent, /after check-in/i);
+
+    // Same-day check-out
+    state.arrivalInput.value = in5;
+    state.departureInput.value = in5;
+    res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${page.file} same-day check-out must not navigate`);
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), 'true');
+    assert.equal(res.focusedEl, state.departureInput);
+
+    // 91-night stay (over 90-night limit)
+    state.arrivalInput.value = in5;
+    state.departureInput.value = in96;
+    res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${page.file} 91-night stay must not navigate`);
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), 'true', `${page.file} 91-night stay must mark departure aria-invalid`);
+    assert.equal(state.departureInput.getAttribute('aria-describedby'), state.msgEl.id);
+    assert.equal(res.focusedEl, state.departureInput, `${page.file} 91-night stay must focus departure`);
+    assert.match(state.msgEl.textContent, /90 nights/i);
+
+    // 90-night stay boundary is allowed
+    state.arrivalInput.value = in5;
+    state.departureInput.value = in95;
+    res = state.submitForm();
+    assert.ok(res.assignedUrl, `${page.file} 90-night stay should proceed to checkout`);
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), null);
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), null);
+    assert.equal(state.msgEl.textContent, '');
+
+    // Same-day check-in (today -> tomorrow) is allowed
+    state.arrivalInput.value = today;
+    state.departureInput.value = localIsoOffset(1);
+    res = state.submitForm();
+    assert.ok(res.assignedUrl, `${page.file} check-in today should proceed to checkout`);
+  }
+});
+
+test('8. Invalid URL dates (impossible 2026-02-31, past, reversed, >90 nights) do not roll over and show inline notice', () => {
+  const yesterday = localIsoOffset(-1);
+  const tomorrow = localIsoOffset(1);
+  const in10 = localIsoOffset(10);
+  const in8 = localIsoOffset(8);
+  const in101 = localIsoOffset(101);
+
+  for (const page of PROPERTY_PAGES) {
+    // Impossible calendar date: 2026-02-31
+    let state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: '?checkin=2026-02-31',
+      stayId: page.stayId,
+    });
+    assert.equal(state.arrivalInput.value, '', `${page.file} must leave arrival empty for impossible URL date`);
+    assert.equal(state.departureInput.value, '', `${page.file} must not roll over departure to March`);
+    assert.equal(state.departureInput.min, tomorrow, `${page.file} must keep departure min at tomorrow`);
+    assert.equal(
+      state.msgEl.textContent.includes('pre-filled'),
+      false,
+      `${page.file} must not show pre-fill confirmation for 2026-02-31`
+    );
+    assert.ok(state.msgEl.textContent.length > 0, `${page.file} must show inline notice for impossible URL date`);
+
+    // Past URL check-in date
+    state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: `?checkin=${yesterday}&checkout=${in10}`,
+      stayId: page.stayId,
+    });
+    assert.equal(state.arrivalInput.value, '', `${page.file} must reject past URL check-in`);
+    assert.equal(state.departureInput.value, '', `${page.file} must clear departure when URL check-in is past`);
+    assert.equal(state.msgEl.textContent.includes('pre-filled'), false);
+    assert.match(state.msgEl.textContent, /past/i);
+
+    // Reversed URL dates
+    state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: `?checkin=${in10}&checkout=${in8}`,
+      stayId: page.stayId,
+    });
+    assert.equal(state.arrivalInput.value, in10, `${page.file} may keep valid check-in`);
+    assert.equal(state.departureInput.value, '', `${page.file} must reject reversed URL check-out`);
+    assert.equal(state.msgEl.textContent.includes('pre-filled'), false);
+    assert.match(state.msgEl.textContent, /after check-in/i);
+
+    // Over-90-night URL stay
+    state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: `?checkin=${in10}&checkout=${in101}`,
+      stayId: page.stayId,
+    });
+    assert.equal(state.arrivalInput.value, in10);
+    assert.equal(state.departureInput.value, '', `${page.file} must reject >90-night URL check-out`);
+    assert.equal(state.msgEl.textContent.includes('pre-filled'), false);
+    assert.match(state.msgEl.textContent, /90 nights/i);
+  }
+});
+
+test('9. Editing a previously invalid date field to a valid date clears aria-invalid, aria-describedby, and stale errors', () => {
+  const in5 = localIsoOffset(5);
+  const in7 = localIsoOffset(7);
+
+  for (const page of PROPERTY_PAGES) {
+    const state = runV5Runtime({
+      pathname: `/${page.file}`,
+      search: '',
+      stayId: page.stayId,
+    });
+
+    // Trigger empty error on arrival
+    state.submitForm();
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), 'true');
+    assert.ok(state.msgEl.textContent.length > 0);
+
+    // Fix arrival via change event (auto-populates departure to next day)
+    state.arrivalInput.value = in5;
+    state.arrivalInput.dispatchEvent({ type: 'change', target: state.arrivalInput });
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), null, `${page.file} must clear arrival aria-invalid on change`);
+    assert.equal(state.arrivalInput.getAttribute('aria-describedby'), null, `${page.file} must clear arrival aria-describedby on change`);
+    assert.equal(state.msgEl.textContent, '', `${page.file} must clear stale error message on change`);
+
+    // Trigger reversed error on departure, then fix via input event
+    state.departureInput.value = in5;
+    state.submitForm();
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), 'true');
+    assert.ok(state.msgEl.textContent.length > 0);
+
+    state.departureInput.value = in7;
+    state.departureInput.dispatchEvent({ type: 'input', target: state.departureInput });
+    assert.equal(state.departureInput.getAttribute('aria-invalid'), null, `${page.file} must clear departure aria-invalid on input`);
+    assert.equal(state.departureInput.getAttribute('aria-describedby'), null, `${page.file} must clear departure aria-describedby on input`);
+    assert.equal(state.msgEl.textContent, '', `${page.file} must clear stale error message on input`);
+  }
 });
