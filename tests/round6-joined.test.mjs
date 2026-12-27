@@ -50,7 +50,7 @@ function makeQuoteResponse(propertyId, arrival, departure, guests, roomTypeId, r
 function makeRoomQuote(url, roomRate, tax, fees = 0) {
   const u = new URL(url);
   const propId = u.pathname.split('/').pop();
-  const roomTypeId = propId === '603326' ? 670117 : propId === '603323' ? 670116 : 792779;
+  const roomTypeId = propId === '603326' ? 670117 : propId === '603323' ? 670114 : 795590;
   return makeQuoteResponse(propId, u.searchParams.get('arrival'), u.searchParams.get('departure'), Number(u.searchParams.get('guests') || 2), roomTypeId, roomRate, tax, fees);
 }
 
@@ -464,6 +464,29 @@ test('R8-4 bounded Lodgify retries look up the reference before a single concurr
       retry || scenario === 'found' ? 'synced' : 'needs_review', scenario);
   }
 });
+
+for (const propertyId of ['603326', '603323', '728474']) {
+  test('R8-6 past check-in blocks PayPal create and capture without charges ' + propertyId, async () => {
+    const { handlePaypalCreateOrder } = await import('../supabase/functions/paypal-create-order/index.ts');
+    const h = createJoinedHarness();
+    const cart = { ...r7Cart(), propertyId };
+    const { capture } = await r7Paypal(h, cart);
+    h.setNow('2027-02-11T18:00:00Z'); // valid signed order, now one day past check-in
+    let posts = 0;
+    const transport = h.fetchImpl;
+    h.fetchImpl = (url, init) => {
+      if (url.includes('/v2/checkout/orders') && init.method === 'POST') posts++;
+      return transport(url, init);
+    };
+    for (const res of [await r7Post(handlePaypalCreateOrder, h, { ...cart, attemptKey: 'new' }), await capture()]) {
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).code, 'past_checkin_date');
+    }
+    assert.equal(posts, 0);
+    assert.equal(h.paypal.capSeq, 1);
+    assert.equal(h.lodgify.bookingsCreated, 0);
+  });
+}
 
 function createJoinedHarness({ nowMsStart = Date.parse('2027-01-10T12:00:00.000Z'), loyaltyAccounts = [] } = {}) {
   let currentMs = nowMsStart;
