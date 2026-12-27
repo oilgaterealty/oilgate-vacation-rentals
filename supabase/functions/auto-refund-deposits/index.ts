@@ -6,12 +6,15 @@ import {
   fetchAllStripeDepositRefunds,
   fetchPayPalDepositRefunds,
   isPaypalDepositRow,
+  listDepositRefundOps,
   mapPaypalRefundStatus,
   mapStripeRefundStatus,
   mergeDepositLedger,
   readDepositLedger,
   releaseDepositLock,
+  resolveStuckCreatingRefundOp,
   syncLinkedBookingForDeposit,
+  verifyDepositLockOwned,
   type DepositRowLike
 } from '../_shared/deposit-refund.ts';
 import { transitionOp, type SupabaseCtx } from '../_shared/op-journal.ts';
@@ -347,6 +350,21 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           continue;
         }
 
+        const opsRes = await listDepositRefundOps(sb, row.id);
+        if (!opsRes.ok) {
+          await recordError(row, 'refund_journal_unavailable', opsRes.status);
+          continue;
+        }
+        const stuck = await resolveStuckCreatingRefundOp(sb, row.id, opsRes.ops, ppHistory.refunds, { nowMs, nowIso });
+        if (stuck.kind === 'needs_review' || stuck.kind === 'parked_needs_review') {
+          await recordError(row, 'refund_needs_review', 409);
+          continue;
+        }
+        if (stuck.kind === 'in_progress') {
+          skippedLocked += 1;
+          continue;
+        }
+
         const mergedRes = await mergeDepositLedger(sb, row.id, depositCap, ppHistory.refunds, nowIso);
         if (!mergedRes.ok) {
           await recordError(row, 'refund_ledger_unavailable', mergedRes.status);
@@ -360,29 +378,68 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         let refundId: string;
         let entryState: 'settled' | 'pending' = 'settled';
         let recordedExisting = false;
+        let effectiveIdemp = idempotencyKey;
+        let effectiveAmountCents = remainingCents;
 
-        if (remainingCents === 0 && effectiveSettled >= depositCap && ledger.latestSettledRefundId) {
+        if (stuck.kind === 'found') {
+          refundId = stuck.refund.id;
+          effectiveIdemp = stuck.idempotencyKey || idempotencyKey;
+          effectiveAmountCents = stuck.requestedCents || stuck.refund.cents;
+          if (stuck.refund.state === 'settled') {
+            entryState = 'settled';
+            recordedExisting = true;
+          } else if (stuck.refund.state === 'pending') {
+            entryState = 'pending';
+            recordedExisting = true;
+          } else {
+            // Matched refund failed/canceled; continue to next check/skip without blind resend.
+            await recordError(row, 'paypal_refund_failed', 409);
+            continue;
+          }
+        } else if (remainingCents === 0 && effectiveSettled >= depositCap && ledger.latestSettledRefundId) {
           refundId = ledger.latestSettledRefundId;
           recordedExisting = true;
         } else if (remainingCents <= 0) {
           // Full cap reserved by pending refund(s); wait for webhook/settlement.
           continue;
         } else {
-          const opClaim = await claimNextRefundSeqOp(sb, row.id, {
-            depositRef: row.deposit_ref,
-            claimKey: idempotencyKey,
-            idempotencyKey,
-            requestedCents: remainingCents,
-            provider: 'paypal',
-            paymentIntentId: row.deposit_payment_intent_id,
-            nowIso
-          });
-          if (!opClaim.ok || !opClaim.opKey) {
-            if (opClaim.code === 'refund_in_progress' || opClaim.code === 'claim_already_recorded') {
-              skippedLocked += 1;
+          let activeOpKey: string;
+          let activeSeq: number;
+          let activeClaimKey: string;
+          if (stuck.kind === 'retry_same_op') {
+            activeOpKey = stuck.opKey;
+            activeSeq = stuck.seq;
+            effectiveIdemp = stuck.idempotencyKey || idempotencyKey;
+            activeClaimKey = stuck.claimKey || effectiveIdemp;
+            effectiveAmountCents = Math.min(remainingCents, stuck.requestedCents || remainingCents);
+            if (effectiveAmountCents <= 0) continue;
+          } else {
+            const opClaim = await claimNextRefundSeqOp(sb, row.id, {
+              depositRef: row.deposit_ref,
+              claimKey: idempotencyKey,
+              idempotencyKey,
+              requestedCents: remainingCents,
+              provider: 'paypal',
+              paymentIntentId: row.deposit_payment_intent_id,
+              nowIso
+            });
+            if (!opClaim.ok || !opClaim.opKey) {
+              if (opClaim.code === 'refund_in_progress' || opClaim.code === 'claim_already_recorded') {
+                skippedLocked += 1;
+                continue;
+              }
+              await recordError(row, opClaim.code, opClaim.status);
               continue;
             }
-            await recordError(row, opClaim.code, opClaim.status);
+            activeOpKey = opClaim.opKey;
+            activeSeq = opClaim.seq ?? 1;
+            activeClaimKey = idempotencyKey;
+          }
+
+          // Re-check lock ownership immediately before sending money.
+          const lockCheck = await verifyDepositLockOwned(sb, row.id, 'auto_refund', lock.leaseToken);
+          if (!lockCheck.owned) {
+            skippedLocked += 1;
             continue;
           }
 
@@ -391,24 +448,26 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
             headers: {
               'Authorization': `Bearer ${paypalAccessToken}`,
               'Content-Type': 'application/json',
-              'PayPal-Request-Id': idempotencyKey
+              'PayPal-Request-Id': effectiveIdemp
             },
             body: JSON.stringify({
               amount: {
-                value: (remainingCents / 100).toFixed(2),
+                value: (effectiveAmountCents / 100).toFixed(2),
                 currency_code: 'USD'
-              }
+              },
+              invoice_id: effectiveIdemp.slice(0, 127),
+              custom_id: activeOpKey.slice(0, 127)
             })
           });
           const ppRefund = await ppRes.json().catch(() => null);
           if (!ppRes.ok || !ppRefund?.id) {
             if (ppRes.status >= 400 && ppRes.status < 500) {
               await transitionOp(sb, {
-                key: opClaim.opKey,
+                key: activeOpKey,
                 fromStates: ['op_deposit_refund:creating'],
                 toState: 'op_deposit_refund:failed',
                 chargeId: `dep:${row.id}`,
-                summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: idempotencyKey, idempotency_key: idempotencyKey, requested_cents: remainingCents, seq: opClaim.seq, provider: 'paypal', http_status: ppRes.status, error_code: 'paypal_refund_failed' },
+                summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, seq: activeSeq, provider: 'paypal', http_status: ppRes.status, error_code: 'paypal_refund_failed' },
                 nowIso
               });
             }
@@ -423,53 +482,55 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
             sb,
             row.id,
             depositCap,
-            [{ id: refundId, cents: remainingCents, state: mapped, source: 'paypal' }],
+            [{ id: refundId, cents: effectiveAmountCents, state: mapped, source: 'paypal' }],
             nowIso
           );
           await transitionOp(sb, {
-            key: opClaim.opKey,
+            key: activeOpKey,
             fromStates: ['op_deposit_refund:creating'],
             toState: entryState === 'settled' ? 'op_deposit_refund:settled' : 'op_deposit_refund:pending',
             chargeId: `dep:${row.id}`,
             refundId,
-            summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: idempotencyKey, idempotency_key: idempotencyKey, requested_cents: remainingCents, refund_id: refundId, seq: opClaim.seq, provider: 'paypal' },
+            summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'paypal' },
             nowIso
           });
         }
 
         if (entryState === 'settled' || recordedExisting) {
-          const depPatch = {
-            deposit_status: 'refunded_full',
-            deposit_refund_id: refundId,
-            refunded_amount_cents: depositCap,
-            refunded_at: nowIso,
-            auto_refund_attempted_at: nowIso,
-            auto_refund_error: null,
-            updated_at: nowIso
-          };
-          await syncLinkedBookingForDeposit(sb, row, {
-            deposit_status: 'refunded_full',
-            deposit_released_at: nowIso,
-            deposit_refund_id: refundId,
-            refunded_amount_cents: depositCap,
-            refunded_at: nowIso,
-            updated_at: nowIso
-          });
-          await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
-            method: 'PATCH',
-            headers: dbHeaders,
-            body: JSON.stringify(depPatch)
-          }), 'ovr_security_deposits');
+          if (entryState === 'settled') {
+            const depPatch = {
+              deposit_status: 'refunded_full',
+              deposit_refund_id: refundId,
+              refunded_amount_cents: depositCap,
+              refunded_at: nowIso,
+              auto_refund_attempted_at: nowIso,
+              auto_refund_error: null,
+              updated_at: nowIso
+            };
+            await syncLinkedBookingForDeposit(sb, row, {
+              deposit_status: 'refunded_full',
+              deposit_released_at: nowIso,
+              deposit_refund_id: refundId,
+              refunded_amount_cents: depositCap,
+              refunded_at: nowIso,
+              updated_at: nowIso
+            });
+            await assertPatchOk(await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(row.id)}`, {
+              method: 'PATCH',
+              headers: dbHeaders,
+              body: JSON.stringify(depPatch)
+            }), 'ovr_security_deposits');
+          }
         }
 
         refunded += 1;
         refundedDeposits.push({
           depositId: row.id,
           depositRef: row.deposit_ref,
-          amountCents: remainingCents,
+          amountCents: effectiveAmountCents,
           refundId,
           refundStatus: entryState === 'settled' ? 'COMPLETED' : 'PENDING',
-          idempotencyKey,
+          idempotencyKey: effectiveIdemp,
           provider: 'paypal',
           ...(recordedExisting ? { recordedExisting: true } : {})
         });
@@ -492,6 +553,21 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         continue;
       }
 
+      const opsResS = await listDepositRefundOps(sb, row.id);
+      if (!opsResS.ok) {
+        await recordError(row, 'refund_journal_unavailable', opsResS.status);
+        continue;
+      }
+      const stuckS = await resolveStuckCreatingRefundOp(sb, row.id, opsResS.ops, existingStripe.refunds, { nowMs, nowIso });
+      if (stuckS.kind === 'needs_review' || stuckS.kind === 'parked_needs_review') {
+        await recordError(row, 'refund_needs_review', 409);
+        continue;
+      }
+      if (stuckS.kind === 'in_progress') {
+        skippedLocked += 1;
+        continue;
+      }
+
       const mergedRes = await mergeDepositLedger(sb, row.id, depositCap, existingStripe.refunds, nowIso);
       if (!mergedRes.ok) {
         await recordError(row, 'refund_ledger_unavailable', mergedRes.status);
@@ -506,29 +582,68 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       let resolvedChargeId = existingStripe.latestChargeId || row.deposit_charge_id;
       let recordedExisting = false;
       let entryState: 'settled' | 'pending' = 'settled';
+      let effectiveIdemp = idempotencyKey;
+      let effectiveAmountCents = remainingCents;
 
-      if (remainingCents === 0 && effectiveSettled >= depositCap && ledger.latestSettledRefundId) {
+      if (stuckS.kind === 'found') {
+        refundId = stuckS.refund.id;
+        resolvedChargeId = stuckS.refund.chargeId || resolvedChargeId;
+        effectiveIdemp = stuckS.idempotencyKey || idempotencyKey;
+        effectiveAmountCents = stuckS.requestedCents || stuckS.refund.cents;
+        if (stuckS.refund.state === 'settled') {
+          entryState = 'settled';
+          recordedExisting = true;
+        } else if (stuckS.refund.state === 'pending') {
+          entryState = 'pending';
+          recordedExisting = true;
+        } else {
+          await recordError(row, 'stripe_refund_failed', 409);
+          continue;
+        }
+      } else if (remainingCents === 0 && effectiveSettled >= depositCap && ledger.latestSettledRefundId) {
         refundId = ledger.latestSettledRefundId;
         recordedExisting = true;
       } else if (remainingCents <= 0) {
         // Pending refund(s) reserve the full cap; do NOT double-refund.
         continue;
       } else {
-        const opClaim = await claimNextRefundSeqOp(sb, row.id, {
-          depositRef: row.deposit_ref,
-          claimKey: idempotencyKey,
-          idempotencyKey,
-          requestedCents: remainingCents,
-          provider: 'stripe',
-          paymentIntentId: row.deposit_payment_intent_id,
-          nowIso
-        });
-        if (!opClaim.ok || !opClaim.opKey) {
-          if (opClaim.code === 'refund_in_progress' || opClaim.code === 'claim_already_recorded') {
-            skippedLocked += 1;
+        let activeOpKey: string;
+        let activeSeq: number;
+        let activeClaimKey: string;
+        if (stuckS.kind === 'retry_same_op') {
+          activeOpKey = stuckS.opKey;
+          activeSeq = stuckS.seq;
+          effectiveIdemp = stuckS.idempotencyKey || idempotencyKey;
+          activeClaimKey = stuckS.claimKey || effectiveIdemp;
+          effectiveAmountCents = Math.min(remainingCents, stuckS.requestedCents || remainingCents);
+          if (effectiveAmountCents <= 0) continue;
+        } else {
+          const opClaim = await claimNextRefundSeqOp(sb, row.id, {
+            depositRef: row.deposit_ref,
+            claimKey: idempotencyKey,
+            idempotencyKey,
+            requestedCents: remainingCents,
+            provider: 'stripe',
+            paymentIntentId: row.deposit_payment_intent_id,
+            nowIso
+          });
+          if (!opClaim.ok || !opClaim.opKey) {
+            if (opClaim.code === 'refund_in_progress' || opClaim.code === 'claim_already_recorded') {
+              skippedLocked += 1;
+              continue;
+            }
+            await recordError(row, opClaim.code, opClaim.status);
             continue;
           }
-          await recordError(row, opClaim.code, opClaim.status);
+          activeOpKey = opClaim.opKey;
+          activeSeq = opClaim.seq ?? 1;
+          activeClaimKey = idempotencyKey;
+        }
+
+        // Re-check lock ownership immediately before sending money.
+        const lockCheck = await verifyDepositLockOwned(sb, row.id, 'auto_refund', lock.leaseToken);
+        if (!lockCheck.owned) {
+          skippedLocked += 1;
           continue;
         }
 
@@ -538,13 +653,16 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         } else if (row.deposit_charge_id) {
           formParams.set('charge', row.deposit_charge_id);
         }
-        formParams.set('amount', String(remainingCents));
+        formParams.set('amount', String(effectiveAmountCents));
         formParams.set('reason', 'requested_by_customer');
         formParams.set('metadata[purpose]', 'auto_refundable_security_deposit_refund');
         formParams.set('metadata[auto_refund]', 'true');
         formParams.set('metadata[deposit_id]', row.id);
         formParams.set('metadata[deposit_ref]', row.deposit_ref);
         formParams.set('metadata[property_id]', row.property_id);
+        formParams.set('metadata[op_key]', activeOpKey);
+        formParams.set('metadata[idempotency_key]', effectiveIdemp);
+        formParams.set('metadata[claim_key]', activeClaimKey);
         if (row.checkout_date) {
           formParams.set('metadata[checkout_date]', row.checkout_date);
         }
@@ -557,7 +675,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           headers: {
             'Authorization': `Bearer ${stripeSecret}`,
             'Content-Type': 'application/x-www-form-urlencoded',
-            'Idempotency-Key': idempotencyKey
+            'Idempotency-Key': effectiveIdemp
           },
           body: formParams.toString()
         });
@@ -566,11 +684,11 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
         if (!stripeRes.ok || !stripeRefund?.id) {
           if (stripeRes.status >= 400 && stripeRes.status < 500) {
             await transitionOp(sb, {
-              key: opClaim.opKey,
+              key: activeOpKey,
               fromStates: ['op_deposit_refund:creating'],
               toState: 'op_deposit_refund:failed',
               chargeId: `dep:${row.id}`,
-              summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: idempotencyKey, idempotency_key: idempotencyKey, requested_cents: remainingCents, seq: opClaim.seq, provider: 'stripe', http_status: stripeRes.status, error_code: 'stripe_refund_failed' },
+              summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, seq: activeSeq, provider: 'stripe', http_status: stripeRes.status, error_code: 'stripe_refund_failed' },
               nowIso
             });
           }
@@ -586,22 +704,22 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
           sb,
           row.id,
           depositCap,
-          [{ id: refundId, cents: remainingCents, state: mapped, source: 'stripe', chargeId: resolvedChargeId }],
+          [{ id: refundId, cents: effectiveAmountCents, state: mapped, source: 'stripe', chargeId: resolvedChargeId }],
           nowIso
         );
         await transitionOp(sb, {
-          key: opClaim.opKey,
+          key: activeOpKey,
           fromStates: ['op_deposit_refund:creating'],
           toState: entryState === 'settled' ? 'op_deposit_refund:settled' : 'op_deposit_refund:pending',
           paymentIntentId: row.deposit_payment_intent_id,
           chargeId: `dep:${row.id}`,
           refundId,
-          summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: idempotencyKey, idempotency_key: idempotencyKey, requested_cents: remainingCents, refund_id: refundId, seq: opClaim.seq, provider: 'stripe' },
+          summary: { deposit_id: row.id, deposit_ref: row.deposit_ref, claim_key: activeClaimKey, idempotency_key: effectiveIdemp, requested_cents: effectiveAmountCents, refund_id: refundId, seq: activeSeq, provider: 'stripe' },
           nowIso
         });
       }
 
-      if (entryState === 'settled' || recordedExisting) {
+      if (entryState === 'settled') {
         const depPatch = {
           deposit_status: 'refunded_full',
           deposit_charge_id: resolvedChargeId,
@@ -634,10 +752,10 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       refundedDeposits.push({
         depositId: row.id,
         depositRef: row.deposit_ref,
-        amountCents: remainingCents,
+        amountCents: effectiveAmountCents,
         refundId,
         refundStatus: entryState === 'settled' ? 'succeeded' : 'pending',
-        idempotencyKey,
+        idempotencyKey: effectiveIdemp,
         provider: 'stripe',
         ...(recordedExisting ? { recordedExisting: true } : {})
       });
@@ -646,7 +764,7 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
       const errStatus = err instanceof SafeOperationError ? err.status : 500;
       await recordError(initialRow, errCode, errStatus);
     } finally {
-      await releaseDepositLock(sb, initialRow.id, 'auto_refund', nowIso);
+      await releaseDepositLock(sb, initialRow.id, 'auto_refund', nowIso, lock.leaseToken);
     }
   }
 

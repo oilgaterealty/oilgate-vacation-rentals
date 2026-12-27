@@ -14,6 +14,10 @@ import {
 } from './op-journal.ts';
 import { assertDbOkSafe, safeLog, SafeOperationError } from './safe-error.ts';
 
+export const DEPOSIT_LOCK_TTL_MS = 10 * 60 * 1000;
+export const STUCK_REFUND_OP_AGE_MS = 10 * 60 * 1000;
+export const PROVIDER_IDEMPOTENCY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 export const DEPOSIT_REFUND_PURPOSES = new Set([
   'auto_refundable_security_deposit_refund',
   'damage_claim_resolution_refund',
@@ -52,6 +56,12 @@ export interface LedgerRefundEntry {
   state: RefundEntryState;
   source?: 'stripe' | 'paypal';
   chargeId?: string | null;
+  opKey?: string | null;
+  idempotencyKey?: string | null;
+  claimKey?: string | null;
+  invoiceId?: string | null;
+  customId?: string | null;
+  verifiedFromProvider?: boolean;
 }
 
 export interface DepositLedgerSummary {
@@ -139,24 +149,53 @@ export function depositRefundOpKey(depositId: string, seq: number): string {
   return `op:deposit-refund:${depositId}:${seq}`;
 }
 
+function latestRowTimestampMs(row: OpJournalRow | null | undefined): number {
+  if (!row) return NaN;
+  const upd = row.payload_summary?.updated_at ? Date.parse(String(row.payload_summary.updated_at)) : NaN;
+  const rec = row.received_at ? Date.parse(String(row.received_at)) : NaN;
+  if (Number.isFinite(upd) && Number.isFinite(rec)) return Math.max(upd, rec);
+  if (Number.isFinite(upd)) return upd;
+  if (Number.isFinite(rec)) return rec;
+  return NaN;
+}
+
+function buildLockCasFilters(existing: OpJournalRow): Record<string, string> {
+  const filters: Record<string, string> = {};
+  if (existing.received_at) {
+    filters.received_at = `eq.${encodeURIComponent(String(existing.received_at))}`;
+  }
+  if (existing.payment_intent_id) {
+    filters.payment_intent_id = `eq.${encodeURIComponent(String(existing.payment_intent_id))}`;
+  } else {
+    filters.payment_intent_id = 'is.null';
+  }
+  return filters;
+}
+
 export async function acquireDepositLock(
   sb: SupabaseCtx,
   depositId: string,
   holder: 'claim_hold' | 'refunding' | 'auto_refund' | 'webhook',
-  nowIso: string
-): Promise<{ locked: boolean; status: number; code: string }> {
+  nowIso: string,
+  opts: { ttlMs?: number; leaseToken?: string } = {}
+): Promise<{ locked: boolean; status: number; code: string; leaseToken?: string; acquiredAt?: string; tookOver?: boolean }> {
   const key = depositLockKey(depositId);
   const activeState = `op_deposit_lock:${holder}`;
+  const ttlMs = opts.ttlMs ?? DEPOSIT_LOCK_TTL_MS;
+  const nowMs = Date.parse(nowIso);
+  const leaseToken = opts.leaseToken || `lease:${holder}:${crypto.randomUUID()}`;
+  const summary = { deposit_id: depositId, action: holder, lease_token: leaseToken, started_at: nowIso, updated_at: nowIso };
 
   const claim = await tryClaimOp(sb, {
     key,
     state: activeState,
+    paymentIntentId: leaseToken,
     chargeId: depositChargeGroupKey(depositId),
-    summary: { deposit_id: depositId, action: holder, started_at: nowIso, updated_at: nowIso },
+    summary,
     nowIso
   });
   if (claim.claimed) {
-    return { locked: true, status: 200, code: 'acquired' };
+    return { locked: true, status: 200, code: 'acquired', leaseToken, acquiredAt: nowIso, tookOver: false };
   }
   if (claim.error) {
     return { locked: false, status: claim.status >= 500 ? claim.status : 503, code: 'lock_unavailable' };
@@ -168,33 +207,83 @@ export async function acquireDepositLock(
       key,
       fromStates: ['op_deposit_lock:idle'],
       toState: activeState,
+      paymentIntentId: leaseToken,
       chargeId: depositChargeGroupKey(depositId),
-      summary: { deposit_id: depositId, action: holder, started_at: nowIso, updated_at: nowIso },
+      receivedAt: nowIso,
+      extraFilters: buildLockCasFilters(existing),
+      summary,
       nowIso
     });
     if (tr.ok) {
-      return { locked: true, status: 200, code: 'acquired' };
+      return { locked: true, status: 200, code: 'acquired', leaseToken, acquiredAt: nowIso, tookOver: false };
     }
     if (tr.status >= 500) {
       return { locked: false, status: tr.status, code: 'lock_unavailable' };
+    }
+  } else if (existing && existing.event_type.startsWith('op_deposit_lock:') && Number.isFinite(nowMs)) {
+    const lastTsMs = latestRowTimestampMs(existing);
+    if (Number.isFinite(lastTsMs) && nowMs - lastTsMs >= ttlMs) {
+      const tr = await transitionOp(sb, {
+        key,
+        fromStates: [existing.event_type],
+        toState: activeState,
+        paymentIntentId: leaseToken,
+        chargeId: depositChargeGroupKey(depositId),
+        receivedAt: nowIso,
+        extraFilters: buildLockCasFilters(existing),
+        summary,
+        nowIso
+      });
+      if (tr.ok) {
+        safeLog('warn', { op: 'acquire_deposit_lock', status: 200, code: 'lock_taken_over_expired', id: depositId });
+        return { locked: true, status: 200, code: 'acquired_takeover', leaseToken, acquiredAt: nowIso, tookOver: true };
+      }
+      if (tr.status >= 500) {
+        return { locked: false, status: tr.status, code: 'lock_unavailable' };
+      }
     }
   }
 
   return { locked: false, status: 409, code: 'refund_in_progress' };
 }
 
+export async function verifyDepositLockOwned(
+  sb: SupabaseCtx,
+  depositId: string,
+  holder: 'claim_hold' | 'refunding' | 'auto_refund' | 'webhook',
+  leaseToken: string | undefined
+): Promise<{ owned: boolean; status: number; code: string }> {
+  if (!leaseToken) {
+    return { owned: false, status: 409, code: 'lock_lost' };
+  }
+  const res = await readOp(sb, depositLockKey(depositId));
+  if (!res.ok) {
+    return { owned: false, status: res.status >= 500 ? res.status : 503, code: 'lock_unavailable' };
+  }
+  const row = res.row;
+  if (!row || row.event_type !== `op_deposit_lock:${holder}` || row.payment_intent_id !== leaseToken) {
+    safeLog('warn', { op: 'verify_deposit_lock', status: 409, code: 'lock_lost', id: depositId });
+    return { owned: false, status: 409, code: 'lock_lost' };
+  }
+  return { owned: true, status: 200, code: 'owned' };
+}
+
 export async function releaseDepositLock(
   sb: SupabaseCtx,
   depositId: string,
   holder: 'claim_hold' | 'refunding' | 'auto_refund' | 'webhook',
-  nowIso: string
+  nowIso: string,
+  leaseToken?: string
 ): Promise<void> {
   try {
     await transitionOp(sb, {
       key: depositLockKey(depositId),
       fromStates: [`op_deposit_lock:${holder}`],
       toState: 'op_deposit_lock:idle',
+      paymentIntentId: null,
       chargeId: depositChargeGroupKey(depositId),
+      receivedAt: nowIso,
+      ...(leaseToken ? { extraFilters: { payment_intent_id: `eq.${encodeURIComponent(leaseToken)}` } } : {}),
       summary: { deposit_id: depositId, action: 'idle', updated_at: nowIso },
       nowIso
     });
@@ -379,6 +468,168 @@ export function findClaimOpByKey(ops: OpJournalRow[], claimKey: string): OpJourn
   return ops.find((r) => String(r.payload_summary?.claim_key || '') === claimKey) || null;
 }
 
+export type StuckRefundResolution =
+  | { kind: 'none' }
+  | { kind: 'needs_review'; op: OpJournalRow; reasonCode: string }
+  | { kind: 'parked_needs_review'; op: OpJournalRow; reasonCode: string }
+  | { kind: 'in_progress'; op: OpJournalRow }
+  | { kind: 'found'; op: OpJournalRow; refund: LedgerRefundEntry; seq: number; requestedCents: number; idempotencyKey: string; claimKey: string }
+  | { kind: 'retry_same_op'; opKey: string; seq: number; idempotencyKey: string; claimKey: string; requestedCents: number; provider: 'stripe' | 'paypal'; startedAt: string };
+
+export async function resolveStuckCreatingRefundOp(
+  sb: SupabaseCtx,
+  depositId: string,
+  ops: OpJournalRow[],
+  providerRefunds: LedgerRefundEntry[],
+  opts: {
+    nowMs: number;
+    nowIso: string;
+    staleAfterMs?: number;
+    providerIdempMaxAgeMs?: number;
+  }
+): Promise<StuckRefundResolution> {
+  const needsReviewOp = ops.find((r) => r.event_type === 'op_deposit_refund:needs_review');
+  if (needsReviewOp) {
+    return {
+      kind: 'needs_review',
+      op: needsReviewOp,
+      reasonCode: String(needsReviewOp.payload_summary?.reason_code || 'refund_needs_review')
+    };
+  }
+
+  const creatingOp = ops.find((r) => r.event_type === 'op_deposit_refund:creating');
+  if (!creatingOp) {
+    return { kind: 'none' };
+  }
+
+  const staleAfterMs = opts.staleAfterMs ?? STUCK_REFUND_OP_AGE_MS;
+  const maxIdempAgeMs = opts.providerIdempMaxAgeMs ?? PROVIDER_IDEMPOTENCY_MAX_AGE_MS;
+  const sum = creatingOp.payload_summary || {};
+  const lastMs = latestRowTimestampMs(creatingOp);
+  if (!Number.isFinite(lastMs) || opts.nowMs - lastMs < staleAfterMs) {
+    return { kind: 'in_progress', op: creatingOp };
+  }
+
+  const opKey = creatingOp.stripe_event_id;
+  const seq = Number(sum.seq ?? 1);
+  const idempotencyKey = String(sum.idempotency_key || '').trim();
+  const claimKey = String(sum.claim_key || idempotencyKey).trim();
+  const requestedCents = Math.max(0, Math.round(Number(sum.requested_cents || 0)));
+  const provider = String(sum.provider || 'stripe') === 'paypal' ? 'paypal' : 'stripe';
+  const startedAtRaw = String(sum.started_at || creatingOp.received_at || opts.nowIso);
+  const startedAtMs = Date.parse(startedAtRaw);
+
+  // 1. Exact match by metadata/op_key/idempotency_key/claim_key/invoice_id/custom_id
+  let matched: LedgerRefundEntry | null = null;
+  for (const r of providerRefunds) {
+    if (
+      (r.opKey && r.opKey === opKey) ||
+      (idempotencyKey && r.idempotencyKey && r.idempotencyKey === idempotencyKey) ||
+      (claimKey && r.claimKey && r.claimKey === claimKey) ||
+      (idempotencyKey && r.invoiceId && r.invoiceId === idempotencyKey) ||
+      (r.customId && (r.customId === opKey || (idempotencyKey && r.customId === idempotencyKey)))
+    ) {
+      matched = r;
+      break;
+    }
+  }
+
+  // 2. Fallback for refunds created before metadata tagging: unrecorded refund with exact same amount & provider
+  if (!matched && requestedCents > 0) {
+    const referencedIds = new Set<string>();
+    for (const o of ops) {
+      if (o.stripe_event_id === opKey) continue;
+      if (o.refund_id) referencedIds.add(String(o.refund_id));
+      if (o.payload_summary?.refund_id) referencedIds.add(String(o.payload_summary.refund_id));
+    }
+    const candidates = providerRefunds.filter(
+      (r) => !referencedIds.has(r.id) && r.cents === requestedCents && (!r.source || r.source === provider)
+    );
+    if (candidates.length === 1) {
+      matched = candidates[0];
+    } else if (candidates.length > 1) {
+      const reasonCode = 'stuck_refund_ambiguous';
+      await transitionOp(sb, {
+        key: opKey,
+        fromStates: ['op_deposit_refund:creating'],
+        toState: 'op_deposit_refund:needs_review',
+        chargeId: depositChargeGroupKey(depositId),
+        receivedAt: opts.nowIso,
+        summary: { ...sum, reason_code: reasonCode, error_code: reasonCode },
+        nowIso: opts.nowIso
+      });
+      return { kind: 'parked_needs_review', op: creatingOp, reasonCode };
+    }
+  }
+
+  if (matched) {
+    const nextState =
+      matched.state === 'settled'
+        ? 'op_deposit_refund:settled'
+        : matched.state === 'failed'
+        ? 'op_deposit_refund:failed'
+        : matched.state === 'canceled'
+        ? 'op_deposit_refund:canceled'
+        : 'op_deposit_refund:pending';
+    await transitionOp(sb, {
+      key: opKey,
+      fromStates: ['op_deposit_refund:creating'],
+      toState: nextState,
+      chargeId: depositChargeGroupKey(depositId),
+      refundId: matched.id,
+      receivedAt: opts.nowIso,
+      summary: { ...sum, refund_id: matched.id },
+      nowIso: opts.nowIso
+    });
+    return { kind: 'found', op: creatingOp, refund: matched, seq, requestedCents, idempotencyKey, claimKey };
+  }
+
+  // Not found on provider: if idempotency window (24h) expired, park as needs_review and send nothing!
+  if (Number.isFinite(startedAtMs) && opts.nowMs - startedAtMs >= maxIdempAgeMs) {
+    const reasonCode = 'stuck_refund_idempotency_expired';
+    await transitionOp(sb, {
+      key: opKey,
+      fromStates: ['op_deposit_refund:creating'],
+      toState: 'op_deposit_refund:needs_review',
+      chargeId: depositChargeGroupKey(depositId),
+      receivedAt: opts.nowIso,
+      summary: { ...sum, reason_code: reasonCode, error_code: reasonCode },
+      nowIso: opts.nowIso
+    });
+    safeLog('warn', { op: 'resolve_stuck_refund', status: 409, code: reasonCode, id: depositId });
+    return { kind: 'parked_needs_review', op: creatingOp, reasonCode };
+  }
+
+  // Within 24h idempotency window: touch timestamp with CAS and retry SAME op & SAME idempotency key.
+  const casFilters: Record<string, string> = {};
+  if (creatingOp.received_at) {
+    casFilters.received_at = `eq.${encodeURIComponent(String(creatingOp.received_at))}`;
+  }
+  const touch = await transitionOp(sb, {
+    key: opKey,
+    fromStates: ['op_deposit_refund:creating'],
+    toState: 'op_deposit_refund:creating',
+    chargeId: depositChargeGroupKey(depositId),
+    receivedAt: opts.nowIso,
+    extraFilters: casFilters,
+    summary: { ...sum, started_at: startedAtRaw },
+    nowIso: opts.nowIso
+  });
+  if (!touch.ok) {
+    return { kind: 'in_progress', op: creatingOp };
+  }
+  return {
+    kind: 'retry_same_op',
+    opKey,
+    seq,
+    idempotencyKey,
+    claimKey,
+    requestedCents,
+    provider,
+    startedAt: startedAtRaw
+  };
+}
+
 export async function claimNextRefundSeqOp(
   sb: SupabaseCtx,
   depositId: string,
@@ -395,6 +646,11 @@ export async function claimNextRefundSeqOp(
   const listRes = await listDepositRefundOps(sb, depositId);
   if (!listRes.ok) {
     return { ok: false, status: listRes.status || 503, code: 'refund_journal_unavailable' };
+  }
+
+  const needsReviewOp = listRes.ops.find((r) => r.event_type === 'op_deposit_refund:needs_review');
+  if (needsReviewOp) {
+    return { ok: false, status: 409, code: 'refund_needs_review', existingOp: needsReviewOp };
   }
 
   const sameClaim = findClaimOpByKey(listRes.ops, opts.claimKey);
@@ -605,13 +861,18 @@ export async function fetchAllStripeDepositRefunds(
       if (attribution !== 'deposit') continue;
 
       const chargeId = typeof r?.charge === 'string' ? r.charge : null;
+      const meta = (r?.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>;
       if (!latestChargeId && chargeId) latestChargeId = chargeId;
       allEntries.push({
         id: rid,
         cents: rawAmt,
         state: mapStripeRefundStatus(r?.status),
         source: 'stripe',
-        chargeId
+        chargeId,
+        opKey: typeof meta.op_key === 'string' ? meta.op_key : null,
+        idempotencyKey: typeof meta.idempotency_key === 'string' ? meta.idempotency_key : null,
+        claimKey: typeof meta.claim_key === 'string' ? meta.claim_key : null,
+        verifiedFromProvider: true
       });
     }
 
@@ -788,7 +1049,10 @@ export async function fetchPayPalDepositRefunds(
       id: rid,
       cents,
       state: mapPaypalRefundStatus(r?.status),
-      source: 'paypal'
+      source: 'paypal',
+      invoiceId: typeof r?.invoice_id === 'string' ? r.invoice_id : null,
+      customId: typeof r?.custom_id === 'string' ? r.custom_id : null,
+      verifiedFromProvider: true
     });
   }
 

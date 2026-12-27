@@ -74,7 +74,12 @@ const ALLOWED_SUMMARY_KEYS = new Set([
   'http_status',
   'stripe_mode',
   'funding_source',
-  'referral_code'
+  'referral_code',
+  'lease_token',
+  'op_key',
+  'alert_date',
+  'needs_review_code',
+  'failed_refund_id'
 ]);
 
 export function sanitizeSummary(raw: Record<string, unknown> | undefined | null): Record<string, unknown> {
@@ -167,6 +172,38 @@ export async function listOpsByChargeId(
   }
 }
 
+export async function listOpsByEventTypes(
+  sb: SupabaseCtx,
+  eventTypes: string[],
+  limit = 100
+): Promise<{ ok: boolean; rows: OpJournalRow[]; status: number }> {
+  if (!Array.isArray(eventTypes) || eventTypes.length === 0) {
+    return { ok: true, rows: [], status: 200 };
+  }
+  const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(limit) || 100)));
+  const filter = eventTypes.length === 1
+    ? `event_type=eq.${encodeURIComponent(eventTypes[0])}`
+    : `event_type=in.(${eventTypes.map((t) => encodeURIComponent(t)).join(',')})`;
+  try {
+    const res = await sb.fetchImpl(
+      `${sb.supabaseUrl}/rest/v1/ovr_payment_events?${filter}&select=id,stripe_event_id,event_type,payment_intent_id,charge_id,refund_id,payload_summary,received_at&order=received_at.asc&limit=${safeLimit}`,
+      { headers: sb.dbHeaders }
+    );
+    if (!res.ok) {
+      safeLog('error', { op: 'op_journal_list_types', status: res.status, code: 'db_unavailable' });
+      return { ok: false, rows: [], status: res.status };
+    }
+    const rows = (await res.json().catch(() => null)) as OpJournalRow[] | null;
+    if (!Array.isArray(rows)) {
+      return { ok: false, rows: [], status: 500 };
+    }
+    return { ok: true, rows, status: 200 };
+  } catch {
+    safeLog('error', { op: 'op_journal_list_types', status: 503, code: 'db_exception' });
+    return { ok: false, rows: [], status: 503 };
+  }
+}
+
 export async function tryClaimOp(
   sb: SupabaseCtx,
   opts: {
@@ -239,6 +276,8 @@ export async function transitionOp(
     paymentIntentId?: string | null;
     chargeId?: string | null;
     refundId?: string | null;
+    receivedAt?: string;
+    extraFilters?: Record<string, string>;
     summary?: Record<string, unknown>;
     nowIso?: string;
   }
@@ -247,6 +286,13 @@ export async function transitionOp(
   const stateFilter = opts.fromStates.length === 1
     ? `event_type=eq.${encodeURIComponent(opts.fromStates[0])}`
     : `event_type=in.(${opts.fromStates.map((s) => encodeURIComponent(s)).join(',')})`;
+  const extraParts: string[] = [];
+  if (opts.extraFilters) {
+    for (const [k, v] of Object.entries(opts.extraFilters)) {
+      if (v) extraParts.push(`${encodeURIComponent(k)}=${v}`);
+    }
+  }
+  const extraQs = extraParts.length > 0 ? `&${extraParts.join('&')}` : '';
 
   const patchBody: Record<string, unknown> = {
     event_type: opts.toState,
@@ -259,10 +305,11 @@ export async function transitionOp(
   if (opts.paymentIntentId !== undefined) patchBody.payment_intent_id = opts.paymentIntentId;
   if (opts.chargeId !== undefined) patchBody.charge_id = opts.chargeId;
   if (opts.refundId !== undefined) patchBody.refund_id = opts.refundId;
+  if (opts.receivedAt !== undefined) patchBody.received_at = opts.receivedAt;
 
   try {
     const res = await sb.fetchImpl(
-      `${sb.supabaseUrl}/rest/v1/ovr_payment_events?stripe_event_id=eq.${encodeURIComponent(opts.key)}&${stateFilter}`,
+      `${sb.supabaseUrl}/rest/v1/ovr_payment_events?stripe_event_id=eq.${encodeURIComponent(opts.key)}&${stateFilter}${extraQs}`,
       {
         method: 'PATCH',
         headers: {
