@@ -792,3 +792,288 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(depOverride.depositAmountCents, 25000);
   assert.equal(depOverride.depositRule.tier, 'override');
 });
+
+function createFakeElement(selector = '') {
+  const listeners = new Map();
+  const attrs = new Map();
+  let cls = '';
+  const el = {
+    selector,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    src: '',
+    alt: '',
+    href: '',
+    min: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    dataset: {},
+    style: {},
+    get className() {
+      return cls;
+    },
+    set className(val) {
+      cls = String(val || '');
+    },
+    classList: {
+      add(...names) {
+        const set = new Set(cls.split(/\s+/).filter(Boolean));
+        for (const n of names) set.add(n);
+        cls = [...set].join(' ');
+      },
+      remove(...names) {
+        const set = new Set(cls.split(/\s+/).filter(Boolean));
+        for (const n of names) set.delete(n);
+        cls = [...set].join(' ');
+      },
+      toggle(name, force) {
+        const set = new Set(cls.split(/\s+/).filter(Boolean));
+        const shouldAdd = force === undefined ? !set.has(name) : Boolean(force);
+        if (shouldAdd) set.add(name);
+        else set.delete(name);
+        cls = [...set].join(' ');
+        return shouldAdd;
+      },
+      contains(name) {
+        return cls.split(/\s+/).filter(Boolean).includes(name);
+      }
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return attrs.has(k) ? attrs.get(k) : null;
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent(type, ev = {}) {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    },
+    scrollIntoView() {},
+    focus() {},
+    closest() {
+      return null;
+    }
+  };
+  return el;
+}
+
+function createFakeCheckoutRoot() {
+  const elements = new Map();
+  const getEl = (sel) => {
+    if (!elements.has(sel)) elements.set(sel, createFakeElement(sel));
+    return elements.get(sel);
+  };
+  const root = createFakeElement('[data-universal-checkout]');
+  root.querySelector = (sel) => getEl(sel);
+  root.querySelectorAll = (sel) => [getEl(sel)];
+  return { root, getEl };
+}
+
+async function mountCheckoutOffline({ search, quoteFetcher, initialSelection = null }) {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const storage = new Map();
+  const winListeners = new Map();
+  globalThis.window = {
+    location: {
+      href: `https://oilgatevacationrentals.com/direct/checkout.html${search}`,
+      search,
+      pathname: '/direct/checkout.html',
+      origin: 'https://oilgatevacationrentals.com'
+    },
+    history: { replaceState() {} },
+    sessionStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
+    },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    setTimeout,
+    clearTimeout
+  };
+  globalThis.document = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    head: { appendChild() {} },
+    createElement: () => createFakeElement('script')
+  };
+
+  try {
+    const { mountUniversalCheckout } = await import('../payments/universal-payments.js');
+    const { root, getEl } = createFakeCheckoutRoot();
+    const config = {
+      mode: 'test',
+      stripePublishableKey: '',
+      paypalClientId: '',
+      stayQuoteEndpoint: 'https://offline.test/stay-quote',
+      paymentIntentEndpoint: 'https://offline.test/create-payment-intent',
+      securityDeposit: {
+        enabled: true,
+        defaultCents: DEFAULT_DEPOSIT_CENTS,
+        tiers: DEFAULT_DEPOSIT_POLICY_TIERS
+      }
+    };
+    const instance = await mountUniversalCheckout({
+      root,
+      config,
+      pricesData: {},
+      initialSelection,
+      quoteFetcher
+    });
+    return { ...instance, root, getEl };
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+}
+
+test('fetchStayQuote surfaces HTTP 400 validation errors instead of generic outage banner', async () => {
+  const genericMsg = "We can't load your price right now. Please try again.";
+  const cases = [
+    {
+      code: 'invalid_nights',
+      error: 'Stay length must be between 1 and 90 nights.',
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-06-01&guests=2'
+    },
+    {
+      code: 'max_nights_exceeded',
+      error: 'Direct bookings support up to 90 nights per stay.',
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-06-15&guests=2'
+    },
+    {
+      code: 'past_checkin_date',
+      error: 'Check-in date cannot be in the past.',
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-02-05&guests=2'
+    },
+    {
+      code: 'max_guests_exceeded',
+      error: 'Guest count must be between 1 and 6.',
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-02-05&guests=6'
+    }
+  ];
+
+  for (const tc of cases) {
+    const { state, getEl } = await mountCheckoutOffline({
+      search: tc.search,
+      quoteFetcher: async () => ({
+        ok: false,
+        status: 400,
+        json: async () => ({ ok: false, code: tc.code, error: `  ${tc.error}  ` })
+      })
+    });
+    const msgEl = getEl('[data-up-msg]');
+    assert.equal(state.quoteStatus, tc.code, `quoteStatus should preserve ${tc.code}`);
+    assert.equal(state.quoteError, tc.error, `quoteError should preserve ${tc.code} message`);
+    assert.equal(msgEl.className, 'up-form-msg is-error');
+    assert.equal(msgEl.textContent, tc.error);
+    assert.notEqual(msgEl.textContent, genericMsg);
+  }
+
+  // HTTP 400 with blank or missing error falls back to PRICE_UNAVAILABLE_MESSAGE
+  for (const payload of [{ ok: false, code: 'bad_request', error: '   ' }, { ok: false }]) {
+    const { state, getEl } = await mountCheckoutOffline({
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-02-05&guests=2',
+      quoteFetcher: async () => ({
+        ok: false,
+        status: 400,
+        json: async () => payload
+      })
+    });
+    assert.equal(state.quoteStatus, 'error');
+    assert.equal(state.quoteError, genericMsg);
+    assert.equal(getEl('[data-up-msg]').textContent, genericMsg);
+  }
+
+  // HTTP 500, malformed JSON, and network failure still use PRICE_UNAVAILABLE_MESSAGE
+  for (const fetcher of [
+    async () => ({ ok: false, status: 500, json: async () => ({ ok: false, error: 'Internal DB detail' }) }),
+    async () => ({ ok: false, status: 400, json: async () => { throw new SyntaxError('Unexpected token'); } }),
+    async () => { throw new Error('network down'); }
+  ]) {
+    const { state, getEl } = await mountCheckoutOffline({
+      search: '?stay=603326&arrival=2027-02-01&departure=2027-02-05&guests=2',
+      quoteFetcher: fetcher
+    });
+    assert.equal(state.quoteStatus, 'error');
+    assert.equal(state.quoteError, genericMsg);
+    assert.equal(getEl('[data-up-msg]').textContent, genericMsg);
+  }
+
+  // HTTP 409 dates_unavailable remains unchanged
+  const conflict = await mountCheckoutOffline({
+    search: '?stay=603326&arrival=2027-02-01&departure=2027-02-05&guests=2',
+    quoteFetcher: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, code: 'dates_unavailable', error: 'Selected dates are no longer available.' })
+    })
+  });
+  assert.equal(conflict.state.quoteStatus, 'unavailable');
+  assert.equal(conflict.getEl('[data-up-msg]').textContent, 'Selected dates are no longer available.');
+});
+
+test('standalone deposit checkout without ?reservation= replaces loading banner with reservation ID prompt', async () => {
+  let seenDuringLoading = null;
+  let capturedMsgEl = null;
+  const { state, getEl, renderQuote } = await mountCheckoutOffline({
+    search: '?mode=deposit&stay=603326&checkout=2027-02-15',
+    quoteFetcher: async () => {
+      // Loading message is rendered before fetchStayQuote awaits the response
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          propertyId: '603326',
+          departure: '2027-02-15',
+          depositAmountCents: 10000
+        })
+      };
+    }
+  });
+
+  capturedMsgEl = getEl('[data-up-msg]');
+  assert.equal(state.checkoutMode, 'security_deposit_only');
+  assert.equal(state.lodgifyReservationId, '');
+  assert.equal(capturedMsgEl.className, 'up-form-msg');
+  assert.equal(capturedMsgEl.textContent, 'Enter your reservation confirmation ID.');
+  assert.notEqual(capturedMsgEl.textContent, 'Checking deposit amount...');
+  assert.equal(getEl('[data-up-pay-btn]').disabled, true);
+
+  // Returning to loading state still shows 'Checking deposit amount...'
+  state.quoteStatus = 'loading';
+  renderQuote();
+  seenDuringLoading = capturedMsgEl.textContent;
+  assert.equal(seenDuringLoading, 'Checking deposit amount...');
+  assert.equal(capturedMsgEl.className, 'up-form-msg');
+
+  // Resolving back to ready without reservation ID shows the prompt again
+  state.quoteStatus = 'ready';
+  renderQuote();
+  assert.equal(capturedMsgEl.textContent, 'Enter your reservation confirmation ID.');
+  assert.equal(capturedMsgEl.className, 'up-form-msg');
+
+  // Entering a fake reservation ID clears the prompt and produces a valid deposit quote
+  const resInput = getEl('#up-reservation-id');
+  resInput.value = 'LDG-FAKE-42';
+  resInput.dispatchEvent('input');
+  assert.equal(state.lodgifyReservationId, 'LDG-FAKE-42');
+  assert.equal(capturedMsgEl.textContent, '');
+});
+
