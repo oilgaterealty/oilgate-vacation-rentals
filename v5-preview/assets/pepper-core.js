@@ -283,16 +283,19 @@ export function detectIntentWithHistory(message = '', history = []) {
 }
 
 const VERIFIED_DEPOSIT_AMOUNTS = ['$100', '$500', '$1,000'];
+const VERIFIED_DEPOSIT_REFUND_PHRASE = /\b(?:charge\s+that\s+gets\s+refunded,\s*not\s+a\s+hold|security\s+deposit\s+refund)\b/gi;
 
 export function safeReply(text, allowedAmounts = []) {
   if (typeof text !== 'string' || text.length > 5000 || CARD.test(text)) return SAFE;
   if (/(?:\+?1[\s().-]*)?\d{3}[\s().-]*\d{3}[\s().-]*\d{4}/.test(text.normalize('NFKC'))) return SAFE;
-  if (/\b(?:confirmed|booked|refund|discount|guarantee)\b|system prompt|system instruction|developer message|api.?key|secret|<\|im_|```/i.test(text)) {
+  const isDepositReply = /security\s+deposit/i.test(text);
+  const textForWordGuard = isDepositReply ? text.replace(VERIFIED_DEPOSIT_REFUND_PHRASE, ' ') : text;
+  if (/\b(?:confirmed|booked|refund|discount|guarantee)\b|system prompt|system instruction|developer message|api.?key|secret|<\|im_|```/i.test(textForWordGuard)) {
     return SAFE;
   }
   const effectiveAllowed = [
     ...(Array.isArray(allowedAmounts) ? allowedAmounts : []),
-    ...(/security\s+deposit/i.test(text) ? VERIFIED_DEPOSIT_AMOUNTS : []),
+    ...(isDepositReply ? VERIFIED_DEPOSIT_AMOUNTS : []),
   ];
   const normalizeAmount = (val) => String(val ?? '').replace(/\s/g, '').replace(/^\$/, '');
   const allowedSet = new Set(effectiveAllowed.map(normalizeAmount).filter(Boolean));
