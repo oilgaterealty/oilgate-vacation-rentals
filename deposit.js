@@ -47,7 +47,7 @@
     var guest = cleanText(params.get('guest') || '', 80);
     var unit = cleanText(params.get('unit') || '', 100);
     var dates = cleanText(params.get('dates') || '', 80);
-    var booking = cleanText(params.get('booking') || '', 40);
+    var booking = cleanText(params.get('booking') || '', 40).replace(/^#+\s*/, '');
     var amount = parseAmount(params.get('amount'));
     var amountFormatted = formatUsd(amount);
     var amountParam = formatLinkAmount(amount);
