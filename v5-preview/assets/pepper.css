@@ -141,7 +141,7 @@
   cursor: pointer;
   font-weight: 600;
 }
-.pepper-clear { padding: 5px 10px; font-size: 12px; }
+.pepper-clear { min-width: 44px; min-height: 44px; padding: 5px 12px; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; }
 .pepper-close { min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 20px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
 .pepper-clear:hover,
 .pepper-close:hover { border-color: #FEA802; color: #FEA802; }
@@ -322,7 +322,8 @@
 .pepper-send button:hover { background: #ffbe3b; }
 .pepper-send .pepper-send-btn {
   padding: 0 12px;
-  min-width: 40px;
+  min-width: 44px;
+  min-height: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -330,9 +331,12 @@
 }
 .pepper-send .pepper-mic {
   padding: 0 10px;
+  min-width: 44px;
+  min-height: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.14);
   color: #fff;
 }
@@ -612,8 +616,14 @@
   background: rgba(255, 255, 255, 0.08);
   color: #ffffff;
   border-radius: 6px;
-  width: 28px;
-  height: 28px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
 }
 .pepper-host-grid {
