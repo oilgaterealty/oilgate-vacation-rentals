@@ -1,0 +1,12 @@
+title = "Oilgate Vacation Rentals Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow public client-side Stripe publishable keys (pk_*) and public Supabase role=anon JWTs only; service_role, sk_live_, PATs, and real secrets stay blocked."
+regexTarget = "line"
+regexes = [
+  '''"stripePublishableKey"\s*:\s*"pk_(?:live|test)_[0-9A-Za-z]+"''',
+  '''(?:OGID_ANON_KEY|HUB_ANON)\s*=\s*['"]eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6[A-Za-z0-9_-]*InJvbGUiOiJhbm9uI[A-Za-z0-9_.-]+['"]'''
+]
