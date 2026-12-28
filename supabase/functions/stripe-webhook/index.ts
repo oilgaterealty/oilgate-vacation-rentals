@@ -605,7 +605,7 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
           {
             method: 'PATCH',
             headers: { ...dbHeaders, 'Prefer': 'return=representation' },
-            body: JSON.stringify({ payment_status: nextStatus, updated_at: nowIso }),
+            body: JSON.stringify({ payment_status: nextStatus, status: nextStatus, updated_at: nowIso }),
           }
         );
         await assertDbOk(failRes, 'patch_ovr_bookings_failed');

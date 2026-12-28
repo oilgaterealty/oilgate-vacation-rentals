@@ -824,6 +824,7 @@ export async function handlePaypalCreateOrder(
         currency: 'usd',
         stripe_mode: dbStripeMode,
         payment_status: 'pending_payment',
+        status: 'pending',
         payment_method_type: 'paypal',
         paypal_order_id: orderId,
         agreed_terms_at: nowIso,

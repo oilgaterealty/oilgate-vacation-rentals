@@ -459,7 +459,7 @@ export async function handleCreatePaymentIntent(
       {
         method: 'PATCH',
         headers: { ...dbHdrs, Prefer: 'return=minimal' },
-        body: JSON.stringify({ payment_status: 'canceled', updated_at: now.toISOString() })
+        body: JSON.stringify({ payment_status: 'canceled', status: 'canceled', updated_at: now.toISOString() })
       }
     ).catch(() => null);
     await fetchImpl(
@@ -1475,7 +1475,7 @@ export async function handleCreatePaymentIntent(
       {
         method: 'PATCH',
         headers: { ...ptsDbHeaders, Prefer: 'return=minimal' },
-        body: JSON.stringify({ payment_status: 'canceled', updated_at: now.toISOString() })
+        body: JSON.stringify({ payment_status: 'canceled', status: 'canceled', updated_at: now.toISOString() })
       }
     ).catch(() => {
       safeLog('error', { op: 'stripe_booking_cancel', status: 503, code: 'db_cancel_exception', id: piId });
@@ -1538,7 +1538,8 @@ export async function handleCreatePaymentIntent(
           currency: 'usd',
           stripe_payment_intent_id: stripeJson.id,
           stripe_mode: stripeMode,
-          payment_status: 'pending_payment'
+          payment_status: 'pending_payment',
+          status: 'pending'
         })
       }).catch(() => null);
       if (!bookingRes || !bookingRes.ok) {

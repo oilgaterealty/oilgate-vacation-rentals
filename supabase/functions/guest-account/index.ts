@@ -227,7 +227,7 @@ Deno.serve(async (req: Request) => {
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
     fetch(
-      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&order=arrival.desc&limit=30&select=booking_ref,property_id,unit_name,property_address,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,deposit_released_at,deposit_refund_id,refunded_at,points_redeemed,points_discount_cents,referral_code,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&payment_status=eq.paid&order=arrival.desc&limit=30&select=booking_ref,property_id,unit_name,property_address,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,deposit_released_at,deposit_refund_id,refunded_at,points_redeemed,points_discount_cents,referral_code,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
       { headers: dbHeaders }
     ),
     fetch(
@@ -286,8 +286,8 @@ Deno.serve(async (req: Request) => {
     const rawDepStatus = String(b.deposit_status || '').trim().toLowerCase();
     const depositStatus = depositCents === 0 && (!rawDepStatus || rawDepStatus === 'not_applicable') ? 'none' : (rawDepStatus || (depositCents > 0 ? 'held' : 'none'));
     const depositReleasedAt = (b.deposit_released_at as string | null) || (b.refunded_at as string | null) || null;
-    const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'confirmed');
-    const isPaid = b.payment_status === 'paid' || stayStatus === 'confirmed' || stayStatus === 'completed';
+    const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'pending');
+    const isPaid = b.payment_status === 'paid';
     const verifiedStreetAddress = idVerified && isPaid
       ? (String(b.property_address || (meta as { streetAddress?: string }).streetAddress || '').trim() || null)
       : null;
