@@ -1765,6 +1765,8 @@ export async function mountUniversalCheckout({
       return { ok: false, error: 'Unable to verify availability right now. Please try again.' };
     }
     if (res.status === 409 && data?.code === 'price_changed' && data?.quote) {
+      stashPreviousPaymentIntent(state.activePaymentIntentId);
+      state.activePaymentIntentId = null;
       state.serverQuote = data.quote;
       state.quoteStatus = 'ready';
       state.quoteError = '';
