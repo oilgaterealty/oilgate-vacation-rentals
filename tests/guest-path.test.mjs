@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   calculateStayQuote,
+  getAkronTodayIso,
   PROPERTIES as CORE_PROPERTIES,
   DEFAULT_TAX_RATE,
   resolveNightlyRateCents,
@@ -24,6 +25,25 @@ function localIsoOffset(days = 0) {
   const now = new Date();
   const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+function akronIsoOffset(days = 0, now = new Date()) {
+  const todayIso = getAkronTodayIso(now);
+  const [y, m, d] = todayIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+}
+function createFakeDateClass(fixedNow) {
+  const RealDate = Date;
+  const fixedMs = fixedNow instanceof RealDate ? fixedNow.getTime() : new RealDate(fixedNow).getTime();
+  return class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(fixedMs);
+      else super(...args);
+    }
+    static now() {
+      return fixedMs;
+    }
+  };
 }
 
 const FUTURE_U1_IN = localIsoOffset(10);
@@ -129,7 +149,7 @@ function createElement({ id = '', attrs = {}, dataset = {}, value = '', textCont
   return el;
 }
 
-function runV5Runtime({ pathname, search, stayId, withStayPicker = false, pickerOptionIds = ['603326', '603323', '728474'] }) {
+function runV5Runtime({ pathname, search, stayId, withStayPicker = false, pickerOptionIds = ['603326', '603323', '728474'], now = null }) {
   let focusedEl = null;
   const trackFocus = (el) => { focusedEl = el; };
   const stayInput = createElement({ value: stayId, attrs: { name: 'stay', type: 'hidden' } });
@@ -277,13 +297,15 @@ function runV5Runtime({ pathname, search, stayId, withStayPicker = false, picker
     addEventListener: () => {},
   };
 
+  const SandboxDate = now !== null ? createFakeDateClass(now) : Date;
   const sandbox = {
     window: windowObj,
     document,
     location,
     URL,
     URLSearchParams,
-    Date,
+    Date: SandboxDate,
+    Intl,
     Math,
     Number,
     String,
@@ -441,8 +463,8 @@ test('5. Stay picker without a matching option leaves hidden input[name="stay"] 
 });
 
 test('6. Property booking forms declare native checkout fallback without static novalidate, enable form.noValidate at runtime, and initialize outEl.min to tomorrow', () => {
-  const todayIso = localIsoOffset(0);
-  const tomorrowIso = localIsoOffset(1);
+  const todayIso = akronIsoOffset(0);
+  const tomorrowIso = akronIsoOffset(1);
 
   for (const page of PROPERTY_PAGES) {
     const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
@@ -476,12 +498,12 @@ test('6. Property booking forms declare native checkout fallback without static 
 });
 
 test('7. Submitting empty, past, reversed, or 91-night dates blocks navigation and sets accessible inline errors across all property pages', () => {
-  const yesterday = localIsoOffset(-1);
-  const today = localIsoOffset(0);
-  const in5 = localIsoOffset(5);
-  const in3 = localIsoOffset(3);
-  const in95 = localIsoOffset(95);
-  const in96 = localIsoOffset(96);
+  const yesterday = akronIsoOffset(-1);
+  const today = akronIsoOffset(0);
+  const in5 = akronIsoOffset(5);
+  const in3 = akronIsoOffset(3);
+  const in95 = akronIsoOffset(95);
+  const in96 = akronIsoOffset(96);
 
   for (const page of PROPERTY_PAGES) {
     const state = runV5Runtime({
@@ -558,18 +580,92 @@ test('7. Submitting empty, past, reversed, or 91-night dates blocks navigation a
 
     // Same-day check-in (today -> tomorrow) is allowed
     state.arrivalInput.value = today;
-    state.departureInput.value = localIsoOffset(1);
+    state.departureInput.value = akronIsoOffset(1);
     res = state.submitForm();
     assert.ok(res.assignedUrl, `${page.file} check-in today should proceed to checkout`);
   }
 });
 
+test('7b. Booking bar min dates, query validation, and submission follow Akron (America/New_York) across West Coast late evening, UTC after midnight, and DST boundaries', () => {
+  // 10:30 PM PT on 2027-02-01 = 1:30 AM ET on 2027-02-02 (Akron today is 2027-02-02)
+  const westCoastLateEvening = '2027-02-02T06:30:00Z';
+  for (const target of [{ pathname: '/index.html', stayId: '603326', withStayPicker: true }, ...PROPERTY_PAGES.map(p => ({ pathname: `/${p.file}`, stayId: p.stayId }))]) {
+    const state = runV5Runtime({ ...target, search: '', now: westCoastLateEvening });
+    assert.equal(state.arrivalInput.min, '2027-02-02', `${target.pathname} must set arrival min to Akron today (2027-02-02) at 10:30 PM PT`);
+    assert.equal(state.departureInput.min, '2027-02-03', `${target.pathname} must set departure min to Akron tomorrow (2027-02-03) at 10:30 PM PT`);
+
+    // Local West Coast date (2027-02-01) is yesterday in Akron and must be blocked before checkout
+    state.arrivalInput.value = '2027-02-01';
+    state.departureInput.value = '2027-02-03';
+    let res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${target.pathname} must block 2027-02-01 when Akron is already 2027-02-02`);
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), 'true');
+    assert.match(state.msgEl.textContent, /past/i);
+
+    // Editing arrival to Akron today (2027-02-02) clears the error and allows submission
+    state.arrivalInput.value = '2027-02-02';
+    state.arrivalInput.dispatchEvent({ type: 'input', target: state.arrivalInput });
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), null, `${target.pathname} must clear error when arrival updated to Akron today`);
+    res = state.submitForm();
+    assert.ok(res.assignedUrl, `${target.pathname} must allow Akron same-day booking (2027-02-02 -> 2027-02-03)`);
+
+    // Query link with 2027-02-01 must be rejected as past in Akron
+    const queryState = runV5Runtime({
+      ...target,
+      search: '?checkin=2027-02-01&checkout=2027-02-03',
+      now: westCoastLateEvening,
+    });
+    assert.equal(queryState.arrivalInput.value, '', `${target.pathname} must reject past Akron query checkin=2027-02-01`);
+    assert.equal(queryState.departureInput.value, '', `${target.pathname} must clear departure for past Akron query checkin`);
+    assert.equal(queryState.departureInput.min, '2027-02-03', `${target.pathname} must keep departure min at Akron tomorrow`);
+    assert.match(queryState.msgEl.textContent, /past/i);
+  }
+
+  // 3:30 AM UTC on 2027-02-02 = 10:30 PM ET on 2027-02-01 (Akron today is still 2027-02-01)
+  const utcAfterMidnight = '2027-02-02T03:30:00Z';
+  for (const target of [{ pathname: '/index.html', stayId: '603326', withStayPicker: true }, ...PROPERTY_PAGES.map(p => ({ pathname: `/${p.file}`, stayId: p.stayId }))]) {
+    const state = runV5Runtime({ ...target, search: '', now: utcAfterMidnight });
+    assert.equal(state.arrivalInput.min, '2027-02-01', `${target.pathname} must set arrival min to Akron today (2027-02-01) at 3:30 AM UTC`);
+    assert.equal(state.departureInput.min, '2027-02-02', `${target.pathname} must set departure min to Akron tomorrow (2027-02-02) at 3:30 AM UTC`);
+
+    // Same-day Akron check-in (2027-02-01 -> 2027-02-02) must succeed
+    state.arrivalInput.value = '2027-02-01';
+    state.departureInput.value = '2027-02-02';
+    const res = state.submitForm();
+    assert.ok(res.assignedUrl, `${target.pathname} must allow same-day Akron booking (2027-02-01 -> 2027-02-02) at 3:30 AM UTC`);
+
+    // Clearing arrival must reset departure min to Akron tomorrow (2027-02-02)
+    state.arrivalInput.value = '';
+    state.arrivalInput.dispatchEvent({ type: 'change', target: state.arrivalInput });
+    assert.equal(state.departureInput.min, '2027-02-02', `${target.pathname} clearing arrival must reset departure min to Akron tomorrow`);
+
+    // Query link for same-day Akron stay must pre-fill validly
+    const queryState = runV5Runtime({
+      ...target,
+      search: '?checkin=2027-02-01&checkout=2027-02-02',
+      now: utcAfterMidnight,
+    });
+    assert.equal(queryState.arrivalInput.value, '2027-02-01', `${target.pathname} must pre-fill same-day Akron checkin from query`);
+    assert.equal(queryState.departureInput.value, '2027-02-02', `${target.pathname} must pre-fill checkout from query`);
+    assert.match(queryState.msgEl.textContent, /pre-filled/i);
+  }
+
+  // DST boundaries (spring-forward 2027-03-14 and fall-back 2027-11-07): +1 day must never skip or repeat
+  const springState = runV5Runtime({ pathname: '/index.html', stayId: '603326', search: '', now: '2027-03-14T12:00:00Z' });
+  assert.equal(springState.arrivalInput.min, '2027-03-14');
+  assert.equal(springState.departureInput.min, '2027-03-15');
+
+  const fallState = runV5Runtime({ pathname: '/index.html', stayId: '603326', search: '', now: '2027-11-07T12:00:00Z' });
+  assert.equal(fallState.arrivalInput.min, '2027-11-07');
+  assert.equal(fallState.departureInput.min, '2027-11-08');
+});
+
 test('8. Invalid URL dates (impossible 2026-02-31, past, reversed, >90 nights) do not roll over and show inline notice', () => {
-  const yesterday = localIsoOffset(-1);
-  const tomorrow = localIsoOffset(1);
-  const in10 = localIsoOffset(10);
-  const in8 = localIsoOffset(8);
-  const in101 = localIsoOffset(101);
+  const yesterday = akronIsoOffset(-1);
+  const tomorrow = akronIsoOffset(1);
+  const in10 = akronIsoOffset(10);
+  const in8 = akronIsoOffset(8);
+  const in101 = akronIsoOffset(101);
 
   for (const page of PROPERTY_PAGES) {
     // Impossible calendar date: 2026-02-31
