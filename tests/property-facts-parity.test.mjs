@@ -478,3 +478,18 @@ test('11. All 7 properties.json deposit entries, property pages, 404.html, and P
   assertDepositWording(pepperKnowledge.common?.deposit || '', 'v5-preview/assets/pepper-knowledge.json common.deposit');
 });
 
+test('12. Homepage index.html stays aligned with Unit 2 beds, per-home lockbox/smart-lock entry, outdoor cameras, and 7-10 day refunded-charge deposit copy', () => {
+  const idxHtml = readText('index.html');
+  assert.match(idxHtml, /id="home-opt-603323"[^>]*data-summary="[^"]*3 Beds \(2 queen, 1 double\)/i);
+  assert.doesNotMatch(idxHtml, /id="home-opt-603323"[^>]*data-summary="[^"]*2 double, 1 queen/i);
+  assert.doesNotMatch(idxHtml, /Keyless smart lock access at every home/i);
+  assert.doesNotMatch(idxHtml, /keyless,\s*seamless,\s*ready/i);
+  assert.match(idxHtml, /Unit 2 requires a lockbox key after the door code,\s*Unit 1 offers an optional lockbox key,\s*and Parkgate uses smart lock entry\./i);
+  assert.match(idxHtml, /<dt>Security cameras<\/dt><dd>Outdoor security cameras are installed at every home \(none inside\)\.<\/dd>/i);
+  const rulesMatch = idxHtml.match(/<dl class="rules-dl">[\s\S]*?<\/dl>/i);
+  assert.ok(rulesMatch, 'index.html must contain rules-dl');
+  assert.match(rulesMatch[0], /charge that gets refunded,\s*not a hold[\s\S]*7 to 10 days,\s*depending on your card or bank/i);
+  const faqMatch = idxHtml.match(/<div class="faq">[\s\S]*?<\/div>/i);
+  assert.ok(faqMatch, 'index.html must contain faq');
+  assert.match(faqMatch[0], /charge that gets refunded,\s*not a hold[\s\S]*7 to 10 days,\s*depending on your card or bank/i);
+});
