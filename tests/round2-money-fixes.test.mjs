@@ -16,7 +16,7 @@ import {
 } from './fixtures/lodgify-quotes.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OLD_SITE_DIR = 'C:\\Users\\vtae4\\Oilgate-Builds\\oilgate-vacation-rentals';
+const OLD_SITE = new URL('./fixtures/old-3bf5f15/', import.meta.url);
 const SUPABASE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co';
 const SERVICE_KEY = 'fake-service-role-key';
 const WEBHOOK_SECRET = 'whsec_fake_round2_secret';
@@ -1327,8 +1327,15 @@ test('FIX 12: Missing expectedTotalCents returns 409 page_outdated and old 3bf5f
   assert.equal(ppBody.error, 'Please refresh this page to see the current price.');
   assert.equal(stack.calls.paypalOrderCreate.length, 0);
 
-  // Run the actual OLD checkout page (3bf5f15, read-only from oilgate-vacation-rentals)
-  const oldUpUrl = new URL(`file:///${OLD_SITE_DIR.replace(/\\/g, '/')}/payments/universal-payments.js`);
+  // Pin the original checkout and its sole import to the bytes from git show 3bf5f15:<path>.
+  for (const [file, sha256] of [
+    ['payments/universal-payments.js', 'ad6f1364e2ae572c00e330f7a492a9f9854d63fc5a7e1eacc0eab842b0f3d64c'],
+    ['payments/payments-core.js', '619df7be4d8376d77985c514d8d72dc9964bbd7d3182de26e022a6947dbf336d']
+  ]) {
+    const bytes = fs.readFileSync(new URL(file, OLD_SITE));
+    assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), sha256, '3bf5f15 fixture drift: ' + file);
+  }
+  const oldUpUrl = new URL('payments/universal-payments.js', OLD_SITE);
   const { root, ensure } = createFakeCheckoutDom('?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2');
   await withFakeGlobals({
     search: '?stay=603326&checkin=2027-02-01&checkout=2027-02-04&guests=2',
@@ -1485,7 +1492,7 @@ test('PREVIEW: local-preview.mjs serves both new site and read-only old site wit
   }
 
   const newProc = spawn(process.execPath, ['release-notes/local-preview.mjs', '--site', ROOT, '--port', '4191'], { cwd: ROOT, stdio: 'ignore' });
-  const oldProc = spawn(process.execPath, ['release-notes/local-preview.mjs', '--site', OLD_SITE_DIR, '--port', '4192'], { cwd: ROOT, stdio: 'ignore' });
+  const oldProc = spawn(process.execPath, ['release-notes/local-preview.mjs', '--site', fileURLToPath(OLD_SITE), '--port', '4192'], { cwd: ROOT, stdio: 'ignore' });
   try {
     const newCfg = await waitForHealth(4191);
     const oldCfg = await waitForHealth(4192);
@@ -1496,7 +1503,7 @@ test('PREVIEW: local-preview.mjs serves both new site and read-only old site wit
 
     const newHtml = await (await fetch('http://127.0.0.1:4191/direct/checkout.html')).text();
     const oldHtml = await (await fetch('http://127.0.0.1:4192/direct/checkout.html')).text();
-    assert.match(newHtml, /universal-payments\.js\?v=20261227r7/);
+    assert.match(newHtml, /universal-payments\.js\?v=20261227r8/);
     assert.match(oldHtml, /universal-payments\.js\?v=20261218fix3/);
 
     for (const [prop, arr, dep, expectedTotal] of [

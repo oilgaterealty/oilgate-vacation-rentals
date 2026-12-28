@@ -1189,7 +1189,7 @@ test('Item 3d: 123 old pending_payment rows cause 0 provider calls & 0 alerts; d
 // ITEM 4: RELEASE.md & UNDO.md exact Cloudflare Pages, secrets & 8-fn undo
 // ============================================================================
 
-test('Item 4: RELEASE.md and UNDO.md document Cloudflare Pages account check, secret fallbacks, 6e39db20, and 8 old functions', () => {
+test('Item 4: release and rollback pin Cloudflare baseline, account checks, fallbacks and matching functions', () => {
   const rel = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/RELEASE.md'), 'utf8');
   const undo = fs.readFileSync(path.join(REPO_ROOT, 'release-notes/UNDO.md'), 'utf8');
 
@@ -1201,8 +1201,8 @@ test('Item 4: RELEASE.md and UNDO.md document Cloudflare Pages account check, se
   assert.match(rel, /wrangler whoami/);
   assert.match(rel, /stop/i);
   assert.match(rel, /stage-site\.mjs/);
-  assert.match(rel, /6e39db20/);
-  assert.match(rel, /3bf5f15/);
+  assert.match(rel, /cb5300b5/);
+  assert.match(rel, /373e5f2/);
   for (const opt of [
     'OVR_ORDER_SIGNING_SECRET',
     'PAYPAL_API_BASE',
@@ -1222,25 +1222,12 @@ test('Item 4: RELEASE.md and UNDO.md document Cloudflare Pages account check, se
   assert.match(undo, /oilgate-vacation-rentals/);
   assert.match(undo, /d89433a4f23085ae180ad50e3ad20812/);
   assert.match(undo, /4c883fbcb3e3d13215ee4bd3c777e91e/);
-  assert.match(undo, /6e39db20/);
-  assert.match(undo, /3bf5f15/);
-  assert.ok(undo.includes('C:\\Users\\vtae4\\Oilgate-Builds\\ovr-deployed-functions-20261226'));
-  for (const fn of [
-    'create-payment-intent',
-    'paypal-capture-order',
-    'stripe-webhook',
-    'auto-refund-deposits',
-    'refund-security-deposit',
-    'didit-create-session',
-    'didit-webhook',
-    'guest-account'
-  ]) {
-    assert.ok(undo.includes(`supabase functions deploy ${fn}`), `UNDO.md must include deploy command for old function ${fn}`);
+  assert.match(undo, /cb5300b5/);
+  assert.match(undo, /373e5f2/);
+  for (const fn of ["auto-refund-deposits","stripe-webhook","paypal-capture-order","paypal-create-order","create-payment-intent","didit-create-session"]) {
+    assert.ok(undo.includes(`supabase functions deploy ${fn}`), `Missing restore step for ${fn}`);
   }
-  assert.match(undo, /stay-quote/);
-  assert.match(undo, /paypal-create-order/);
-  assert.match(undo, /supabase functions delete stay-quote/);
-  assert.match(undo, /supabase functions delete paypal-create-order/);
+  assert.doesNotMatch(undo, /supabase functions delete/);
 });
 
 // ============================================================================
@@ -1488,7 +1475,7 @@ test('Item 5c: checkout attempt op transitions to failed on early error, retries
 test('Item 5d: auto-refund-deposits & refund-security-deposit verify representation=1 row on final deposit PATCH; paypal-capture-order passes deterministic nowMs', async () => {
   const autoSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/auto-refund-deposits/index.ts'), 'utf8');
   const rsdSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/refund-security-deposit/index.ts'), 'utf8');
-  const ppSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/paypal-capture-order/index.ts'), 'utf8');
+  const ppSrc = fs.readFileSync(path.join(REPO_ROOT, 'supabase/functions/_shared/paypal-capture.ts'), 'utf8');
   assert.match(autoSrc, /assertPatchMatchedOne/);
   assert.match(rsdSrc, /assertPatchMatchedOne/);
   assert.match(ppSrc, /nowMs:\s*now\.getTime\(\)/);

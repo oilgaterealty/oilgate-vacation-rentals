@@ -24,17 +24,21 @@ export function resolveServerAutoRefundDelayHours(envRaw: string | undefined): n
 
 export async function checkReservationDeposit(
   supabaseUrl: string, key: string, propertyId: string, reservation: string, fetchImpl: typeof fetch
-): Promise<'paid' | 'open' | 'unknown'> {
+): Promise<'paid' | 'unknown' | { attemptSuffix: string }> {
   const query = new URLSearchParams({
     property_id: 'eq.' + propertyId, lodgify_reservation_id: 'eq.' + reservation,
-    deposit_status: 'in.(collected,inspection_pending,held,retained,refunded_partial)', select: 'id', limit: '1'
+    select: 'id,deposit_status', limit: '101'
   });
   const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_security_deposits?${query}`, {
     headers: { apikey: key, Authorization: `Bearer ${key}` }
   }).catch(() => null);
   const rows = res?.ok ? await res.json().catch(() => null) : null;
-  if (!Array.isArray(rows)) return 'unknown';
-  return rows.length ? 'paid' : 'open';
+  if (!Array.isArray(rows) || rows.length > 100) return 'unknown';
+  if (rows.some(row => !['pending', 'failed', 'refunded_full'].includes(row.deposit_status))) return 'paid';
+  // A fully refunded intent still reads as succeeded. Start a fresh shared attempt
+  // for both providers without changing the reservation lock or any pending attempt.
+  const refunded = rows.filter(row => row.deposit_status === 'refunded_full').map(row => row.id).sort();
+  return { attemptSuffix: refunded.length ? '#refund:' + refunded.join(',') : '' };
 }
 
 export function validateDepositOnlyDates(params: {

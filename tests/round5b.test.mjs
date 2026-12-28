@@ -1634,7 +1634,7 @@ test('5B Item 6 (sweep): PayPal deposit PATCH failure prevents op_paypal:paid; p
   const now = new Date('2027-03-10T12:00:00.000Z');
   const oldAt = '2027-03-10T11:00:00.000Z';
 
-  // Case A: deposit PATCH returns 500 -> op:paypal MUST stay op_paypal:processing and alert
+  // Case A: a verified capture with a failed deposit write must stay fenced and alert.
   {
     const db = createStrictFakeSupabase({
       seed: {
@@ -1675,7 +1675,9 @@ test('5B Item 6 (sweep): PayPal deposit PATCH failure prevents op_paypal:paid; p
     const r = await handleAutoRefundDeposits(makeAutoReq(), { env: makeEnv(), now: () => now, fetchImpl });
     assert.equal(r.status, 409);
     const j = await r.json();
-    assert.equal(db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:paypal:ORD_5B_6A')?.event_type, 'op_paypal:processing');
+    const fenced = db.tables.ovr_payment_events.find((e) => e.stripe_event_id === 'op:paypal:ORD_5B_6A');
+    assert.equal(fenced?.event_type, 'op_paypal:finalizing');
+    assert.ok(fenced.payload_summary.capture_id);
     assert.equal(j.needsPerson.some((x) => x.ref === 'OVR-BK-5B-6A' && x.code === 'paypal_deposit_update_failed'), true);
   }
 

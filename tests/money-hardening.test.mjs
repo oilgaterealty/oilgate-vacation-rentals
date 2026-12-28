@@ -8,7 +8,8 @@ test('universal-payments.js refreshes stale Stripe PI and never fakes checkout',
   const src = read('payments/universal-payments.js');
   assert.match(src, /initializeStripeElements/);
   assert.doesNotMatch(src, /previewBtn\.click\(\)/);
-  assert.match(src, /if \(!res\.ok\)[\s\S]{0,400}return;/);
+  assert.match(src, /if \(!response\.ok \|\| !data\.clientSecret\)\s*\{\s*throw new Error/);
+  assert.match(src, /if \(myGen !== stripeInitGen\) return;/);
   assert.match(src, /function normalizeGuestName\(/);
   assert.match(src, /latestQuote\.totalCents/);
   assert.match(src, /res\.ok/);
@@ -49,7 +50,7 @@ test('stripe-webhook asserts DB ok, hydrates ovr_security_deposits, uses /2000 r
 });
 
 test('paypal-capture-order checks availability before capture and creates deposit row', () => {
-  const src = read('supabase/functions/paypal-capture-order/index.ts');
+  const src = read('supabase/functions/_shared/paypal-capture.ts');
   assert.match(src, /checkLodgifyAvailability/);
   assert.match(src, /amount_mismatch/);
   assert.match(src, /ovr_security_deposits/);

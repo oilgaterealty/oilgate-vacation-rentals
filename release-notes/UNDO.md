@@ -1,8 +1,8 @@
-# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 7)
+# Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 8)
 
-Match the 22 public file changes listed in RELEASE.md against `3bf5f15`. Restore the static baseline first. Keep `.github/workflows/ovr-auto-refund-deposits.yml` and Stripe’s `refund.failed` subscription active until all in-flight refunds and payments are reconciled. Confirm the scheduled workflow still reaches the owner.
+Restore Cloudflare Pages deployment `cb5300b5` (commit `373e5f2`) first. Check for cached `20261227r8` and `20261227r8b` clients. Keep `.github/workflows/ovr-auto-refund-deposits.yml` and Stripe’s `refund.failed` subscription active throughout reconciliation.
 
-The changed functions are `stay-quote`, `create-payment-intent`, `stripe-webhook`, `paypal-create-order`, `paypal-capture-order`, `refund-security-deposit` and `auto-refund-deposits`. Match each restored entry point to its original shared files. Treat `op_lodgify:checking`, `op_lodgify:creating`, `op_lodgify:reconciling` and `op_paypal:processing` as unfinished work.
+Keep the current sweep until every watched order expires or a late capture is fully refunded. Never convert a watched payment into another booking.
 
 > **Status:** Rollback runbook only. Do **not** run any rollback, deploy, or push command until LaVante gives his explicit yes.
 
@@ -14,7 +14,7 @@ No database schema migrations were applied, so no destructive SQL rollback is ne
 
 - **Static site host:** **Cloudflare Pages** project **`oilgate-vacation-rentals`** in the **Oilgate Realty** Cloudflare account (`d89433a4f23085ae180ad50e3ad20812`, `oilgaterealty@gmail.com`'s Account).
   - **WARNING — WRONG ACCOUNT ON THIS PC:** The `wrangler` CLI currently signed in on this PC belongs to **Oilgate AI** (`4c883fbcb3e3d13215ee4bd3c777e91e`). Run `wrangler whoami` FIRST and **STOP** if it does not show `d89433a4f23085ae180ad50e3ad20812`.
-- **Previous live deployment to roll back to:** Cloudflare Pages deployment **`6e39db20`** (commit **`3bf5f15`**).
+- **Previous live deployment to roll back to:** Cloudflare Pages deployment **`cb5300b5`** (commit **`373e5f2`**).
 - **Supabase project:** `Oilgate Realty` (`ylvgptemlfdjcnjmhgta`).
 - **Saved backup of all 8 old functions:** `C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226`
 
@@ -25,21 +25,19 @@ No database schema migrations were applied, so no destructive SQL rollback is ne
 wrangler whoami
 # If wrangler shows Oilgate AI (4c883fbcb3e3d13215ee4bd3c777e91e), STOP and switch to Oilgate Realty first!
 
-# 2. List deployments to copy the full UUID starting with 6e39db20
+# 2. List deployments to copy the full UUID starting with cb5300b5
 $env:CLOUDFLARE_ACCOUNT_ID = "d89433a4f23085ae180ad50e3ad20812"
 wrangler pages deployment list --project-name oilgate-vacation-rentals
 
-# 3. Roll back to 6e39db20 (commit 3bf5f15) via Cloudflare Dashboard:
-#    Workers & Pages -> oilgate-vacation-rentals -> Deployments -> 6e39db20... -> Rollback to this deployment
-#    Or re-upload an allow-list staged copy of 3bf5f15 via stage-site.mjs:
-#    git worktree add ../ovr-rollback-3bf5f15 3bf5f15
-#    node release-notes/stage-site.mjs --out ../ovr-rollback-staged   (from ../ovr-rollback-3bf5f15)
+# 3. Roll back to cb5300b5 (commit 373e5f2) via Cloudflare Dashboard:
+#    Workers & Pages -> oilgate-vacation-rentals -> Deployments -> cb5300b5... -> Rollback to this deployment
+#    Or re-upload an allow-list staged copy of 373e5f2 via stage-site.mjs:
+#    git worktree add ../ovr-rollback-373e5f2 373e5f2
+#    node release-notes/stage-site.mjs --out ../ovr-rollback-staged   (from ../ovr-rollback-373e5f2)
 #    wrangler pages deploy ../ovr-rollback-staged --project-name oilgate-vacation-rentals --branch main
 ```
 
-What happens immediately after rolling back the static site while the **new** Edge Functions are still live:
-- Old `3bf5f15` card checkout omits `expectedTotalCents` -> new `create-payment-intent` refuses safely with HTTP `409` (`page_outdated`, `"Please refresh"`), taking zero money.
-- Old `3bf5f15` PayPal checkout creates client-side orders without `op:paypal` -> new `paypal-capture-order` refuses safely with HTTP `409`/`400`, capturing zero money.
+Keep backend protections active while old checkout tabs or unsettled transactions remain.
 
 ## Step 2 — Check for payments made just before the undo (read-only SQL)
 
@@ -67,6 +65,11 @@ FROM public.ovr_payment_events
 WHERE stripe_event_id LIKE 'op:%'
   AND (
     event_type IN (
+      'op_deposit_checkout:held',
+      'op_late_refund:submitted',
+      'op_paypal:watch',
+      'op_paypal:finalizing',
+      'op_lodgify:checking',
       'op_lodgify:creating',
       'op_lodgify:created',
       'op_lodgify:reconciling',
@@ -100,38 +103,17 @@ ORDER BY received_at DESC;
 4. **`op_deposit_refund:creating` / `pending` / `needs_review` / `op_deposit_review:needs_review` / `op_deposit_lock:*`**:
    - Verify the refund status in Stripe or PayPal Dashboard using `idempotency_key` / `refund_id`. Resolve or settle every row before downgrading refund functions.
 
-## Step 4 — Put the 8 old functions back from backup ONLY after Step 2 is clear
+## Step 4 — Restore the matching backend after reconciliation
 
-**Keep stripe-webhook, refund-security-deposit, and auto-refund-deposits on the new version** unless you have confirmed zero active `op:deposit-*`, `op:points:*`, or `op:paypal:*` rows remain.
-
-Exact commands to restore the **8 old functions** from `C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226` (keep `--no-verify-jwt` on each):
+**Keep stripe-webhook, refund-security-deposit, and auto-refund-deposits on the new version** until Step 2 is clear. Restore the five changed entry points and the webhook that bundles Lodgify sync from a verified `373e5f2` checkout with matching shared files. Restore the sweep last.
 
 ```powershell
-cd C:\Users\vtae4\Oilgate-Builds\ovr-deployed-functions-20261226
-
-# Checkout creation / capture functions (only after Step 1 site rollback)
+supabase functions deploy didit-create-session --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
 supabase functions deploy create-payment-intent --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
+supabase functions deploy paypal-create-order --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
 supabase functions deploy paypal-capture-order --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
-
-# Webhook & refund functions (ONLY after Step 2 returns zero unresolved op:* rows)
 supabase functions deploy stripe-webhook --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
 supabase functions deploy auto-refund-deposits --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
-supabase functions deploy refund-security-deposit --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
-
-# Unchanged backup functions (only needed if accidentally overwritten)
-supabase functions deploy didit-create-session --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
-supabase functions deploy didit-webhook --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
-supabase functions deploy guest-account --no-verify-jwt --project-ref ylvgptemlfdjcnjmhgta
 ```
 
-## Step 5 — What happens to the 2 NEW functions (`stay-quote`, `paypal-create-order`)
-
-- **Harmless to leave deployed:** Once the site is rolled back to `6e39db20` (`3bf5f15`), nothing calls `stay-quote` or `paypal-create-order`. Leaving them deployed keeps any open cached tab working safely.
-- **Optional removal** (only after confirming zero browser tabs still run `?v=20261227r7`):
-
-```powershell
-supabase functions delete stay-quote --project-ref ylvgptemlfdjcnjmhgta
-supabase functions delete paypal-create-order --project-ref ylvgptemlfdjcnjmhgta
-```
-
-Do not drop or delete `op:*` rows from `public.ovr_payment_events` — they are safe audit history and contain zero guest PII.
+Preserve all journal rows. No function deletion or database rollback is required.

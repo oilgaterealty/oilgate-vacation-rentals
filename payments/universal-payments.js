@@ -23,7 +23,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r7';
+} from './payments-core.js?v=20261227r8b';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -798,7 +798,7 @@ export async function mountUniversalCheckout({
         nights: calcNightsIso(state.arrival, state.departure),
         totalCents,
         totalDisplay: totalCents > 0 ? formatUsd(totalCents) : '',
-        depositCents: Number(quote?.depositAmountCents || 0),
+        depositCents: quote?.depositAmountCents > 0 ? quote.depositAmountCents : null,
         isDepositOnly: Boolean(isDepositOnly),
         savedAt: new Date().toISOString()
       };
@@ -826,9 +826,10 @@ export async function mountUniversalCheckout({
     return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   }
   function formatDepositStatusText(depositCents, depositStatus, depositReleasedAt) {
-    const cents = Number.isFinite(Number(depositCents)) ? Number(depositCents) : 0;
+    if (!Number.isSafeInteger(depositCents) || depositCents < 0) return '';
+    const cents = depositCents;
     const s = String(depositStatus || (cents > 0 ? 'held' : 'none')).toLowerCase();
-    if (cents <= 0 || s === 'none' || s === 'not_applicable') return '$0 (security deposit waived)';
+    if (cents === 0) return '$0 (security deposit waived)';
     const amt = cents % 100 === 0 ? '$' + (cents / 100) : formatUsd(cents);
     if (s === 'released' || s === 'refunded_full') return amt + ' refundable deposit · Released' + (depositReleasedAt ? ' on ' + formatShortDateUtc(depositReleasedAt) : '');
     if (s === 'refunded_partial') return amt + ' refundable deposit · Partially released';
@@ -866,12 +867,9 @@ export async function mountUniversalCheckout({
     let totalDisplay = model.totalDisplay || saved.totalDisplay || '';
     if (!totalDisplay && Number.isFinite(rawTotalCents) && rawTotalCents > 0) totalDisplay = formatUsd(rawTotalCents);
     if (!totalDisplay && allowDefault) totalDisplay = q?.formatted?.total || '';
-    const hasExplicitDep = (model.depositCents !== undefined && model.depositCents !== null)
-      || (saved.depositCents !== undefined && saved.depositCents !== null);
-    const rawDep = model.depositCents ?? saved.depositCents ?? (allowDefault ? q?.depositAmountCents : null);
-    const depositCents = hasExplicitDep || (allowDefault && Number.isFinite(Number(rawDep)))
-      ? (Number.isFinite(Number(rawDep)) ? Number(rawDep) : 0)
-      : null;
+    const rawDep = model.depositCents !== undefined ? model.depositCents : saved.depositCents;
+    const depositCents = Number.isSafeInteger(rawDep) && (rawDep > 0 || (rawDep === 0 && model.depositCents === 0))
+      ? rawDep : null;
     const depositStatus = model.depositStatus || saved.depositStatus || (depositCents != null && depositCents > 0 ? 'held' : 'none');
     const depositReleasedAt = model.depositReleasedAt || saved.depositReleasedAt || null;
     const lodgifyBookingId = String(model.lodgifyBookingId || saved.lodgifyBookingId || '').trim();
@@ -904,7 +902,7 @@ export async function mountUniversalCheckout({
     const nightsPart = stay.nights ? ' (' + stay.nights + (stay.nights === 1 ? ' night' : ' nights') + ')' : '';
     const datesLine = stay.hasDates ? escapeHtml(stay.arrival + ' \u2192 ' + stay.departure + nightsPart) : 'Loading confirmed dates\u2026';
     const guestsLine = stay.guests ? escapeHtml(String(stay.guests) + (stay.guests === 1 ? ' guest' : ' guests')) : '?';
-    const depCents = Number(stay.depositCents ?? 0);
+    const depCents = stay.depositCents;
     const hasDep = stay.depositCents !== null && stay.depositCents !== undefined;
     const depAmt = depCents > 0 ? (depCents % 100 === 0 ? '$' + (depCents / 100).toLocaleString('en-US') : formatUsd(depCents)) : '$0';
     const depNote = hasDep ? (depCents > 0 ? '(includes ' + depAmt + ' refundable deposit)' : '(security deposit waived)') : '';
@@ -926,7 +924,7 @@ export async function mountUniversalCheckout({
       '<li><strong>Check-in:</strong> 3:00 PM</li>' +
       '<li><strong>Door code activates:</strong> 2:45 PM on check-in day</li>' +
       '<li><strong>Check-out:</strong> 11:00 AM</li>' +
-      '<li><strong>Security deposit:</strong> <span data-up-deposit-status>' + escapeHtml(depLine) + '</span></li>' +
+      (depLine ? '<li><strong>Security deposit:</strong> <span data-up-deposit-status>' + escapeHtml(depLine) + '</span></li>' : '') +
       '<li><strong>Included:</strong> Free parking &amp; Wi-Fi</li></ul></div>';
   }
 
@@ -937,7 +935,7 @@ export async function mountUniversalCheckout({
     const isVerified = alreadyVerified || status === 'approved';
     const bookingRef = String(model.bookingRef || '').trim();
     const verificationUrl = String(model.verificationUrl || '').trim();
-    const configured = model.configured !== false;
+    const waitingForLink = !verificationUrl && (model.preparing || model.retryLink);
     const noteText = String(model.note || '').trim();
     const stay = formatStaySummaryData(model);
 
@@ -968,16 +966,15 @@ export async function mountUniversalCheckout({
         '<div class="up-didit-actions"><button type="button" class="up-didit-check-btn" data-up-didit-check>Refresh verification status</button></div></div>' +
         renderStaySummaryBlock(stay, { showStreetAddress: false }) + renderCheckinGrid(stay);
     } else {
-      const bodyCopy = !configured
-        ? 'Complete your 30-second photo ID check before check-in so your smart-lock door code activates at 2:45 PM. Check-in is at 3:00 PM; we will text and email your secure link shortly.'
-        : 'Complete your 30-second photo ID check now to unlock your stay. Check-in is at 3:00 PM and your smart-lock door code activates at 2:45 PM on check-in day once your photo ID is verified. We also texted and emailed you this link so you can finish anytime before check-in.';
       const primaryBtn = verificationUrl
         ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(verificationUrl) + '"' + (verificationUrl.startsWith('#') ? '' : ' target="_blank" rel="noopener noreferrer"') + '>Verify Photo ID Now &rarr;</a>' : '';
       diditCardEl.innerHTML = headHtml +
         '<div class="up-conf-action-box is-amber" data-up-didit-action-box>' +
-        '<h3 class="up-didit-title">1 quick step before check-in: Verify your photo ID (30 sec)</h3>' +
-        '<p class="up-didit-copy">' + bodyCopy + '</p>' +
-        '<div class="up-didit-actions">' + primaryBtn + '<button type="button" class="up-didit-check-btn" data-up-didit-check>I&#39;ve completed ID verification</button></div>' +
+        '<h3 class="up-didit-title">' + (waitingForLink
+          ? (model.preparing ? 'Preparing your photo ID link' : 'Photo ID link pending')
+          : '1 quick step before check-in: Verify your photo ID (30 sec)') + '</h3>' +
+        '<div class="up-didit-actions">' + primaryBtn + '<button type="button" class="up-didit-check-btn" data-up-didit-check' +
+        (model.preparing ? ' disabled' : '') + '>' + (waitingForLink ? 'Check for ID link' : 'I&#39;ve completed ID verification') + '</button></div>' +
         (noteText ? '<p class="up-didit-meta">' + escapeHtml(noteText) + '</p>' : '') +
         '</div>' + renderStaySummaryBlock(stay, { showStreetAddress: false }) + renderCheckinGrid(stay);
     }
@@ -986,6 +983,7 @@ export async function mountUniversalCheckout({
     if (checkBtn) {
       checkBtn.addEventListener('click', () => {
         checkBtn.disabled = true; checkBtn.textContent = 'Checking status...';
+        if (model.retryLink) return model.retryLink();
         pollDiditStatus(bookingRef || state.activeBookingRef || '', { autoPoll: false, sessionId: model.sessionId || '', fallbackModel: model });
       });
     }
@@ -1026,9 +1024,9 @@ export async function mountUniversalCheckout({
         guests: b.guests ?? saved.guests ?? null,
         totalCents: b.totalCents ?? saved.totalCents ?? null,
         totalDisplay: Number.isFinite(Number(b.totalCents)) && Number(b.totalCents) > 0 ? formatUsd(Number(b.totalCents)) : (saved.totalDisplay || ''),
-        depositCents: b.depositCents ?? saved.depositCents ?? 0,
-        guestName: normalizeGuestName(b.guestName || saved.guestName || ''),
-          depositStatus: b.depositStatus || saved.depositStatus || '',
+        depositCents: b.depositCents ?? null,
+        guestName: normalizeGuestName(saved.guestName || ''),
+        depositStatus: b.depositStatus || saved.depositStatus || '',
         lodgifyBookingId: b.lodgifyBookingId || saved.lodgifyBookingId || ''
       } : {};
       if (b) {
@@ -1054,7 +1052,7 @@ export async function mountUniversalCheckout({
       }
     } catch {
       if (normUrlStatus !== 'approved') {
-        renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now. Your link is still active in your text & email.' });
+        renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now.' });
       }
     }
   }
@@ -1095,37 +1093,39 @@ export async function mountUniversalCheckout({
     const baseReturn = (resolvedConfig.returnUrl || window.location.href.split('?')[0]).split('?')[0];
     const returnUrl = baseReturn + '?didit_return=1' + (bookingRef ? '&booking_ref=' + encodeURIComponent(bookingRef) : '');
     let totalDisplay = bookingCtx.totalCents > 0 ? formatUsd(bookingCtx.totalCents) : saved.totalDisplay || '';
-    let liveDepositCents = 0;
-    try {
-      const liveQ = computeQuote();
-      if (!totalDisplay && state.effectiveTotalCents > 0) totalDisplay = formatUsd(state.effectiveTotalCents);
-      liveDepositCents = Number(liveQ?.depositAmountCents || 0);
-    } catch {}
-    const depositCents = Number(bookingCtx.depositCents ?? saved.depositCents ?? liveDepositCents ?? 0);
+    if (!totalDisplay && state.effectiveTotalCents > 0) totalDisplay = formatUsd(state.effectiveTotalCents);
+    const depositCents = bookingCtx.depositCents ?? null;
     const stayContext = {
       propertyId: bookingCtx.propertyId || saved.propertyId || state.propertyId,
       arrival: bookingCtx.arrival || saved.arrival || state.arrival,
       departure: bookingCtx.departure || saved.departure || state.departure,
       guests: bookingCtx.guests || saved.guests || state.guests
     };
-    renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending', configured: true, note: 'Preparing your secure 30-second photo ID link...' });
+    const pending = { ...stayContext, bookingRef, guestPhone, totalDisplay, depositCents, status: 'pending' };
+    const retryLink = () => triggerDiditVerification(bookingCtx);
+    renderDiditCard({ ...pending, preparing: true });
     try {
-      const res = await fetch(getDiditEndpoint(), {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingRef, guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, depositCents: depositCents > 0 ? depositCents : undefined, returnUrl })
-      });
-      const data = await res.json().catch(() => ({}));
+      const body = JSON.stringify({ bookingRef, paymentIntentId: bookingCtx.paymentIntentId, orderId: bookingCtx.orderId,
+        guestName, guestEmail, guestPhone, oilgateUserId: oilgateUserId || undefined, returnUrl });
+      let data;
+      for (const delay of [0, 1000, 2000, 4000, 8000, 15000, 30000]) {
+        if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
+        const res = await fetch(getDiditEndpoint(), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        data = await res.json().catch(() => ({}));
+        if (res.status !== 409 || data.status !== 'pending') break;
+      }
       if (data.verificationUrl || data.sessionId) {
         try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, bookingRef, guestName, guestEmail, guestPhone, oilgateUserId, totalDisplay, diditSessionId: data.sessionId || saved.diditSessionId || '', diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
       renderDiditCard({
         ...stayContext, bookingRef, sessionId: data.sessionId || '', guestPhone, totalDisplay,
+        depositCents: data.depositCents ?? depositCents,
         status: data.status || 'pending', alreadyVerified: Boolean(data.alreadyVerified),
-        verificationUrl: data.verificationUrl || '', configured: data.configured !== false,
-        note: (data.smsStatus === 'sent' || data.smsStatus === 'dispatched') ? 'Verification link sent to your phone and email.' : ''
+        verificationUrl: data.verificationUrl || '',
+        retryLink: !data.verificationUrl && !data.sessionId && !data.alreadyVerified ? retryLink : null
       });
     } catch {
-      renderDiditCard({ ...stayContext, bookingRef, guestPhone, totalDisplay, status: 'pending_setup', configured: false });
+      renderDiditCard({ ...pending, retryLink });
     }
   }
   const stripeArea = root.querySelector('[data-up-stripe-area]');
@@ -2253,6 +2253,13 @@ export async function mountUniversalCheckout({
                 body: captureBody
               });
               captureData = await captureRes.json().catch(() => null);
+              if (captureRes.status === 409 && captureData?.code === 'paypal_order_closed') {
+                if (methodGrid) methodGrid.hidden = false;
+                selectPaymentMethod('card');
+                scheduleStripeRefresh(0);
+                captureErrMsg = captureData.error;
+                break;
+              }
               if (
                 captureRes.status === 422 &&
                 (captureData?.code === 'instrument_declined' || captureData?.restart === true)
@@ -2330,6 +2337,7 @@ export async function mountUniversalCheckout({
           savePendingBookingContext(bookingRef, captureData?.totalCents);
           triggerDiditVerification({
             bookingRef,
+            orderId: finalOrderId, depositCents: captureData?.depositAmountCents ?? null,
             totalCents: captureData?.totalCents,
             guestName: normalizeGuestName(state.guestName),
             guestEmail: state.guestEmail,
@@ -2400,24 +2408,40 @@ export async function mountUniversalCheckout({
       rewardsSubEl.textContent = `${state.pointsBalance.toLocaleString('en-US')} pts available (${dollarVal} value · 2,000 pts = $1, up to 100% of stay subtotal; refundable deposit stays separate).`;
     }
   };
-  const fetchGuestRewardsBalance = async () => {
-    try {
-      const token = await window.OilgateAccount?.getToken?.();
-      if (!token) { state.pointsBalance = 0; syncRewardsBox(); return; }
-      const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
-      if (!res.ok) return;
-      const data = await res.json().catch(() => ({}));
-      const rawBal = Math.max(0, Math.floor(Number(data?.loyalty?.points_balance || 0)));
-      // Item 5: keep points reserved by this same active attempt visible on account refreshes.
-      state.pointsBalance = rawBal + (state.redeemRewards ? Math.max(0, state.reservedPointsForAttempt || 0) : 0);
-      syncRewardsBox();
-      renderQuote();
-    } catch (_) {}
+  let lastOgSignedIn = false;
+  let rewardsGeneration = 0;
+  const fetchGuestRewardsBalance = async (generation) => {
+    const current = () => lastOgSignedIn && generation === rewardsGeneration;
+    for (const delay of [0, 150, 300]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (!current()) return;
+      try {
+        const token = await window.OilgateAccount?.getToken?.();
+        if (!current()) return;
+        if (!token) continue;
+        const res = await fetch(GUEST_ACCOUNT_ENDPOINT, { headers: { Authorization: `Bearer ${token}` } });
+        const data = res.ok ? await res.json() : null;
+        if (!current()) return;
+        const raw = data?.loyalty?.points_balance;
+        if (raw == null || raw === '' || !Number.isSafeInteger(Number(raw)) || Number(raw) < 0) continue;
+        const balance = Number(raw);
+        const reserved = state.redeemRewards ? state.reservedPointsForAttempt : 0;
+        // Restore only the drop from the pre-reservation balance. A stale response
+        // that still includes this hold must never increase the spendable amount.
+        const missing = Math.max(0, state.pointsBalance - balance);
+        state.pointsBalance = balance + Math.min(reserved, missing);
+        syncRewardsBox();
+        renderQuote();
+        return;
+      } catch { /* Account startup can precede token and balance readiness. */ }
+    }
   };
 
-  let lastOgSignedIn = false;
   const applyOilgateAccountState = (acct, allowReinit = false) => {
     const signedIn = Boolean(acct?.signedIn);
+    const changedAuth = signedIn !== lastOgSignedIn;
+    lastOgSignedIn = signedIn;
+    const generation = ++rewardsGeneration;
     const prof = acct?.profile;
     if (signedIn) {
       if (ogidStatusEl) {
@@ -2426,7 +2450,7 @@ export async function mountUniversalCheckout({
       }
       if (ogidSigninBtn) ogidSigninBtn.hidden = true;
       if (saveCardWrap) saveCardWrap.hidden = (state.selectedMethod || 'card') !== 'card';
-      if (saveCardInput && !lastOgSignedIn) {
+      if (saveCardInput && changedAuth) {
         saveCardInput.checked = true;
         state.saveCard = true;
       }
@@ -2442,20 +2466,20 @@ export async function mountUniversalCheckout({
         phoneInput.value = prof.phone;
         state.guestPhone = prof.phone;
       }
-      fetchGuestRewardsBalance();
+      if (!isDepositOnly) fetchGuestRewardsBalance(generation);
     } else {
       if (ogidStatusEl) ogidStatusEl.textContent = 'Have an Oilgate ID? Sign in to pre-fill details & save your card.';
       if (ogidSigninBtn) ogidSigninBtn.hidden = false;
       if (saveCardWrap) saveCardWrap.hidden = true;
       state.saveCard = false;
       state.pointsBalance = 0;
+      state.reservedPointsForAttempt = 0;
+      if (rewardsSubEl) rewardsSubEl.textContent = '';
       state.redeemRewards = false;
       if (rewardsBoxEl) rewardsBoxEl.hidden = true;
       if (rewardsToggleInput) rewardsToggleInput.checked = false;
       renderQuote();
     }
-    const changedAuth = signedIn !== lastOgSignedIn;
-    lastOgSignedIn = signedIn;
     if (allowReinit && changedAuth && validation.readyForStripe) {
       initializeStripeElements();
     }
@@ -2752,7 +2776,7 @@ export async function mountUniversalCheckout({
             if (!isDepositOnly && bookingRef !== paymentIntent.id && (await checkPaidStay(bookingRef, paymentIntent.id)) === 'needs_review') {
               showDatesUnderReview();
             } else {
-              await triggerDiditVerification({ bookingRef, totalCents: paymentIntent.amount_received || paymentIntent.amount });
+              await triggerDiditVerification({ bookingRef, paymentIntentId: paymentIntent.id, totalCents: paymentIntent.amount_received || paymentIntent.amount });
             }
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {

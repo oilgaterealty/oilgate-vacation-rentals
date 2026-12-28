@@ -1,0 +1,26 @@
+# Verified false positives (audited 2026-12-28):
+# 1. Public client-side Supabase anon-role JWTs (role="anon", RLS-enforced)
+79ad44e69318c17afcdd1331c60b2ea7095c390f:supabase/functions/_shared/paypal-capture.ts:jwt:41
+5acad3df4979b07638512fada6ed15ead3d49581:supabase/functions/didit-create-session/index.ts:jwt:18
+cfe4e772f9a76ffb3076da428967d8104829e307:supabase/functions/paypal-create-order/index.ts:jwt:27
+a613bf681c45b8474350db55cf57bfeb5b2bd356:supabase/functions/paypal-capture-order/index.ts:jwt:34
+04a0fc049325cbc46b2a4017d68e06cd9f6fea31:supabase/functions/guest-account/index.ts:jwt:17
+2532e20972152d59bd359a37eda300a25fc65acc:oilgate-telemetry.js:jwt:16
+7081a9c6b37546d2c5bd25750d183fd0d5729f1d:supabase/functions/create-payment-intent/index.ts:jwt:32
+7081a9c6b37546d2c5bd25750d183fd0d5729f1d:supabase/functions/guest-profile/index.ts:jwt:15
+7081a9c6b37546d2c5bd25750d183fd0d5729f1d:v5-preview/assets/og-account.js:jwt:6
+3a87aa2f49b770dfa8a99e72a674a467bb52c851:v5-preview/assets/oilgate-id.js:jwt:15
+
+# 2. Public client-side Stripe publishable keys (pk_live_ / pk_test_)
+0481216d217c1f79238fdf051c60356257aa3211:payments/payments-config.json:generic-api-key:6
+674f53eb904645a2351b3188e5f18f4a26b98755:payments/payments-config.json:generic-api-key:6
+7081a9c6b37546d2c5bd25750d183fd0d5729f1d:payments/payments-config.json:generic-api-key:6
+996e75ac016108ca0ffd53d462fce181701b7865:payments/payments-config.json:generic-api-key:6
+
+# 3. Synthetic negative/unit-test dummy strings in tests/*.test.mjs (not real keys)
+17f06babec5738dbebed96955fb89f9cad34cf08:tests/guest-path.test.mjs:stripe-access-token:3337
+ac2367077e02dddbf5485c61ea3c337fce02bb76:tests/round3-release-compat.test.mjs:generic-api-key:144
+70b63f95cf68b4b4d193aac13f52df5d3e128dd3:tests/round3-money-fixes.test.mjs:generic-api-key:2474
+4d88a6ec79ab7ffda4434cf75466328090698e74:tests/universal-payments.test.mjs:stripe-access-token:75
+fd7041ecb68f43a9bc2eb4635395733cec9528e1:tests/universal-payments.test.mjs:stripe-access-token:208
+3a40311c317cbf66459005c4d0d4182983839d03:tests/universal-payments.test.mjs:stripe-access-token:274

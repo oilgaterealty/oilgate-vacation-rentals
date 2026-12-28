@@ -4,12 +4,13 @@
 // refuses stale/mismatched expectedTotalCents with 409 price_changed, and binds order fields
 // into a signed HMAC custom_id verified before capture in paypal-capture-order.
 
+import { depositAvailable, depositRetry } from '../_shared/deposit-checkout.ts';
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
-import { isStaleOp, listOpsByChargeId, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
+import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { findOpenAttemptPointsReservations } from '../_shared/loyalty-redemption.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -223,6 +224,7 @@ export async function handlePaypalCreateOrder(
   let taxCents = 0;
   let stayTotalCents = 0;
   let depositAmountCents = 0;
+  let depositAttemptSuffix = '';
   let depositRule = null;
   let totalCents = 0;
 
@@ -234,7 +236,11 @@ export async function handlePaypalCreateOrder(
     }
     const existing = await checkReservationDeposit(supabaseUrl, serviceRoleKey, propertyId, lodgifyReservationId, fetchImpl);
     if (existing === 'paid') return jsonResponse({ code: 'deposit_already_paid', error: 'Security deposit already paid.' }, 409, origin);
-    if (existing === 'unknown') return jsonResponse({ code: 'deposit_lookup_failed', error: 'Unable to check your deposit. Please try again.' }, 503, origin);
+    if (existing === 'unknown') return jsonResponse(depositRetry, 503, origin);
+    depositAttemptSuffix = existing.attemptSuffix;
+    const sb = { supabaseUrl, dbHeaders: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` }, fetchImpl };
+    const available = await depositAvailable(sb, propertyId, lodgifyReservationId, getEnv('STRIPE_SECRET_KEY') || '', 'inspect');
+    if (available !== true) return jsonResponse(available.body, available.status, origin);
     if (depDates.nights !== null) nights = depDates.nights;
     const tierNights = depDates.arrival ? nights : 1;
     const dep = calcDeposit(tierNights, loadedTiers.tiers, loadedTiers.source);
@@ -307,7 +313,9 @@ export async function handlePaypalCreateOrder(
   const rawAttemptKey = typeof body.attemptKey === 'string'
     ? body.attemptKey.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 120)
     : '';
-  const cartAttemptId = rawAttemptKey
+  const cartAttemptId = checkoutMode === 'security_deposit_only'
+    ? (await sha256Hex(`attempt:deposit:${propertyId}:${lodgifyReservationId}${depositAttemptSuffix}`)).slice(0, 32)
+    : rawAttemptKey
     ? (await sha256Hex(`attempt:${rawAttemptKey}`)).slice(0, 32)
     : '';
   const dbHeadersPre = {
@@ -470,7 +478,7 @@ export async function handlePaypalCreateOrder(
       }
     }
     attemptHash = (await sha256Hex([
-      'paypal', rawAttemptKey, checkoutMode, propertyId, arrival || '', departure || '',
+      'paypal', rawAttemptKey, checkoutMode, propertyId, ...(checkoutMode === 'security_deposit_only' ? [lodgifyReservationId + depositAttemptSuffix] : []), arrival || '', departure || '',
       guests, totalCents, depositAmountCents, pointsRedeemed, verifiedOgUserId || ''
     ].join('|'))).slice(0, 24);
     attemptOpKey = `op:checkout:paypal:${attemptHash}`;
@@ -522,6 +530,9 @@ export async function handlePaypalCreateOrder(
         if (getRes.ok) {
           const existingOrder = await getRes.json().catch(() => null);
           const existingStatus = String(existingOrder?.status || '').toUpperCase();
+          const journal = await readOp(sbCtxPre, `op:paypal:${savedOrderId}`);
+          if (!journal.ok) return jsonResponse({ error: 'Unable to check PayPal. Please try again.' }, 503, origin);
+          const closed = ['op_paypal:watch', 'op_paypal:returned', 'op_paypal:closed'].includes(journal.row?.event_type || '');
           const exPu = existingOrder?.purchase_units?.[0];
           const exCurr = String(exPu?.amount?.currency_code || '').toUpperCase();
           const exVal = Number(exPu?.amount?.value);
@@ -530,7 +541,15 @@ export async function handlePaypalCreateOrder(
           const hasSubmittedCap = exCaps.some((c: Record<string, unknown>) =>
             ['COMPLETED', 'PENDING'].includes(String(c?.status || '').toUpperCase())
           );
-          if (existingStatus === 'COMPLETED' || hasSubmittedCap) {
+          // PayPal keeps the order COMPLETED after a full refund. A watch or
+          // local closure alone is never proof that a submitted capture was returned.
+          const state = journal.row?.event_type;
+          const cap = exCaps.length === 1 && existingOrder?.purchase_units?.length === 1 ? exCaps[0] : null;
+          const returned = existingOrder?.id === savedOrderId && cap?.id &&
+            ((['op_paypal:returned', 'op_paypal:closed'].includes(state || '') && cap.status === 'REFUNDED') ||
+             (state === 'op_paypal:returned' && cap.status === 'COMPLETED' && journal.row?.refund_id &&
+              journal.row.payload_summary?.capture_id === cap.id));
+          if (!returned && (existingStatus === 'COMPLETED' || hasSubmittedCap)) {
             return jsonResponse(
               safeErrorPayload('payment_already_submitted', 'A payment for this checkout has already been submitted. Please do not pay again.'),
               409,
@@ -538,6 +557,7 @@ export async function handlePaypalCreateOrder(
             );
           }
           if (
+            !closed && (checkoutMode !== 'security_deposit_only' || journal.row) &&
             (existingStatus === 'CREATED' || existingStatus === 'APPROVED') &&
             exCurr === 'USD' &&
             Number.isInteger(exAmtCents) &&
