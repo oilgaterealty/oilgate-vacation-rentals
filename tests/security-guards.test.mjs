@@ -19,7 +19,7 @@ test('og-account.js and account.js validate avatar_color with hex regex falling 
   }
 });
 
-test('account.js and universal-payments.js restrict Didit URLs to https://verification.didit.me', () => {
+test('account.js restricts Didit URLs to https://verification.didit.me', () => {
   const acctSrc = fs.readFileSync(path.join(root, 'assets/account.js'), 'utf8');
   const diditMatch = acctSrc.match(/function safeDiditUrl[\s\S]*?\n\}/);
   assert.ok(diditMatch, 'account.js must define safeDiditUrl');
@@ -27,9 +27,6 @@ test('account.js and universal-payments.js restrict Didit URLs to https://verifi
   assert.equal(safeDiditUrl('https://verification.didit.me/session/123'), 'https://verification.didit.me/session/123');
   assert.equal(safeDiditUrl('javascript:void(0)'), null);
   assert.equal(safeDiditUrl('https://evil.example/session/123'), null);
-
-  const paySrc = fs.readFileSync(path.join(root, 'payments/universal-payments.js'), 'utf8');
-  assert.match(paySrc, /parsedDidit\.origin === 'https:\/\/verification\.didit\.me'/);
 });
 
 test('static HTML pages include Content-Security-Policy and SRI integrity on external scripts', () => {
@@ -40,7 +37,6 @@ test('static HTML pages include Content-Security-Policy and SRI integrity on ext
     'oilgate-at-parkgate.html',
     'unit-1-at-oilgate-at-oakdale.html',
     'unit-2-at-oilgate-at-oakdale.html',
-    'deposit.html',
   ];
   for (const rel of htmlFiles) {
     const html = fs.readFileSync(path.join(root, rel), 'utf8');

@@ -966,17 +966,8 @@ export async function mountUniversalCheckout({
         '<div class="up-didit-actions"><button type="button" class="up-didit-check-btn" data-up-didit-check>Refresh verification status</button></div></div>' +
         renderStaySummaryBlock(stay, { showStreetAddress: false }) + renderCheckinGrid(stay);
     } else {
-      let safeVerificationUrl = '';
-      if (typeof verificationUrl === 'string' && verificationUrl.trim()) {
-        try {
-          const parsedDidit = new URL(verificationUrl.trim());
-          if (parsedDidit.origin === 'https://verification.didit.me') {
-            safeVerificationUrl = parsedDidit.href;
-          }
-        } catch { /* reject invalid verification URL */ }
-      }
-      const primaryBtn = safeVerificationUrl
-        ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(safeVerificationUrl) + '" target="_blank" rel="noopener noreferrer">Verify Photo ID Now &rarr;</a>' : '';
+      const primaryBtn = verificationUrl
+        ? '<a class="btn-reserve up-didit-btn" href="' + escapeHtml(verificationUrl) + '"' + (verificationUrl.startsWith('#') ? '' : ' target="_blank" rel="noopener noreferrer"') + '>Verify Photo ID Now &rarr;</a>' : '';
       diditCardEl.innerHTML = headHtml +
         '<div class="up-conf-action-box is-amber" data-up-didit-action-box>' +
         '<h3 class="up-didit-title">' + (waitingForLink
