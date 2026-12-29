@@ -1,4 +1,5 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
+import { enforceEdgeRateLimit } from './rate-limit.ts';
 // Hardened PayPal/Venmo capture:
 // 1. Idempotency check FIRST (checks ovr_security_deposits for deposit-only, ovr_bookings for stays).
 // 2. Reads PayPal order BEFORE past-date/Lodgify checks so already-COMPLETED orders
@@ -390,6 +391,19 @@ export async function handlePaypalCaptureOrder(
 
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
+
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:paypal-capture-order', tier: 'strict', windowSeconds: 60, maxRequests: 15 },
+    corsHeaders(origin),
+    {
+      supabaseUrl: getEnv('SUPABASE_URL') || '',
+      serviceRoleKey: getEnv('SUPABASE_SERVICE_ROLE_KEY') || '',
+      fetchImpl,
+      nowMs: now.getTime(),
+    },
+  );
+  if (limited) return limited;
 
   let body: Record<string, unknown>;
   try {

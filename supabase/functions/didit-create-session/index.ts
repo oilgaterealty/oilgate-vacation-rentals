@@ -6,6 +6,8 @@
 import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { derivePaypalRefs } from '../_shared/paypal-binding.ts';
 
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
+
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
   'https://oilgaterealty.github.io',
@@ -170,12 +172,35 @@ function bookingDeposit(b: Record<string, unknown>): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-Deno.serve(async (req: Request) => {
+export interface DiditCreateSessionDeps {
+  fetchImpl?: typeof fetch;
+  env?: (key: string) => string | undefined;
+  now?: () => Date;
+}
+
+export async function handleDiditCreateSession(req: Request, deps: DiditCreateSessionDeps = {}): Promise<Response> {
   const origin = req.headers.get('origin');
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
+  const fetchImpl = deps.fetchImpl || fetch;
+  const now = deps.now ? deps.now() : new Date();
+
+  const supabaseUrl = getEnv('SUPABASE_URL') || '';
+  const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+
+  const limited = await enforceEdgeRateLimit(
+    req,
+    {
+      scope: req.method === 'POST' ? 'ovr:didit-create-session' : 'ovr:didit-status',
+      tier: req.method === 'POST' ? 'strict' : 'moderate',
+      windowSeconds: 60,
+      maxRequests: req.method === 'POST' ? 10 : 60,
+    },
+    corsHeaders(origin),
+    { supabaseUrl, serviceRoleKey, fetchImpl, nowMs: now.getTime() },
+  );
+  if (limited) return limited;
   const dbHeaders: Record<string, string> = {
     'apikey': serviceRoleKey,
     'Authorization': `Bearer ${serviceRoleKey}`,
@@ -499,4 +524,8 @@ Deno.serve(async (req: Request) => {
     emailSent: emailResult.sent, smsSent: smsResult.sent, smsStatus: smsResult.status,
     smsProvider: smsResult.sent ? smsResult.status.replace(/^sent_/, '') : (phoneE164 ? 'google_voice_cloud' : null)
   }, 200, origin);
-});
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve((req: Request) => handleDiditCreateSession(req));
+}

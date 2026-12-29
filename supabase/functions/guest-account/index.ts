@@ -4,6 +4,8 @@
 // and returns live profile, upcoming/past stays (joined with guest_id_verifications), loyalty balance/ledger,
 // and affiliate referral link + stats from Supabase (ylvgptemlfdjcnjmhgta).
 
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
+
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
   'https://oilgaterealty.github.io',
@@ -127,6 +129,13 @@ Deno.serve(async (req: Request) => {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:guest-account', tier: 'moderate', windowSeconds: 60, maxRequests: 30 },
+    corsHeaders(origin),
+    { supabaseUrl, serviceRoleKey },
+  );
+  if (limited) return limited;
   const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
   if (!supabaseUrl || !serviceRoleKey) {
     return jsonResponse({ error: 'Database configuration unavailable.' }, 503, origin);

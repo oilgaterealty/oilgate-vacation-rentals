@@ -1,5 +1,6 @@
 import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone, type OvrBookingRow } from '../_shared/lodgify.ts';
 import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
 import { finalizePointsRedemption, releasePointsReservation } from '../_shared/loyalty-redemption.ts';
 import {
   acquireDepositLock,
@@ -308,6 +309,13 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
   const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
   const supabaseUrl = getEnv('SUPABASE_URL') || '';
   const serviceKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:stripe-webhook', tier: 'webhook', windowSeconds: 60, maxRequests: 300 },
+    {},
+    { supabaseUrl, serviceRoleKey: serviceKey, fetchImpl, nowMs: now.getTime() },
+  );
+  if (limited) return limited;
   if (!webhookSecret || !supabaseUrl || !serviceKey) {
     safeLog('error', { op: 'stripe_webhook_init', status: 500, code: 'webhook_not_configured' });
     return new Response(JSON.stringify(safeErrorPayload('webhook_not_configured', 'Webhook not configured')), { status: 500 });

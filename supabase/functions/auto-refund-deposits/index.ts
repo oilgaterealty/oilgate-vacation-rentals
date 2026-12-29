@@ -1,4 +1,5 @@
 import { safeDbErrorCode, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
 import {
   acquireDepositLock,
   claimNextRefundSeqOp,
@@ -1116,6 +1117,13 @@ export async function handleAutoRefundDeposits(req: Request, deps: AutoRefundDep
 
   const supabaseUrl = getEnv('SUPABASE_URL') || '';
   const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:auto-refund-deposits', tier: 'strict', windowSeconds: 60, maxRequests: 15 },
+    corsHeaders(origin),
+    { supabaseUrl, serviceRoleKey, fetchImpl, nowMs: now.getTime() },
+  );
+  if (limited) return limited;
   const expectedCronSecret = getEnv('OVR_CRON_SECRET') || serviceRoleKey;
 
   if (!expectedCronSecret) {

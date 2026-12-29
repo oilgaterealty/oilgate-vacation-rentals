@@ -3,6 +3,7 @@
 // Zero secrets in responses; light per-IP rate limit and NO success cache (Cache-Control: no-store).
 
 import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
 import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -30,10 +31,8 @@ const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
   { tier_code: 'monthly_stay', min_nights: 28, max_nights: null, deposit_cents: 100000, label: '28+ nights', description: '$1,000 refundable security deposit', active: true }
 ];
 
-const RATE_WINDOW_MS = 60_000;
+const RATE_WINDOW_SECONDS = 60;
 const RATE_MAX_REQ = 60;
-
-const ipHits = new Map<string, number[]>();
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -55,27 +54,6 @@ function jsonResponse(body: unknown, status: number, origin: string | null, extr
       ...extraHeaders
     }
   });
-}
-
-function checkRateLimit(req: Request, nowMs: number): boolean {
-  const ip =
-    (req.headers.get('cf-connecting-ip') || '').trim() ||
-    (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
-    'unknown';
-  const prev = ipHits.get(ip) || [];
-  const fresh = prev.filter((t) => nowMs - t < RATE_WINDOW_MS);
-  if (fresh.length >= RATE_MAX_REQ) {
-    ipHits.set(ip, fresh);
-    return false;
-  }
-  fresh.push(nowMs);
-  ipHits.set(ip, fresh);
-  if (ipHits.size > 500) {
-    for (const [k, v] of ipHits.entries()) {
-      if (v.every((t) => nowMs - t >= RATE_WINDOW_MS)) ipHits.delete(k);
-    }
-  }
-  return true;
 }
 
 async function loadDepositTiers(
@@ -163,14 +141,25 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, origin);
   }
 
-  const now = deps.now ? deps.now() : new Date();
-  const nowMs = now.getTime();
-  if (!deps.bypassRateLimit && !checkRateLimit(req, nowMs)) {
-    return jsonResponse({ ok: false, code: 'rate_limited', error: 'Too many quote requests. Please wait a moment and try again.' }, 429, origin);
-  }
-
   const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
   const fetchImpl = deps.fetchImpl || fetch;
+  const now = deps.now ? deps.now() : new Date();
+  const nowMs = now.getTime();
+  if (!deps.bypassRateLimit) {
+    const limited = await enforceEdgeRateLimit(
+      req,
+      { scope: 'ovr:stay-quote', tier: 'moderate', windowSeconds: RATE_WINDOW_SECONDS, maxRequests: RATE_MAX_REQ },
+      corsHeaders(origin),
+      {
+        supabaseUrl: getEnv('SUPABASE_URL') || '',
+        serviceRoleKey: getEnv('SUPABASE_SERVICE_ROLE_KEY') || '',
+        fetchImpl,
+        nowMs,
+      },
+      'Too many quote requests. Please wait a moment and try again.',
+    );
+    if (limited) return limited;
+  }
 
   const url = new URL(req.url);
   const propertyId = url.searchParams.get('propertyId') || url.searchParams.get('stay') || '';
