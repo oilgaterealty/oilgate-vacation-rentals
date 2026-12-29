@@ -382,20 +382,29 @@ function renderDashboard(root, data) {
     if (diditMsg) { diditMsg.hidden = false; diditMsg.textContent = 'Connecting to secure photo ID verification...'; }
     try {
       const token = await window.OilgateAccount?.getToken?.();
+      if (!token) {
+        if (diditMsg) { diditMsg.hidden = false; diditMsg.textContent = 'Please sign in with Oilgate ID to verify your Photo ID.'; }
+        verifyBtn.disabled = false;
+        verifyBtn.textContent = 'Verify Photo ID (30 sec)';
+        window.OilgateAccount?.openAuthModal?.('signin');
+        return;
+      }
       const firstStay = stays.upcoming?.[0];
       const res = await fetch(DIDIT_SESSION_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { 'Authorization': `Bearer ${token}` } : {}) },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
         body: JSON.stringify({
-          booking_ref: firstStay?.booking_ref || null,
-          guest_email: p.email, guest_name: p.name, guest_phone: p.phone,
-          oilgate_user_id: p.oilgate_user_id,
-          return_url: `${window.location.origin}/account.html?didit_return=1`
+          bookingRef: firstStay?.booking_ref || null,
+          returnUrl: `${window.location.origin}/account.html?didit_return=1`
         })
       });
       const out = await res.json().catch(() => ({}));
-      if (out.already_verified) { await loadAndRender(root); return; }
-      if (out.didit_url) { window.location.href = out.didit_url; return; }
+      if (res.status === 401) {
+        throw new Error('Your Oilgate ID session expired. Please sign in again.');
+      }
+      if (out.alreadyVerified || out.already_verified) { await loadAndRender(root); return; }
+      const verificationUrl = out.verificationUrl || out.didit_url;
+      if (res.ok && verificationUrl) { window.location.href = verificationUrl; return; }
       throw new Error(out.error || 'Unable to start verification right now.');
     } catch (err) {
       if (diditMsg) { diditMsg.hidden = false; diditMsg.textContent = err?.message || 'Unable to start Photo ID verification right now.'; }
