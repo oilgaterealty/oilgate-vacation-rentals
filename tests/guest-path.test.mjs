@@ -2424,6 +2424,160 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     }
   });
 
+  test('Pepper and gallery controls meet >= 44px touch targets with zero horizontal overflow at 375x812 and 390x844', async () => {
+    const mobileViewports = [
+      { label: 'phone-375x812', width: 375, height: 812, deviceScaleFactor: 2, mobile: true },
+      { label: 'phone-390x844', width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+    ];
+
+    for (const viewport of mobileViewports) {
+      for (const property of PROPERTIES) {
+        const page = await openIsolatedPage(cdp, localOrigin, viewport, networkAudit);
+        const pageUrl = `${localOrigin}/${property.file}`;
+
+        try {
+          await page.navigate(pageUrl);
+          await page.waitForCondition(`Boolean(document.querySelector('.pepper-fab')) && Boolean(document.querySelector('.tour-pill'))`, {
+            description: `Pepper and gallery controls initialized on ${property.file} (${viewport.label})`,
+          });
+
+          // 1. Measure gallery room pills and kinetic scroll arrows + base horizontal overflow
+          const galleryAudit = await page.evaluate(`(() => {
+            const rectOf = (el) => {
+              const r = el.getBoundingClientRect();
+              return { width: Math.round(r.width), height: Math.round(r.height) };
+            };
+            const pills = [...document.querySelectorAll('.tour-pill')].map((el) => ({
+              text: el.textContent.trim(),
+              ...rectOf(el),
+            }));
+            const kineticBtns = [...document.querySelectorAll('.kinetic-nav .kinetic-btn')].map((el) => ({
+              label: el.getAttribute('aria-label') || el.textContent.trim(),
+              ...rectOf(el),
+            }));
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              innerWidth: window.innerWidth,
+              pills,
+              kineticBtns,
+            };
+          })()`);
+
+          assert.ok(
+            galleryAudit.scrollWidth <= galleryAudit.innerWidth,
+            `${property.file} (${viewport.label}) base page horizontal overflow: ${galleryAudit.scrollWidth} > ${galleryAudit.innerWidth}`
+          );
+          assert.ok(galleryAudit.pills.length > 0, `${property.file} must render .tour-pill controls`);
+          for (const pill of galleryAudit.pills) {
+            assert.ok(pill.width >= 44 && pill.height >= 44, `${property.file} (${viewport.label}) .tour-pill "${pill.text}" measured ${pill.width}x${pill.height}px (< 44px)`);
+          }
+          assert.ok(galleryAudit.kineticBtns.length > 0, `${property.file} must render .kinetic-btn controls`);
+          for (const btn of galleryAudit.kineticBtns) {
+            assert.ok(btn.width >= 44 && btn.height >= 44, `${property.file} (${viewport.label}) .kinetic-btn "${btn.label}" measured ${btn.width}x${btn.height}px (< 44px)`);
+          }
+
+          // 2. Open all-photos modal and measure .modal-close + overflow
+          await page.evaluate(`document.querySelector('[data-open-all-photos]')?.click()`);
+          await page.waitForCondition(`!document.querySelector('#all-photos-modal').hidden`, {
+            description: `All-photos modal opened on ${property.file} (${viewport.label})`,
+          });
+          const allPhotosAudit = await page.evaluate(`(() => {
+            const r = document.querySelector('#all-photos-modal .modal-close').getBoundingClientRect();
+            return {
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              scrollWidth: document.documentElement.scrollWidth,
+              innerWidth: window.innerWidth,
+            };
+          })()`);
+          assert.ok(
+            allPhotosAudit.width >= 44 && allPhotosAudit.height >= 44,
+            `${property.file} (${viewport.label}) #all-photos-modal .modal-close measured ${allPhotosAudit.width}x${allPhotosAudit.height}px (< 44px)`
+          );
+          assert.ok(
+            allPhotosAudit.scrollWidth <= allPhotosAudit.innerWidth,
+            `${property.file} (${viewport.label}) all-photos modal overflow: ${allPhotosAudit.scrollWidth} > ${allPhotosAudit.innerWidth}`
+          );
+          await page.evaluate(`document.querySelector('#all-photos-modal .modal-close').click()`);
+
+          // 3. Open lightbox modal and measure .modal-close, prev/next .kinetic-btn, and zero overflow
+          await page.evaluate(`document.querySelector('.kinetic-card button')?.click()`);
+          await page.waitForCondition(`!document.querySelector('#lightbox-modal').hidden`, {
+            description: `Lightbox modal opened on ${property.file} (${viewport.label})`,
+          });
+          const lightboxAudit = await page.evaluate(`(() => {
+            const rectOf = (sel) => {
+              const r = document.querySelector(sel).getBoundingClientRect();
+              return { width: Math.round(r.width), height: Math.round(r.height) };
+            };
+            const stage = document.querySelector('#lightbox-modal .lightbox-stage');
+            const lbModal = document.querySelector('#lightbox-modal');
+            return {
+              close: rectOf('#lightbox-modal .modal-close'),
+              prev: rectOf('#lightbox-modal [data-lb-prev]'),
+              next: rectOf('#lightbox-modal [data-lb-next]'),
+              docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+              stageOverflow: stage ? stage.scrollWidth > stage.clientWidth + 1 : false,
+              modalOverflow: lbModal ? lbModal.scrollWidth > lbModal.clientWidth + 1 : false,
+            };
+          })()`);
+          for (const [name, rect] of Object.entries({
+            'lightbox .modal-close': lightboxAudit.close,
+            'lightbox [data-lb-prev]': lightboxAudit.prev,
+            'lightbox [data-lb-next]': lightboxAudit.next,
+          })) {
+            assert.ok(rect.width >= 44 && rect.height >= 44, `${property.file} (${viewport.label}) ${name} measured ${rect.width}x${rect.height}px (< 44px)`);
+          }
+          assert.equal(lightboxAudit.docOverflow, false, `${property.file} (${viewport.label}) lightbox caused document horizontal overflow`);
+          assert.equal(lightboxAudit.stageOverflow, false, `${property.file} (${viewport.label}) lightbox stage overflowed horizontally`);
+          assert.equal(lightboxAudit.modalOverflow, false, `${property.file} (${viewport.label}) lightbox modal overflowed horizontally`);
+          await page.evaluate(`document.querySelector('#lightbox-modal .modal-close').click()`);
+
+          // 4. Open Pepper drawer and measure .pepper-clear, .pepper-mic, .pepper-send-btn, .pepper-host-close + zero overflow
+          await page.evaluate(`document.querySelector('.pepper-fab').click()`);
+          await page.waitForCondition(`!document.querySelector('#pepper-drawer').hidden`, {
+            description: `Pepper drawer opened on ${property.file} (${viewport.label})`,
+          });
+          const pepperAudit = await page.evaluate(`(() => {
+            const rectOf = (sel) => {
+              const r = document.querySelector(sel).getBoundingClientRect();
+              return { width: Math.round(r.width), height: Math.round(r.height) };
+            };
+            const drawer = document.querySelector('#pepper-drawer');
+            const clear = rectOf('.pepper-clear');
+            const mic = rectOf('.pepper-mic');
+            const sendBtn = rectOf('.pepper-send-btn');
+            const hostPanel = document.querySelector('#pepper-host-panel');
+            const wasHidden = hostPanel.hidden;
+            hostPanel.hidden = false;
+            const hostClose = rectOf('.pepper-host-close');
+            hostPanel.hidden = wasHidden;
+            return {
+              clear,
+              mic,
+              sendBtn,
+              hostClose,
+              docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+              drawerOverflow: drawer.scrollWidth > drawer.clientWidth + 1,
+            };
+          })()`);
+          for (const [name, rect] of Object.entries({
+            '.pepper-clear': pepperAudit.clear,
+            '.pepper-mic': pepperAudit.mic,
+            '.pepper-send-btn': pepperAudit.sendBtn,
+            '.pepper-host-close': pepperAudit.hostClose,
+          })) {
+            assert.ok(rect.width >= 44 && rect.height >= 44, `${property.file} (${viewport.label}) ${name} measured ${rect.width}x${rect.height}px (< 44px)`);
+          }
+          assert.equal(pepperAudit.docOverflow, false, `${property.file} (${viewport.label}) Pepper drawer caused document horizontal overflow`);
+          assert.equal(pepperAudit.drawerOverflow, false, `${property.file} (${viewport.label}) Pepper drawer overflowed horizontally`);
+        } finally {
+          await page.close();
+        }
+      }
+    }
+  });
+
   test('CDP Fetch blocker prevented all external network requests and zero local 404 responses occurred', () => {
     assert.deepEqual(
       networkAudit.externalResponsesBypassed,
@@ -2469,25 +2623,30 @@ test('6. Mobile header scales below 768px and 480px to clear og-account margin w
   assert.match(block480, /\.top-location\s*\{[^}]*letter-spacing:\s*0\.08em/, '480px block must tighten .top-location letter-spacing for phones');
 });
 
-test('7. Modal close and lightbox navigation buttons preserve full widths without flex compression', () => {
+test('7. Modal close, tour pills, and lightbox navigation buttons enforce 44px touch targets without flex compression', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
 
+  const tourPill = v5css.match(/\.tour-pill\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(tourPill.includes('min-width: 44px') && tourPill.includes('min-height: 44px'), '.tour-pill must enforce 44x44px minimum touch target');
+
   const kineticBtn = v5css.match(/\.kinetic-btn\s*\{[^}]+\}/)?.[0] || '';
-  assert.ok(kineticBtn.includes('width: 36px') && kineticBtn.includes('height: 36px'), '.kinetic-btn must keep 36x36px size');
+  assert.ok(kineticBtn.includes('width: 44px') && kineticBtn.includes('height: 44px'), '.kinetic-btn must keep 44x44px size');
+  assert.ok(kineticBtn.includes('min-width: 44px') && kineticBtn.includes('min-height: 44px'), '.kinetic-btn must enforce 44x44px minimums');
   assert.ok(kineticBtn.includes('flex-shrink: 0'), '.kinetic-btn must include flex-shrink: 0');
 
   const modalBarH2 = v5css.match(/\.modal-bar h2\s*\{[^}]+\}/)?.[0] || '';
   assert.ok(modalBarH2.includes('min-width: 0'), '.modal-bar h2 must include min-width: 0 so titles wrap beside close button');
 
   const modalClose = v5css.match(/\.modal-close\s*\{[^}]+\}/)?.[0] || '';
-  assert.ok(modalClose.includes('width: 40px') && modalClose.includes('height: 40px'), '.modal-close must keep 40x40px size');
+  assert.ok(modalClose.includes('width: 44px') && modalClose.includes('height: 44px'), '.modal-close must keep 44x44px size');
+  assert.ok(modalClose.includes('min-width: 44px') && modalClose.includes('min-height: 44px'), '.modal-close must enforce 44x44px minimums');
   assert.ok(modalClose.includes('flex-shrink: 0'), '.modal-close must include flex-shrink: 0');
 
   const media768Idx = v5css.indexOf('@media (max-width: 768px)');
   const media480Idx = v5css.indexOf('@media (max-width: 480px)');
   const block768 = v5css.slice(media768Idx, media480Idx);
   assert.match(block768, /\.lightbox-stage\s*\{[^}]*gap:\s*8px/, '768px block must tighten .lightbox-stage gap');
-  assert.match(block768, /\.lightbox-stage img\s*\{[^}]*max-width:\s*calc\(100vw\s*-\s*124px\)/, '768px block must leave room for both 36px lightbox arrows and modal padding');
+  assert.match(block768, /\.lightbox-stage img\s*\{[^}]*max-width:\s*calc\(100vw\s*-\s*140px\)/, '768px block must leave room for both 44px lightbox arrows, gaps, and modal padding');
 });
 
 test('8. Booking inputs prevent iOS auto-zoom (16px), labels are 12px, and .price-domain wraps cleanly at dots', () => {
@@ -3324,7 +3483,7 @@ test('11. Pepper policies, 6-guest availability fallback, 720px resize clamp, an
   assert.ok(pjs.includes('class="pepper-book" href="/#availability"'), 'pepper.js must preserve .pepper-book href="/#availability"');
 
   // pepper.css enforces >= 44px touch targets
-  for (const sel of ['.pepper-close', '.pepper-book', '.pepper-safety-btn', '.pepper-safety-close']) {
+  for (const sel of ['.pepper-clear', '.pepper-close', '.pepper-send-btn', '.pepper-mic', '.pepper-host-close', '.pepper-book', '.pepper-safety-btn', '.pepper-safety-close']) {
     const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-width:\\s*44px[^}]*min-height:\\s*44px`, 's');
     assert.match(pcss, re, `${sel} must declare min-width: 44px and min-height: 44px in pepper.css`);
   }

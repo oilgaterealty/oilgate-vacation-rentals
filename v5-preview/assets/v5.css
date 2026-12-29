@@ -1162,6 +1162,9 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .tour-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
   padding: 6px 12px;
   border-radius: 6px;
   background: rgba(1, 35, 66, 0.06);
@@ -1206,8 +1209,10 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   gap: 8px;
 }
 .kinetic-btn {
-  width: 36px;
-  height: 36px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   flex-shrink: 0;
   border-radius: 50%;
   border: 1px solid rgba(1, 35, 66, 0.25);
@@ -1311,9 +1316,14 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   color: var(--gold);
 }
 .modal-close {
-  width: 40px;
-  height: 40px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.3);
   background: rgba(255, 255, 255, 0.1);
@@ -1729,7 +1739,7 @@ footer.site-footer .wrap p > a {
   .lightbox-modal { padding: 14px; }
   .lightbox-stage { gap: 8px; }
   .lightbox-stage img {
-    max-width: calc(100vw - 124px);
+    max-width: calc(100vw - 140px);
     min-width: 0;
   }
 }
