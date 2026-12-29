@@ -15,7 +15,20 @@
 
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const pad = n => String(n).padStart(2, '0');
-  const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const getAkronTodayIso = (now = new Date()) => {
+    const safeNow = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const parts = fmt.formatToParts(safeNow);
+    const y = parts.find(p => p.type === 'year')?.value || '';
+    const m = parts.find(p => p.type === 'month')?.value || '';
+    const d = parts.find(p => p.type === 'day')?.value || '';
+    return `${y}-${m}-${d}`;
+  };
 
   // =========================================================================
   // 1. 21st.dev-Inspired Light Wave Mesh Canvas (#012342 Navy & #FEA802 Gold)
@@ -636,21 +649,22 @@
     const month = Number(m[2]);
     const day = Number(m[3]);
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const d = new Date(year, month - 1, day);
+    const d = new Date(Date.UTC(year, month - 1, day));
     if (
       Number.isNaN(d.getTime()) ||
-      d.getFullYear() !== year ||
-      d.getMonth() + 1 !== month ||
-      d.getDate() !== day
+      d.getUTCFullYear() !== year ||
+      d.getUTCMonth() + 1 !== month ||
+      d.getUTCDate() !== day
     ) {
       return null;
     }
-    return { year, month, day, date: d, utcMs: Date.UTC(year, month - 1, day) };
+    return { year, month, day, date: d, utcMs: d.getTime() };
   };
   const addDaysIso = (isoStr, days) => {
     const parsed = parseIsoDate(isoStr);
     if (!parsed) return '';
-    return iso(new Date(parsed.year, parsed.month - 1, parsed.day + days));
+    const d = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + days));
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
   };
   const diffNights = (inParsed, outParsed) => Math.round((outParsed.utcMs - inParsed.utcMs) / 86400000);
 
@@ -665,7 +679,7 @@
       msg.setAttribute?.('id', msgId);
     }
 
-    const minIn = iso(new Date());
+    const minIn = getAkronTodayIso();
     const minOut = addDaysIso(minIn, 1);
     if (inEl) inEl.min = minIn;
     if (outEl) outEl.min = minOut;
@@ -706,7 +720,7 @@
     };
 
     const validateDates = () => {
-      const todayIso = iso(new Date());
+      const todayIso = getAkronTodayIso();
       const arrival = (inEl?.value || '').trim();
       const departure = (outEl?.value || '').trim();
       if (!arrival && !departure) {
@@ -745,7 +759,7 @@
         clearAllErrors();
         return;
       }
-      const todayIso = iso(new Date());
+      const todayIso = getAkronTodayIso();
       const tomorrowIso = addDaysIso(todayIso, 1);
       if (editedEl === inEl && inEl?.getAttribute?.('aria-invalid') === 'true') {
         const val = (inEl.value || '').trim();
@@ -823,7 +837,7 @@
         return;
       }
 
-      const todayIso = iso(new Date());
+      const todayIso = getAkronTodayIso();
       const tomorrowIso = addDaysIso(todayIso, 1);
 
       if (rawIn) {
@@ -903,7 +917,7 @@
           if (!parsedOut || diffNights(parsedIn, parsedOut) < 1) outEl.value = nextIso;
         }
       } else if (!val && outEl) {
-        outEl.min = addDaysIso(iso(new Date()), 1);
+        outEl.min = addDaysIso(getAkronTodayIso(), 1);
       }
       handleFieldEdit(inEl);
     });
