@@ -29,19 +29,11 @@ import {
   type DepositRowLike
 } from '../_shared/deposit-refund.ts';
 import { transitionOp, type SupabaseCtx } from '../_shared/op-journal.ts';
+import { buildCorsHeaders, type EnvReader } from '../_shared/security-headers.ts';
 
 // Supabase Edge Function: refund-security-deposit
 // 1-Click Damage Claim Hold & Claim Resolution endpoint for Oilgate Vacation Rentals.
 // Serialized per deposit via existing ovr_payment_events table (Findings #4, #5, #12, #14).
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
 
 const MODIFIABLE_STATUSES = new Set(['collected', 'inspection_pending', 'refunded_partial']);
 const VALID_REASONS = new Set(['requested_by_customer', 'duplicate', 'fraudulent']);
@@ -63,22 +55,20 @@ async function getPayPalAccessToken(
   return data?.access_token ? String(data.access_token) : null;
 }
 
-function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
-    'Vary': 'Origin'
-  };
+function corsHeaders(origin: string | null, getEnv?: EnvReader): Record<string, string> {
+  return buildCorsHeaders(origin, {
+    methods: 'POST, OPTIONS',
+    headers: 'Content-Type, Authorization, apikey',
+    getEnv,
+  });
 }
 
-function jsonResponse(body: unknown, status: number, origin: string | null): Response {
+function buildJsonResponse(body: unknown, status: number, origin: string | null, getEnv?: EnvReader): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json',
-      ...corsHeaders(origin)
+      ...corsHeaders(origin, getEnv)
     }
   });
 }
@@ -172,8 +162,10 @@ export async function handleRefundSecurityDeposit(req: Request, deps: RefundDepo
   const fetchImpl = deps.fetchImpl || fetch;
   const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
+  const jsonResponse = (body: unknown, status: number, reqOrigin: string | null) =>
+    buildJsonResponse(body, status, reqOrigin, getEnv);
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders(origin) });
+    return new Response(null, { status: 204, headers: corsHeaders(origin, getEnv) });
   }
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405, origin);

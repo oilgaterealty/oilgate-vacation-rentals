@@ -26,9 +26,12 @@ const CRON_SECRET = 'fake-cron-secret';
 const ADMIN_TOKEN = 'fake-admin-token';
 const FIXED_NOW = new Date('2026-12-27T04:00:00Z'); // 2026-12-26 23:00 EST in Akron
 
-const EXPECTED_ALLOWED_ORIGINS = [
+const PRODUCTION_ALLOWED_ORIGINS = [
   'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
+  'https://oilgaterealty.github.io'
+];
+
+const LOCAL_DEV_ORIGINS = [
   'http://127.0.0.1:4173',
   'http://localhost:4173',
   'http://127.0.0.1:3000',
@@ -1383,13 +1386,20 @@ test('FIX 13: Exact 6-origin CORS allowlist across payment, quote, and refund fu
   ];
 
   for (const [name, fn] of handlers) {
-    for (const origin of EXPECTED_ALLOWED_ORIGINS) {
+    for (const origin of PRODUCTION_ALLOWED_ORIGINS) {
       const res = await fn(new Request(`https://fake.local/${name}`, { method: 'OPTIONS', headers: { origin } }), { env: makeEnv() });
-      assert.equal(res.headers.get('Access-Control-Allow-Origin'), origin, `${name} should allow ${origin}`);
+      assert.equal(res.headers.get('Access-Control-Allow-Origin'), origin, `${name} should allow production origin ${origin}`);
+      assert.equal(res.headers.get('Vary'), 'Origin', `${name} must emit Vary: Origin`);
+    }
+    for (const origin of LOCAL_DEV_ORIGINS) {
+      const prodRes = await fn(new Request(`https://fake.local/${name}`, { method: 'OPTIONS', headers: { origin } }), { env: makeEnv() });
+      assert.equal(prodRes.headers.get('Access-Control-Allow-Origin'), null, `${name} must reject localhost origin ${origin} without ALLOW_LOCAL_CORS=true`);
+      const localRes = await fn(new Request(`https://fake.local/${name}`, { method: 'OPTIONS', headers: { origin } }), { env: makeEnv({ ALLOW_LOCAL_CORS: 'true' }) });
+      assert.equal(localRes.headers.get('Access-Control-Allow-Origin'), origin, `${name} should allow ${origin} when ALLOW_LOCAL_CORS=true`);
     }
     for (const origin of DISALLOWED_ORIGINS) {
-      const res = await fn(new Request(`https://fake.local/${name}`, { method: 'OPTIONS', headers: { origin } }), { env: makeEnv() });
-      assert.notEqual(res.headers.get('Access-Control-Allow-Origin'), origin, `${name} must NOT echo disallowed origin ${origin}`);
+      const res = await fn(new Request(`https://fake.local/${name}`, { method: 'OPTIONS', headers: { origin } }), { env: makeEnv({ ALLOW_LOCAL_CORS: 'true' }) });
+      assert.equal(res.headers.get('Access-Control-Allow-Origin'), null, `${name} must omit Access-Control-Allow-Origin for disallowed origin ${origin}`);
     }
   }
 });

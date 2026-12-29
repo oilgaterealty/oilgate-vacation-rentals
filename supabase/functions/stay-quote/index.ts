@@ -4,15 +4,7 @@
 
 import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
+import { buildCorsHeaders, type EnvReader } from '../_shared/security-headers.ts';
 
 type DepositPolicyTier = {
   tier_code: string;
@@ -35,23 +27,21 @@ const RATE_MAX_REQ = 60;
 
 const ipHits = new Map<string, number[]>();
 
-function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey, x-client-info',
-    'Vary': 'Origin'
-  };
+function corsHeaders(origin: string | null, getEnv?: EnvReader): Record<string, string> {
+  return buildCorsHeaders(origin, {
+    methods: 'GET, OPTIONS',
+    headers: 'Content-Type, Authorization, apikey, x-client-info',
+    getEnv,
+  });
 }
 
-function jsonResponse(body: unknown, status: number, origin: string | null, extraHeaders: Record<string, string> = {}): Response {
+function buildJsonResponse(body: unknown, status: number, origin: string | null, extraHeaders: Record<string, string> = {}, getEnv?: EnvReader): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
-      ...corsHeaders(origin),
+      ...corsHeaders(origin, getEnv),
       ...extraHeaders
     }
   });
@@ -155,9 +145,12 @@ export interface StayQuoteDeps {
 }
 
 export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): Promise<Response> {
+  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
   const origin = req.headers.get('origin');
+  const jsonResponse = (body: unknown, status: number, reqOrigin: string | null, extraHeaders: Record<string, string> = {}) =>
+    buildJsonResponse(body, status, reqOrigin, extraHeaders, getEnv);
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders(origin) });
+    return new Response(null, { status: 204, headers: corsHeaders(origin, getEnv) });
   }
   if (req.method !== 'GET') {
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, origin);
@@ -169,7 +162,6 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     return jsonResponse({ ok: false, code: 'rate_limited', error: 'Too many quote requests. Please wait a moment and try again.' }, 429, origin);
   }
 
-  const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
   const fetchImpl = deps.fetchImpl || fetch;
 
   const url = new URL(req.url);

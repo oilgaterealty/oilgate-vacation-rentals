@@ -3,6 +3,8 @@
 // with X-Signature raw fallback + -Previous secret rotation support + 300s timestamp guard),
 // updates public.guest_id_verifications, public.guest_payment_profiles, and public.ovr_bookings.
 
+import { withApiSecurityHeaders } from '../_shared/security-headers.ts';
+
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -60,7 +62,7 @@ function extractVerifiedFullName(payload: Record<string, unknown>): string | nul
   return full || null;
 }
 
-Deno.serve(async (req: Request) => {
+async function handleDiditWebhookInner(req: Request): Promise<Response> {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204 });
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
@@ -174,4 +176,12 @@ Deno.serve(async (req: Request) => {
   return new Response(JSON.stringify({ ok: true, sessionId, status: mappedStatus, doorCodeEligible: isApproved }), {
     status: 200, headers: { 'Content-Type': 'application/json' }
   });
-});
+}
+
+export async function handleDiditWebhook(req: Request): Promise<Response> {
+  return withApiSecurityHeaders(await handleDiditWebhookInner(req));
+}
+
+if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+  Deno.serve((req: Request) => handleDiditWebhook(req));
+}

@@ -6,20 +6,12 @@ import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
+import { buildCorsHeaders, type EnvReader } from '../_shared/security-headers.ts';
 // Supabase Edge Function: create-payment-intent
 // Server-authoritative Stripe PaymentIntent creation with immediate payment methods
 // supporting Cards, Apple Pay, Google Pay, Cash App Pay, and PayPal.
 // Stay pricing comes strictly from Lodgify /v2/quote via _shared/stay-price.ts
 // (never hardcoded or averaged rates). Always uses capture_method=automatic.
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
 
 const PROPERTIES: Record<string, { name: string; streetAddress: string; maxGuests: number }> = {
   '603326': { name: 'Oakdale / Unit 1', streetAddress: '205 Oakdale Ave, Unit 1, Akron, OH 44302', maxGuests: 6 },
@@ -211,22 +203,20 @@ async function resolveOrCreateStripeCustomer(opts: {
   return { customerId, customerSessionClientSecret };
 }
 
-function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey, x-client-info',
-    'Vary': 'Origin'
-  };
+function corsHeaders(origin: string | null, getEnv?: EnvReader): Record<string, string> {
+  return buildCorsHeaders(origin, {
+    methods: 'GET, POST, OPTIONS',
+    headers: 'Content-Type, Authorization, apikey, x-client-info',
+    getEnv,
+  });
 }
 
-function jsonResponse(body: unknown, status: number, origin: string | null): Response {
+function buildJsonResponse(body: unknown, status: number, origin: string | null, getEnv?: EnvReader): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json',
-      ...corsHeaders(origin)
+      ...corsHeaders(origin, getEnv)
     }
   });
 }
@@ -345,9 +335,11 @@ export async function handleCreatePaymentIntent(
   let fetchImpl = deps.fetchImpl || fetch;
   const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
+  const jsonResponse = (body: unknown, status: number, reqOrigin: string | null) =>
+    buildJsonResponse(body, status, reqOrigin, getEnv);
 
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders(origin) });
+    return new Response(null, { status: 204, headers: corsHeaders(origin, getEnv) });
   }
   if (req.method === 'GET') {
     const { tiers, source } = await loadActiveDepositTiers(
