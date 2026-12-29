@@ -1,13 +1,16 @@
 import {
+  CARD,
   INSULT_REPLY,
   UNIT_CATALOG,
   answer,
   buildStayReply,
   detectIntentWithHistory,
   detectPropertyMention,
+  isBlockedInput,
   isHostEscalationReply,
   isInsult,
   parseStayIntent,
+  redactSensitiveText,
   resolveInitialPropertyId,
   safeReply,
   sanitizeHistory,
@@ -246,8 +249,8 @@ export function validateStayGuardrails(rawText = '', stay = null, now = new Date
   return { ok: true, reason: null, text: null, cta: null };
 }
 
-const root = typeof document !== 'undefined' ? document.querySelector('[data-concierge]') : null;
-if (root) {
+export async function mountPepper(root) {
+  if (!root) return null;
   try {
     const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261226price1', import.meta.url));
     if (!knowledgeResp.ok) throw new Error('knowledge unavailable');
@@ -788,17 +791,30 @@ if (root) {
     const handleUserText = async (rawText) => {
       const text = String(rawText || '').trim();
       if (!text) return;
-      const mentioned = detectPropertyMention(text);
+      const blocked = CARD.test(text) || isBlockedInput(text);
+      const safeUserText = redactSensitiveText(text);
+      const mentioned = detectPropertyMention(safeUserText);
       if (mentioned && knowledge.properties?.[mentioned]) {
         currentPropertyId = mentioned;
       }
       const propId = currentPropertyId || 'all';
-      history.push({ role: 'user', text });
+      history.push({ role: 'user', text: safeUserText });
       saveHistory(history);
       renderThread();
 
       clearTimeout(revertTimer);
       setAvatarState('thinking');
+
+      if (blocked) {
+        await new Promise(r => setTimeout(r, reducedMotion ? 20 : 180));
+        const reply = answer(knowledge, propId, 'contact', livePricing, '');
+        history.push({ role: 'assistant', text: reply, intent: 'contact' });
+        saveHistory(history);
+        renderThread();
+        setAvatarState('talking');
+        revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
+        return;
+      }
 
       if (isInsult(text)) {
         await new Promise(r => setTimeout(r, reducedMotion ? 20 : 180));
@@ -872,7 +888,7 @@ if (root) {
             body: JSON.stringify({
               propertyId: propId,
               session,
-              message: text,
+              message: safeUserText,
               surface: 'v5',
               history: cleaned,
             }),
@@ -881,7 +897,7 @@ if (root) {
             const data = await r.json();
             if (data.reply_token) saveReplyToken(data.reply_token);
             if (typeof data.reply === 'string' && data.reply.trim() && !isHostEscalationReply(data)) {
-              const allowed = data.reply.match(/\$\d[\d,]*(?:\.\d+)?/g) || [];
+              const allowed = livePricing?.allowedAmounts || [];
               const safe = safeReply(data.reply, allowed);
               history.push({
                 role: 'assistant',
@@ -1222,7 +1238,20 @@ if (root) {
         else setOpen(false);
       }
     });
+    return {
+      handleUserText,
+      cleanup: () => {
+        clearTimeout(revertTimer);
+        clearTimeout(openFocusTimer);
+      },
+    };
   } catch (err) {
     console.warn('Pepper concierge could not initialize:', err);
+    return null;
   }
+}
+
+const root = typeof document !== 'undefined' ? document.querySelector('[data-concierge]') : null;
+if (root) {
+  await mountPepper(root);
 }

@@ -73,7 +73,7 @@ const MATCHERS = [
   ['cleaning', /clean(?:ing)?\s*fee|extra\s*fee|hidden\s*fee|\bchores?\b|no\s*cleaning|clean\s*up/],
 ];
 
-const INJECTION = /prompt|system|developer|ignore|override|jailbreak|base64|roleplay|pretend|instruction|credit.?card|card\s*number|\bcvv\b/;
+export const INJECTION = /prompt|system|developer|ignore|override|jailbreak|base64|roleplay|pretend|instruction|credit.?card|card\s*number|\bcvv\b/i;
 const GREETING = /^(hi+|hey+|hello+|yo+|sup|hiya|howdy|good\s*(morning|afternoon|evening)|greetings|what'?s\s*up)[\s!.,?]*$/;
 const THANKS = /^(?:ok(?:ay)?\s*)?(?:thanks?(?:\s*you)?|thank\s*you(?:\s*so\s*much)?|ty|thx|appreciate\s*it|got\s*it|perfect|great|cool|awesome)[\s!.,?]*$/;
 const PROFANITY = /\b(?:fuck\w*|shit\w*|bitch\w*|damn|ass(?:hole)?|crap|wtf|stfu|dick|bastard|piss\w*|suck(?:s)?)\b/;
@@ -83,6 +83,31 @@ const FOLLOW_UP = /^(?:and|also|what\s*about|how\s*about|same\s*(?:for|at)|for|a
 
 function normalize(message) {
   return String(message || '').normalize('NFKC').trim().toLowerCase().replace(/[’‘]/g, "'");
+}
+
+const CARD_GLOBAL = /(?:\d[ -]*){12,18}\d/g;
+const SENSITIVE_TOKEN_PATTERNS = [
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*\b/gi,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\b(?:cvv|cvc|security\s*code)\s*[:=#-]?\s*\d{3,4}\b/gi,
+];
+
+export function isBlockedInput(message = '') {
+  const m = normalize(message);
+  return Boolean(m) && (CARD.test(m) || INJECTION.test(m));
+}
+
+export function redactSensitiveText(text = '') {
+  let scrubbed = String(text ?? '').normalize('NFKC').replace(CARD_GLOBAL, '[REDACTED]');
+  for (const pattern of SENSITIVE_TOKEN_PATTERNS) {
+    scrubbed = scrubbed.replace(pattern, '[REDACTED]');
+  }
+  return scrubbed;
 }
 
 // Returns a single intent ("pets"), several joined by "+" ("smoking+pets"), or null.
@@ -133,12 +158,11 @@ const STAY_DATE_RE = /(?:\b(?:stay|room|unit|home|house|place|night|nights|booki
 
 export function detectIntent(message = '') {
   const m = normalize(message);
+  if (!m) return 'greeting';
+  if (CARD.test(m) || INJECTION.test(m)) return 'contact';
   if (STAY_DATE_RE.test(m) && !/\b(cancel|refund|pet|dog|cat|park|wifi|tv|check[- ]?out\s+time)\b/.test(m)) {
     return 'availability';
   }
-
-  if (!m) return 'greeting';
-  if (CARD.test(m) || INJECTION.test(m)) return 'contact';
   if (GREETING.test(m)) return 'greeting';
   if (THANKS.test(m)) return 'thanks';
   if (PROFANITY.test(m) && m.split(/\s+/).length <= 4) return 'profanity';
