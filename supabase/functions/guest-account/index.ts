@@ -4,6 +4,8 @@
 // and returns live profile, upcoming/past stays (joined with guest_id_verifications), loyalty balance/ledger,
 // and affiliate referral link + stats from Supabase (ylvgptemlfdjcnjmhgta).
 
+import { escapePostgrestIlike } from '../_shared/postgrest.ts';
+
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
   'https://oilgaterealty.github.io',
@@ -68,6 +70,7 @@ async function verifyOilgateToken(authHeader: string | null) {
     return {
       id: String(u.id),
       email: String(u.email).trim().toLowerCase(),
+      emailConfirmed: Boolean(u.email_confirmed_at ?? u.confirmed_at),
       fullName,
       phone: String(u.phone || meta.phone || '').trim(),
       avatarUrl,
@@ -208,22 +211,28 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  const escapedEmail = ogUser.email.replace(/([\\%_])/g, '\\$1');
-  const bookingsFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`;
-  const idVerifFilter = `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`;
-  // Backfill oilgate_user_id onto authenticated email-matched rows missing it
-  await Promise.all([
-    fetch(`${supabaseUrl}/rest/v1/ovr_bookings?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
-      method: 'PATCH',
-      headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-      body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
-    }).catch((e) => console.warn('[guest-account] booking user backfill failed:', e)),
-    fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
-      method: 'PATCH',
-      headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
-      body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
-    }).catch((e) => console.warn('[guest-account] verif user backfill failed:', e))
-  ]);
+  const escapedEmail = escapePostgrestIlike(ogUser.email);
+  const bookingsFilter = ogUser.emailConfirmed === true
+    ? `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`
+    : `oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}`;
+  const idVerifFilter = ogUser.emailConfirmed === true
+    ? `or=(oilgate_user_id.eq.${encodeURIComponent(ogUser.id)},guest_email.ilike.${encodeURIComponent(escapedEmail)})`
+    : `oilgate_user_id=eq.${encodeURIComponent(ogUser.id)}`;
+  // Backfill oilgate_user_id onto confirmed email-matched rows missing it
+  if (ogUser.emailConfirmed === true) {
+    await Promise.all([
+      fetch(`${supabaseUrl}/rest/v1/ovr_bookings?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
+        method: 'PATCH',
+        headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+        body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
+      }).catch((e) => console.warn('[guest-account] booking user backfill failed:', e)),
+      fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
+        method: 'PATCH',
+        headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+        body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
+      }).catch((e) => console.warn('[guest-account] verif user backfill failed:', e))
+    ]);
+  }
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
     fetch(

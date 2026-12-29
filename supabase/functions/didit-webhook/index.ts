@@ -3,6 +3,8 @@
 // with X-Signature raw fallback + -Previous secret rotation support + 300s timestamp guard),
 // updates public.guest_id_verifications, public.guest_payment_profiles, and public.ovr_bookings.
 
+import { escapePostgrestIlike } from '../_shared/postgrest.ts';
+
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -158,7 +160,7 @@ Deno.serve(async (req: Request) => {
       }).catch(() => {});
     }
     if (guestEmail) {
-      await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?email=ilike.${encodeURIComponent(guestEmail)}`, {
+      await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?email=ilike.${encodeURIComponent(escapePostgrestIlike(guestEmail))}`, {
         method: 'PATCH', headers: dbHeaders, body: profilePatch
       }).catch(() => {});
     }
