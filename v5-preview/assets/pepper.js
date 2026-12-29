@@ -19,8 +19,234 @@ const SESSION_KEY = 'ovr-pepper-session-v5';
 const REPLY_TOKENS_KEY = 'ovr-pepper-reply-tokens-v5';
 const STAY_KEY = 'ovr-pepper-stay-v5';
 const ACTIVE_VIDEO_MS = 15000;
+export const MAX_GUESTS_PER_HOME = 6;
 
-const root = document.querySelector('[data-concierge]');
+const OVER_LIMIT_GUEST_WORDS = {
+  seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+  thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17,
+  eighteen: 18, nineteen: 19, twenty: 20,
+};
+
+const GUARD_MONTH_MAP = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
+  apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7,
+  aug: 8, august: 8, sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
+export function getAkronTodayIso(now = new Date()) {
+  const dt = now instanceof Date ? now : new Date(now);
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  if (typeof formatter.formatToParts === 'function') {
+    const parts = formatter.formatToParts(dt);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    if (year && month && day) return `${year}-${month}-${day}`;
+  }
+  return formatter.format(dt);
+}
+
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(year, month - 1, day);
+  return dt.getFullYear() === year && dt.getMonth() === month - 1 && dt.getDate() === day;
+}
+
+function toIsoYmd(year, month, day) {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function findInvalidCalendarDateInText(rawText, todayIso) {
+  const text = String(rawText || '').normalize('NFKC');
+  const refYear = Number(String(todayIso || '').slice(0, 4)) || new Date().getFullYear();
+
+  for (const match of text.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g)) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (!isValidCalendarDate(year, month, day)) {
+      return match[0];
+    }
+  }
+
+  for (const match of text.matchAll(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/g)) {
+    if (!match[3] && match[0] === '24/7') continue;
+    const month = Number(match[1]);
+    const day = Number(match[2]);
+    if (match[3]) {
+      const year = match[3].length === 2 ? 2000 + Number(match[3]) : Number(match[3]);
+      if (!isValidCalendarDate(year, month, day)) return match[0];
+    } else if (!isValidCalendarDate(refYear, month, day) && !isValidCalendarDate(refYear + 1, month, day)) {
+      return match[0];
+    }
+  }
+
+  const monPat = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
+  const monRe = new RegExp(`\\b(${monPat})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b`, 'gi');
+  for (const match of text.matchAll(monRe)) {
+    const month = GUARD_MONTH_MAP[match[1].toLowerCase()];
+    const day = Number(match[2]);
+    if (match[3]) {
+      const year = Number(match[3]);
+      if (!isValidCalendarDate(year, month, day)) return match[0];
+    } else if (!isValidCalendarDate(refYear, month, day) && !isValidCalendarDate(refYear + 1, month, day)) {
+      return match[0];
+    }
+  }
+
+  return null;
+}
+
+function hasReversedDateRangeInText(rawText) {
+  const text = String(rawText || '').normalize('NFKC');
+
+  const isoRange = text.match(/\b(\d{4})-(\d{2})-(\d{2})\s*(?:to|thru|through|-|\u2013|\u2014)\s*(\d{4})-(\d{2})-(\d{2})\b/i);
+  if (isoRange) {
+    const y1 = Number(isoRange[1]), m1 = Number(isoRange[2]), d1 = Number(isoRange[3]);
+    const y2 = Number(isoRange[4]), m2 = Number(isoRange[5]), d2 = Number(isoRange[6]);
+    if (isValidCalendarDate(y1, m1, d1) && isValidCalendarDate(y2, m2, d2)) {
+      if (toIsoYmd(y2, m2, d2) <= toIsoYmd(y1, m1, d1)) return true;
+    }
+  }
+
+  const slashRange = text.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\s*(?:to|thru|through|-|\u2013|\u2014)\s*(?:(\d{1,2})\/)?(\d{1,2})(?:\/(\d{2,4}))?\b/i);
+  if (slashRange) {
+    const m1 = Number(slashRange[1]);
+    const d1 = Number(slashRange[2]);
+    const m2 = slashRange[4] ? Number(slashRange[4]) : m1;
+    const d2 = Number(slashRange[5]);
+    if (slashRange[3] || slashRange[6]) {
+      const y1 = slashRange[3]
+        ? (slashRange[3].length === 2 ? 2000 + Number(slashRange[3]) : Number(slashRange[3]))
+        : (slashRange[6].length === 2 ? 2000 + Number(slashRange[6]) : Number(slashRange[6]));
+      const y2 = slashRange[6]
+        ? (slashRange[6].length === 2 ? 2000 + Number(slashRange[6]) : Number(slashRange[6]))
+        : y1;
+      if (isValidCalendarDate(y1, m1, d1) && isValidCalendarDate(y2, m2, d2)) {
+        if (toIsoYmd(y2, m2, d2) <= toIsoYmd(y1, m1, d1)) return true;
+      }
+    } else if (m2 === m1 && d2 <= d1) {
+      return true;
+    }
+  }
+
+  const monPat = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
+  const monRangeRe = new RegExp(`\\b(${monPat})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*(?:to|thru|through|-|\\u2013|\\u2014)\\s*(?:(${monPat})\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'i');
+  const monRange = text.match(monRangeRe);
+  if (monRange) {
+    const m1 = GUARD_MONTH_MAP[monRange[1].toLowerCase()];
+    const d1 = Number(monRange[2]);
+    const m2 = monRange[3] ? GUARD_MONTH_MAP[monRange[3].toLowerCase()] : m1;
+    const d2 = Number(monRange[4]);
+    if (m2 === m1 && d2 <= d1) return true;
+  }
+
+  return false;
+}
+
+function detectRequestedGuestsOverLimit(rawText, stay = null) {
+  if (stay && typeof stay === 'object') {
+    if (stay.guestLimitExceeded === true) return stay.guests || MAX_GUESTS_PER_HOME + 1;
+    if (typeof stay.guests === 'number' && Number.isFinite(stay.guests) && stay.guests > MAX_GUESTS_PER_HOME) {
+      return stay.guests;
+    }
+  }
+
+  const text = String(rawText || '').normalize('NFKC').toLowerCase();
+  const wordAlternation = Object.keys(OVER_LIMIT_GUEST_WORDS).join('|');
+  const directRe = new RegExp(`\\b(\\d{1,3}|${wordAlternation})\\s+(?:guests?|people|adults?|persons?)\\b`, 'i');
+  const directMatch = text.match(directRe);
+  if (directMatch) {
+    const rawVal = directMatch[1].toLowerCase();
+    const n = Object.prototype.hasOwnProperty.call(OVER_LIMIT_GUEST_WORDS, rawVal)
+      ? OVER_LIMIT_GUEST_WORDS[rawVal]
+      : Number(rawVal);
+    if (Number.isInteger(n) && n > MAX_GUESTS_PER_HOME) return n;
+  }
+
+  const groupRe = new RegExp(
+    `\\b(?:for|party\\s+of|family\\s+of|group\\s+of)\\s+(\\d{1,3}|${wordAlternation})\\b(?!\\s*(?:[-/:]|am\\b|pm\\b|nights?|days?|weeks?|months?|bedroom(?:s)?|beds?|baths?|cars?|vehicles?|dollars?|usd\\b))`,
+    'i'
+  );
+  const groupMatch = text.match(groupRe);
+  if (groupMatch) {
+    const rawVal = groupMatch[1].toLowerCase();
+    const n = Object.prototype.hasOwnProperty.call(OVER_LIMIT_GUEST_WORDS, rawVal)
+      ? OVER_LIMIT_GUEST_WORDS[rawVal]
+      : Number(rawVal);
+    if (Number.isInteger(n) && n > MAX_GUESTS_PER_HOME) return n;
+  }
+
+  return null;
+}
+
+export function normalizeStayState(stay, fallbackUnitId = null) {
+  if (!stay || typeof stay !== 'object') return stay;
+  const next = { ...stay };
+  if (typeof next.guests === 'number' && Number.isFinite(next.guests) && next.guests > MAX_GUESTS_PER_HOME) {
+    next.guestLimitExceeded = true;
+  }
+  if (!next.unitId && fallbackUnitId && UNIT_CATALOG?.[fallbackUnitId]) {
+    next.unitId = fallbackUnitId;
+    next.unitSlug = UNIT_CATALOG[fallbackUnitId].slug;
+  } else if (next.unitId && !next.unitSlug && UNIT_CATALOG?.[next.unitId]) {
+    next.unitSlug = UNIT_CATALOG[next.unitId].slug;
+  }
+  return next;
+}
+
+export function validateStayGuardrails(rawText = '', stay = null, now = new Date()) {
+  const todayIso = getAkronTodayIso(now);
+
+  const invalidDateToken = findInvalidCalendarDateInText(rawText, todayIso);
+  if (invalidDateToken) {
+    return {
+      ok: false,
+      reason: 'invalid_date',
+      text: `${invalidDateToken} isn't a valid calendar date. Please enter valid future check-in and check-out dates so I can set up your Reserve link.`,
+      cta: null,
+    };
+  }
+
+  if (hasReversedDateRangeInText(rawText) || (stay?.checkin && stay?.checkout && stay.checkout <= stay.checkin)) {
+    return {
+      ok: false,
+      reason: 'reversed_dates',
+      text: 'Your check-out date must be after your check-in date. Please enter valid future dates with check-out after check-in so I can set up your Reserve link.',
+      cta: null,
+    };
+  }
+
+  if (stay?.checkin && /^\d{4}-\d{2}-\d{2}$/.test(stay.checkin) && stay.checkin < todayIso) {
+    return {
+      ok: false,
+      reason: 'past_date',
+      text: 'That check-in date is in the past (Akron local time). Please pick today or a future check-in date with check-out after check-in so I can set up your Reserve link.',
+      cta: null,
+    };
+  }
+
+  const overGuests = detectRequestedGuestsOverLimit(rawText, stay);
+  if (overGuests !== null) {
+    return {
+      ok: false,
+      reason: 'guest_limit',
+      text: `Each Oilgate home accommodates up to ${MAX_GUESTS_PER_HOME} guests. Please adjust your party to ${MAX_GUESTS_PER_HOME} or fewer guests, or email oilgaterealty@gmail.com if your group needs more than one home.`,
+      cta: null,
+    };
+  }
+
+  return { ok: true, reason: null, text: null, cta: null };
+}
+
+const root = typeof document !== 'undefined' ? document.querySelector('[data-concierge]') : null;
 if (root) {
   try {
     const knowledgeResp = await fetch(new URL('./pepper-knowledge.json?v=20261226price1', import.meta.url));
@@ -334,20 +560,6 @@ if (root) {
       savePendingStay(pendingStay);
     }
     const normalizeStayCopy = (text) => String(text || '').replace(/\(up to [57] guests\)/gi, '(up to 6 guests)');
-    const normalizeStayState = (stay, fallbackUnitId = null) => {
-      if (!stay || typeof stay !== 'object') return stay;
-      const next = { ...stay };
-      if (typeof next.guests === 'number' && Number.isFinite(next.guests) && next.guests > 6) {
-        next.guests = 6;
-      }
-      if (!next.unitId && fallbackUnitId && UNIT_CATALOG?.[fallbackUnitId]) {
-        next.unitId = fallbackUnitId;
-        next.unitSlug = UNIT_CATALOG[fallbackUnitId].slug;
-      } else if (next.unitId && !next.unitSlug && UNIT_CATALOG?.[next.unitId]) {
-        next.unitSlug = UNIT_CATALOG[next.unitId].slug;
-      }
-      return next;
-    };
 
     // Video state switcher (idle / thinking / talking / stuck)
     let revertTimer = null;
@@ -599,10 +811,35 @@ if (root) {
       }
 
       // Smart multi-turn stay/date/duration booking engine (deterministic, instant, with one-click Reserve CTA)
+      const now = new Date();
       const staySeed = seedPendingStayWithProperty(pendingStay, currentPropertyId);
-      const stayResult = parseStayIntent(text, staySeed, new Date());
-      if (stayResult.matched) {
-        pendingStay = normalizeStayState(seedPendingStayWithProperty(stayResult.stay, stayResult.stay?.unitId || currentPropertyId));
+      const stayResult = parseStayIntent(text, staySeed, now);
+      const rawDateGuard = !stayResult.matched
+        ? validateStayGuardrails(text, null, now)
+        : null;
+      if (stayResult.matched || (rawDateGuard && !rawDateGuard.ok && (rawDateGuard.reason === 'invalid_date' || rawDateGuard.reason === 'reversed_dates'))) {
+        const candidateStay = stayResult.matched
+          ? normalizeStayState(seedPendingStayWithProperty(stayResult.stay, stayResult.stay?.unitId || currentPropertyId))
+          : null;
+        const guardrail = stayResult.matched
+          ? validateStayGuardrails(text, candidateStay, now)
+          : rawDateGuard;
+        if (!guardrail.ok) {
+          await new Promise(r => setTimeout(r, reducedMotion ? 20 : 180));
+          const safe = safeReply(guardrail.text, []);
+          history.push({
+            role: 'assistant',
+            text: safe,
+            intent: 'availability',
+            cta: null,
+          });
+          saveHistory(history);
+          renderThread();
+          setAvatarState('talking');
+          revertTimer = setTimeout(() => setAvatarState('idle'), ACTIVE_VIDEO_MS);
+          return;
+        }
+        pendingStay = candidateStay;
         savePendingStay(pendingStay);
         if (pendingStay?.unitId && knowledge.properties?.[pendingStay.unitId]) {
           currentPropertyId = pendingStay.unitId;

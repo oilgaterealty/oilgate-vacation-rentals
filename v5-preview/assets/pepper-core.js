@@ -1,7 +1,7 @@
 // Pepper Concierge v6: deterministic, data-grounded answers.
 // Every reply comes from pepper-knowledge.json, which is checked against
 // data/properties.json (Lodgify) by tests/pepper.test.mjs. No model is called.
-import { UNIT_CATALOG } from './pepper-booking.js?v=20261215fix7';
+import { UNIT_CATALOG } from './pepper-booking.js?v=20261226price1';
 
 export const TOPICS = [
   'smoking', 'cannabis', 'parties', 'visitors', 'quiet', 'pets', 'age', 'children', 'occupancy',

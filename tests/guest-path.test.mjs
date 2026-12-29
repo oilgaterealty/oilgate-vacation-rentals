@@ -2428,14 +2428,32 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
       assert.ok(parkgateReply.text.includes('Parkgate (up to 6 guests)'), `Parkgate reply must state 6-guest max, got: ${parkgateReply.text}`);
       assert.equal(/\(up to [57] guests\)/i.test(parkgateReply.text), false, 'Reply must not contain 5-guest or 7-guest limits');
 
-      // 6. Ask Pepper for 7 guests at Oakdale Unit 2 -> caps guests at 6 and normalizes copy
+      // 6. Ask Pepper for 7 guests at Oakdale Unit 2 -> explains 6-guest limit with no silently clamped CTA; then 6 guests routes to Unit 2
+      const countBeforeSeven = await page.evaluate(`document.querySelectorAll('.pepper-msg--assistant').length`);
       await page.evaluate(`(() => {
         const input = document.querySelector('#pepper-message');
         input.value = 'Book next weekend for 7 guests at Oakdale Unit 2';
         document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-msg--assistant').length > ${countBeforeSeven}`, {
+        description: 'Pepper 6-guest limit notice for 7 guests at Oakdale Unit 2',
+      });
+      const sevenReply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        const last = msgs[msgs.length - 1];
+        const cta = last?.querySelector('.pepper-reserve-cta');
+        return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
+      })()`);
+      assert.equal(sevenReply.href, '', `7-guest request must not emit a silently clamped Reserve CTA, got: ${sevenReply.href}`);
+      assert.match(sevenReply.text, /up to 6 guests/i, `7-guest reply must explain 6-guest limit, got: ${sevenReply.text}`);
+
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'Book next weekend for 6 guests at Oakdale Unit 2';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
       await page.waitForCondition(`document.querySelectorAll('.pepper-reserve-cta').length >= 2`, {
-        description: 'Pepper stay reply CTA for Unit 2 guest cap',
+        description: 'Pepper stay reply CTA for Unit 2 with 6 guests',
       });
       const u2Reply = await page.evaluate(`(() => {
         const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
@@ -2444,8 +2462,8 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
         return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
       })()`);
       assert.ok(u2Reply.href.includes('unit=unit-2-at-oilgate-at-oakdale'), `Unit 2 CTA must target unit-2, got: ${u2Reply.href}`);
-      assert.ok(u2Reply.href.includes('guests=6'), `Unit 2 CTA must cap guests at 6, got: ${u2Reply.href}`);
-      assert.ok(u2Reply.text.includes('Oakdale Unit 2 (up to 6 guests)'), `Unit 2 reply must normalize to 6 guests, got: ${u2Reply.text}`);
+      assert.ok(u2Reply.href.includes('guests=6'), `Unit 2 CTA must include guests=6, got: ${u2Reply.href}`);
+      assert.ok(u2Reply.text.includes('Oakdale Unit 2 (up to 6 guests)'), `Unit 2 reply must state 6-guest max, got: ${u2Reply.text}`);
 
       // 7. Ask Pepper about security deposits -> returns tiered refundable schedule without SAFE fallback
       const countBeforeDeposit = await page.evaluate(`document.querySelectorAll('.pepper-msg--assistant').length`);
@@ -4042,3 +4060,122 @@ describe('Pepper December 2026 facts and safeReply deposit refund guard', () => 
   });
 });
 
+describe('Pepper stay guardrails and module import alignment', () => {
+  const PEPPER_CORE_SRC = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-core.js'), 'utf8');
+  const PEPPER_JS_SRC = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+
+  test('1. pepper-core.js uses one aligned pepper-booking.js query string on both import and re-export', () => {
+    const matches = [...PEPPER_CORE_SRC.matchAll(/['"](\.\/pepper-booking\.js[^'"]*)['"]/g)].map((m) => m[1]);
+    assert.equal(matches.length, 2, `Expected 2 pepper-booking.js specifiers in pepper-core.js, found ${matches.length}`);
+    assert.equal(matches[0], './pepper-booking.js?v=20261226price1', 'Top import in pepper-core.js must use ?v=20261226price1');
+    assert.equal(matches[1], './pepper-booking.js?v=20261226price1', 'Bottom re-export in pepper-core.js must use ?v=20261226price1');
+    assert.equal(new Set(matches).size, 1, 'All pepper-booking.js specifiers in pepper-core.js must be identical');
+  });
+
+  test('2. Pepper stay guardrails reject past dates (Akron local time), impossible dates, reversed ranges, and 7+ guests', async () => {
+    const pepperMod = await import('../v5-preview/assets/pepper.js');
+    const core = await import('../v5-preview/assets/pepper-core.js');
+
+    assert.equal(typeof pepperMod.getAkronTodayIso, 'function', 'pepper.js must export getAkronTodayIso');
+    assert.equal(typeof pepperMod.validateStayGuardrails, 'function', 'pepper.js must export validateStayGuardrails');
+    assert.equal(typeof pepperMod.normalizeStayState, 'function', 'pepper.js must export normalizeStayState');
+
+    // Akron local time check: 2026-12-26 20:30 EST is 2026-12-27 01:30 UTC
+    const akronEvening = new Date('2026-12-26T20:30:00-05:00');
+    assert.equal(pepperMod.getAkronTodayIso(akronEvening), '2026-12-26');
+
+    const refNow = new Date('2026-12-28T15:00:00Z'); // 2026-12-28 10:00 EST in Akron
+
+    // Past date: Book 2020-01-01 to 2020-01-04 at Unit 1
+    const pastMsg = 'Book 2020-01-01 to 2020-01-04 at Unit 1';
+    const pastParsed = core.parseStayIntent(pastMsg, null, refNow);
+    const pastCheck = pepperMod.validateStayGuardrails(pastMsg, pastParsed.stay, refNow);
+    assert.equal(pastCheck.ok, false, 'Past date stay must be rejected');
+    assert.equal(pastCheck.reason, 'past_date');
+    assert.equal(pastCheck.cta, null, 'Past date rejection must not emit a Reserve CTA');
+    assert.match(pastCheck.text, /past|future/i);
+    assert.equal(core.safeReply(pastCheck.text, []), pastCheck.text, 'Past date reply must pass safeReply');
+
+    // Impossible calendar date: Book 2027-02-31 to 2027-03-02 at Unit 1
+    const impossibleMsg = 'Book 2027-02-31 to 2027-03-02 at Unit 1';
+    const impossibleParsed = core.parseStayIntent(impossibleMsg, null, refNow);
+    const impossibleCheck = pepperMod.validateStayGuardrails(impossibleMsg, impossibleParsed.stay, refNow);
+    assert.equal(impossibleCheck.ok, false, 'Impossible date 2027-02-31 must be rejected');
+    assert.equal(impossibleCheck.reason, 'invalid_date');
+    assert.equal(impossibleCheck.cta, null, 'Impossible date rejection must not emit a Reserve CTA');
+    assert.match(impossibleCheck.text, /valid|calendar/i);
+    assert.equal(core.safeReply(impossibleCheck.text, []), impossibleCheck.text, 'Impossible date reply must pass safeReply');
+
+    // Impossible slash date: Book 2/31/2027 to 3/2/2027 at Unit 1
+    const slashBadMsg = 'Book 2/31/2027 to 3/2/2027 at Unit 1';
+    const slashBadParsed = core.parseStayIntent(slashBadMsg, null, refNow);
+    const slashBadCheck = pepperMod.validateStayGuardrails(slashBadMsg, slashBadParsed.stay, refNow);
+    assert.equal(slashBadCheck.ok, false, 'Impossible slash date 2/31/2027 must be rejected');
+    assert.equal(slashBadCheck.reason, 'invalid_date');
+    assert.equal(slashBadCheck.cta, null);
+
+    // Reversed explicit date range: Book 2027-05-10 to 2027-05-08 at Unit 1
+    const reversedMsg = 'Book 2027-05-10 to 2027-05-08 at Unit 1';
+    const reversedParsed = core.parseStayIntent(reversedMsg, null, refNow);
+    const reversedCheck = pepperMod.validateStayGuardrails(reversedMsg, reversedParsed.stay, refNow);
+    assert.equal(reversedCheck.ok, false, 'Reversed date range must be rejected');
+    assert.equal(reversedCheck.reason, 'reversed_dates');
+    assert.equal(reversedCheck.cta, null, 'Reversed date rejection must not emit a Reserve CTA');
+    assert.match(reversedCheck.text, /check-out.*after.*check-in|after check-in/i);
+    assert.equal(core.safeReply(reversedCheck.text, []), reversedCheck.text, 'Reversed date reply must pass safeReply');
+
+    // 7+ guests: Book May 10 to May 13 for 7 guests at Unit 1
+    const sevenMsg = 'Book May 10 to May 13 for 7 guests at Unit 1';
+    const sevenParsed = core.parseStayIntent(sevenMsg, null, refNow);
+    const sevenCheck = pepperMod.validateStayGuardrails(sevenMsg, sevenParsed.stay, refNow);
+    assert.equal(sevenCheck.ok, false, '7 guests request must be rejected with explicit notice');
+    assert.equal(sevenCheck.reason, 'guest_limit');
+    assert.equal(sevenCheck.cta, null, '7 guests rejection must not emit a silently altered Reserve CTA');
+    assert.match(sevenCheck.text, /up to 6 guests/i);
+    assert.equal(core.safeReply(sevenCheck.text, []), sevenCheck.text, 'Guest limit reply must pass safeReply');
+
+    // Higher guest counts and word numbers (e.g. 15 guests, eight people)
+    for (const overMsg of [
+      'Book May 10 to May 13 for 15 guests at Unit 1',
+      'Book May 10 to May 13 for eight guests at Unit 1',
+      'Book May 10 to May 13 for party of 9 at Parkgate',
+    ]) {
+      const parsed = core.parseStayIntent(overMsg, null, refNow);
+      const check = pepperMod.validateStayGuardrails(overMsg, parsed.stay, refNow);
+      assert.equal(check.ok, false, `Expected guest limit rejection for: ${overMsg}`);
+      assert.equal(check.reason, 'guest_limit');
+      assert.equal(check.cta, null);
+    }
+
+    // normalizeStayState must NOT silently clamp guests > 6 to 6
+    const normalizedOver = pepperMod.normalizeStayState({ checkin: '2027-05-10', checkout: '2027-05-13', guests: 7, unitId: '603326' });
+    assert.notEqual(normalizedOver.guests, 6, 'normalizeStayState must not silently clamp 7 guests down to 6');
+    assert.equal(normalizedOver.guestLimitExceeded, true, 'normalizeStayState must flag guestLimitExceeded for > 6 guests');
+
+    // Valid future stay for 1-6 guests still passes and builds expected Reserve CTA
+    const validMsg = 'Book May 10 to May 13 for 4 guests at Unit 1';
+    const validParsed = core.parseStayIntent(validMsg, null, refNow);
+    assert.equal(validParsed.matched, true);
+    const validCheck = pepperMod.validateStayGuardrails(validMsg, validParsed.stay, refNow);
+    assert.equal(validCheck.ok, true, 'Valid future stay for 4 guests must pass guardrails');
+    const validReply = core.buildStayReply(pepperMod.normalizeStayState(validParsed.stay), null, { basePath: '/' });
+    assert.ok(validReply.cta?.href?.includes('guests=4'), 'Valid stay must still emit Reserve CTA with guests=4');
+    assert.match(validReply.text, /exact price shows at Reserve/i);
+    assert.match(validReply.text, /no cleaning fees, ever/i);
+
+    // Ensure pepper.js invokes validateStayGuardrails before saving pendingStay or calling buildStayReply
+    assert.match(PEPPER_JS_SRC, /validateStayGuardrails\(/, 'pepper.js must call validateStayGuardrails in stay handler');
+  });
+
+  test('3. Changed files for Pepper stay guardrails remain strictly within editable path-guard boundaries', async () => {
+    const { evaluateChangedFiles } = await import('../.github/scripts/stitch-loop-path-guard.mjs');
+    const changed = [
+      'v5-preview/assets/pepper.js',
+      'v5-preview/assets/pepper-core.js',
+      'tests/guest-path.test.mjs',
+    ].map((filename) => ({ filename }));
+    const res = evaluateChangedFiles(changed);
+    assert.equal(res.blocked, false, `Expected editable files only, got blocked: ${JSON.stringify(res.matches)}`);
+    assert.equal(res.matches.length, 0);
+  });
+});
