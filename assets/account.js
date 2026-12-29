@@ -139,6 +139,32 @@ function fmtDate(iso) {
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 }
+function safeHexColor(raw, fallback = '#012342') {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+function safeHttpsUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+function safeDiditUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.origin === 'https://verification.didit.me' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
 function initialsOf(name, email) {
   const clean = String(name || '').replace(/[^\p{L}\s]/gu, '').trim();
   const parts = clean.split(/\s+/).filter(Boolean);
@@ -232,8 +258,9 @@ function renderDashboard(root, data) {
   const previewBanner = document.querySelector('[data-acct-preview-pill]');
   if (previewBanner) previewBanner.hidden = !isPreview;
 
-  const avatarHtml = p.avatar_url
-    ? `<img src="${esc(p.avatar_url)}" alt="">`
+  const safeAvatarUrl = safeHttpsUrl(p.avatar_url);
+  const avatarHtml = safeAvatarUrl
+    ? `<img src="${esc(safeAvatarUrl)}" alt="">`
     : `<span>${esc(initialsOf(p.name, p.email))}</span>`;
   const idControlHtml = p.id_verified
     ? '<span class="acct-badge acct-badge--verified" data-acct-id-verified>Photo ID Verified &#10003;</span>'
@@ -278,7 +305,7 @@ function renderDashboard(root, data) {
       <section class="acct-card" aria-label="Account header">
         <div class="acct-profile-row">
           <div class="acct-profile-id">
-            <div class="acct-avatar" style="background:${esc(p.avatar_color || '#012342')}">${avatarHtml}</div>
+            <div class="acct-avatar" style="background:${esc(safeHexColor(p.avatar_color, '#012342'))}">${avatarHtml}</div>
             <div>
               <h2 class="acct-name">${esc(p.name || 'Oilgate Guest')}</h2>
               <p class="acct-email">${esc(p.email || '')}${p.phone ? ' &middot; ' + esc(p.phone) : ''}</p>
@@ -395,7 +422,9 @@ function renderDashboard(root, data) {
       });
       const out = await res.json().catch(() => ({}));
       if (out.already_verified) { await loadAndRender(root); return; }
-      if (out.didit_url) { window.location.href = out.didit_url; return; }
+      const safeDidit = safeDiditUrl(out.didit_url);
+      if (safeDidit) { window.location.href = safeDidit; return; }
+      if (out.didit_url) { throw new Error('Invalid verification link received.'); }
       throw new Error(out.error || 'Unable to start verification right now.');
     } catch (err) {
       if (diditMsg) { diditMsg.hidden = false; diditMsg.textContent = err?.message || 'Unable to start Photo ID verification right now.'; }
@@ -419,7 +448,8 @@ async function loadAndRender(root) {
     const data = await res.json();
     renderDashboard(root, data);
   } catch (err) {
-    root.innerHTML = `<section class="acct-gate"><h2>Couldn&#39;t load your account</h2><p>${esc(err?.message || 'Please refresh to try again.')}</p><div class="acct-gate-actions"><button type="button" class="acct-btn acct-btn--primary" onclick="window.location.reload()">Try Again</button></div></section>`;
+    root.innerHTML = `<section class="acct-gate"><h2>Couldn&#39;t load your account</h2><p>${esc(err?.message || 'Please refresh to try again.')}</p><div class="acct-gate-actions"><button type="button" class="acct-btn acct-btn--primary" data-acct-reload>Try Again</button></div></section>`;
+    root.querySelector('[data-acct-reload]')?.addEventListener('click', () => window.location.reload());
   }
 }
 

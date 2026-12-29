@@ -33,6 +33,23 @@ function esc(v) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function safeHexColor(raw, fallback = '#012342') {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+
+function safeHttpsUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function initialsOf(name, email) {
   const clean = String(name || '').replace(/[^\p{L}\s]/gu, '').trim();
   const parts = clean.split(/\s+/).filter(Boolean);
@@ -159,7 +176,8 @@ function renderAvatarInner() {
   const u = state.session?.user;
   const name = p?.fullName || u?.user_metadata?.full_name || u?.user_metadata?.name || '';
   const email = p?.email || u?.email || '';
-  return p?.avatarUrl ? `<img src="${esc(p.avatarUrl)}" alt="">` : `<span>${esc(initialsOf(name, email))}</span>`;
+  const avatarUrl = safeHttpsUrl(p?.avatarUrl);
+  return avatarUrl ? `<img src="${esc(avatarUrl)}" alt="">` : `<span>${esc(initialsOf(name, email))}</span>`;
 }
 
 function mountAccountUi() {
@@ -203,9 +221,10 @@ function mountAccountUi() {
   const renderButton = () => {
     const signedIn = Boolean(state.session?.access_token);
     const p = state.profile;
+    const avatarUrl = safeHttpsUrl(p?.avatarUrl);
     btn.innerHTML = renderAvatarInner();
     if (signedIn) {
-      btn.style.background = p?.avatarUrl ? '#ffffff' : (p?.avatarColor || '#0f2537');
+      btn.style.background = avatarUrl ? '#ffffff' : safeHexColor(p?.avatarColor, '#012342');
       btn.style.color = '#ffffff';
       btn.setAttribute('aria-label', `Oilgate ID: ${p?.fullName || p?.email || 'Account'}`);
       btn.title = p?.fullName || p?.email || 'Oilgate ID';
@@ -221,9 +240,10 @@ function mountAccountUi() {
     const p = state.profile || {};
     const displayName = p.fullName || 'Oilgate Member';
     const email = p.email || state.session?.user?.email || '';
-    const bg = p.avatarColor || '#0f2537';
-    const avatarLg = p.avatarUrl
-      ? `<span class="og-acct-avatar-lg"><img src="${esc(p.avatarUrl)}" alt=""></span>`
+    const bg = safeHexColor(p.avatarColor, '#012342');
+    const avatarUrl = safeHttpsUrl(p.avatarUrl);
+    const avatarLg = avatarUrl
+      ? `<span class="og-acct-avatar-lg"><img src="${esc(avatarUrl)}" alt=""></span>`
       : `<span class="og-acct-avatar-lg" style="background:${esc(bg)}">${esc(initialsOf(displayName, email))}</span>`;
     menu.innerHTML = `
       <div class="og-acct-menu-head">
