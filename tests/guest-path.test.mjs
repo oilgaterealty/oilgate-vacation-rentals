@@ -4179,3 +4179,89 @@ describe('Pepper stay guardrails and module import alignment', () => {
     assert.equal(res.matches.length, 0);
   });
 });
+
+describe('Editable pages & Pepper drawer visual cleanup (no eyebrows, no top border strips, no Pepper subtext)', () => {
+  const PROPERTY_PAGES = [
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+  ];
+  const EDITABLE_HTML_PAGES = [...PROPERTY_PAGES, '404.html'];
+
+  test('1. Editable HTML pages contain zero <p class="label"> eyebrows and zero inline border-top strips on .glass-card', () => {
+    const labelEyebrowRe = /<p\b[^>]*\bclass="(?:[^"]*\s)?label(?:\s[^"]*)?"[^>]*>/i;
+    for (const rel of EDITABLE_HTML_PAGES) {
+      const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      assert.equal(
+        labelEyebrowRe.test(html),
+        false,
+        `${rel} must not contain any <p class="label"> eyebrow elements`
+      );
+    }
+
+    for (const rel of PROPERTY_PAGES) {
+      const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      const glassCardTags = html.match(/<div\b[^>]*\bclass="[^"]*\bglass-card\b[^"]*"[^>]*>/gi) || [];
+      assert.ok(glassCardTags.length >= 3, `${rel} must still render .glass-card containers`);
+      for (const tag of glassCardTags) {
+        assert.equal(
+          /\bborder-top\s*:/i.test(tag),
+          false,
+          `${rel} .glass-card must not declare inline border-top: ${tag}`
+        );
+      }
+      const paddedCards = glassCardTags.filter((tag) => /style="padding:clamp\(22px,3\.2vw,38px\)"/i.test(tag));
+      assert.equal(
+        paddedCards.length,
+        3,
+        `${rel} must preserve padding:clamp(22px,3.2vw,38px) on all 3 .glass-card sections (amenities, house rules, policies)`
+      );
+    }
+  });
+
+  test('2. Pepper drawer removes .pepper-head-sub markup and CSS while v5.css keeps .label and .glass-card rules intact', () => {
+    const pepperJs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+    const pepperCss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+    const v5Css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
+
+    assert.equal(
+      pepperJs.includes('pepper-head-sub'),
+      false,
+      'v5-preview/assets/pepper.js must not render .pepper-head-sub subtext'
+    );
+    assert.ok(
+      pepperJs.includes('<h2 class="pepper-head-title">Pepper · Akron Concierge</h2>'),
+      'v5-preview/assets/pepper.js must preserve the Pepper · Akron Concierge header title'
+    );
+    assert.equal(
+      pepperCss.includes('.pepper-head-sub'),
+      false,
+      'v5-preview/assets/pepper.css must not keep unused .pepper-head-sub rules'
+    );
+    assert.match(
+      v5Css,
+      /\.wave-band\s+\.label,\s*\.squared-frame\s+\.label\s*\{[^}]*color:\s*#7a4900/,
+      'v5-preview/assets/v5.css must keep .label rules intact for protected pages'
+    );
+    assert.match(
+      v5Css,
+      /\.glass-card\s*\{[^}]*border:\s*1px solid var\(--glass-border\)/,
+      'v5-preview/assets/v5.css must keep full 1px border on .glass-card'
+    );
+  });
+
+  test('3. All visual cleanup target files remain strictly within editable path-guard boundaries', async () => {
+    const { evaluateChangedFiles } = await import('../.github/scripts/stitch-loop-path-guard.mjs');
+    const changed = [
+      ...EDITABLE_HTML_PAGES,
+      'v5-preview/assets/pepper.js',
+      'v5-preview/assets/pepper.css',
+      'tests/guest-path.test.mjs',
+      'tests/regression-guards.test.mjs',
+    ].map((filename) => ({ filename }));
+    const res = evaluateChangedFiles(changed);
+    assert.equal(res.blocked, false, `Expected editable files only, got blocked: ${JSON.stringify(res.matches)}`);
+    assert.equal(res.matches.length, 0);
+  });
+});
+

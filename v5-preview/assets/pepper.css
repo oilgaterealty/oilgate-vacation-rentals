@@ -120,13 +120,6 @@
   line-height: 1.05;
   color: #FEA802;
 }
-.pepper-head-sub {
-  display: block;
-  margin-top: 3px;
-  font-size: 14px;
-  letter-spacing: 0.02em;
-  color: rgba(226, 236, 248, 0.82);
-}
 .pepper-head-actions {
   display: flex;
   align-items: center;
@@ -481,7 +474,6 @@
   .pepper-head { padding: 10px 12px 10px 16px; gap: 8px; }
   .pepper-head > div:first-child { min-width: 0; }
   .pepper-head-title { font-size: 23px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pepper-head-sub { font-size: 12px; margin-top: 1px; }
   .pepper-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .pepper-stage {
     flex-direction: column;
