@@ -238,10 +238,27 @@ test('Stripe return: a failed payment comes back to the same checkout; an unknow
   for (const retrievePaymentIntent of [
     async () => { throw new Error('offline'); },
     async () => ({ error: { type: 'api_error' } }),
-    async () => ({ paymentIntent: { id: 'pi_1', status: 'processing' } })
+    ...['processing', 'requires_capture', 'requires_action', 'requires_confirmation', 'something_new', undefined]
+      .map((status) => async () => ({ paymentIntent: { id: 'pi_1', status } }))
   ]) {
     await open(async (page) => { assertHeld(page); }, { search: `${STAY}&${SECRET}`, stripe: { retrievePaymentIntent } });
   }
+});
+
+test('Stripe return: a cancelled payment lets the guest sign in for the same checkout', async () => {
+  await open(async (page) => { assert.deepEqual(page.leave(), { to: SAME_STAY }); },
+    { search: `${STAY}&${SECRET}`, stripe: { retrievePaymentIntent: async () => ({ paymentIntent: { id: 'pi_1', status: 'canceled' } }) } });
+});
+
+test('a detail the guest cleared does not come back from the old address', async () => {
+  await open(async (page) => {
+    page.el('#up-referral-code').value = '';
+    await page.el('#up-referral-code').dispatchEvent('input');
+    page.el('#up-arrival').value = '';
+    await page.el('#up-arrival').dispatchEvent('change');
+    const back = new URL(page.leave().to, 'https://x.example').searchParams;
+    assert.deepEqual([back.get('ref'), back.get('checkin'), back.get('token')], [null, null, null]);
+  }, { search: `${STAY}&ref=OG-OLD&token=t` });
 });
 
 test('photo ID return: held while it is checked, then back to that same booking with its own link', async () => {

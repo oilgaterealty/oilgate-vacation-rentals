@@ -2973,7 +2973,8 @@ export async function mountUniversalCheckout({
             hideReturnControls();
             stopForStripeReturn = true;
           } else {
-            signInHolds.release('return');
+            // Only a payment that surely failed lets the guest leave; any other answer keeps the hold.
+            if (['requires_payment_method', 'canceled'].includes(paymentIntent.status)) signInHolds.release('return');
             if (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.pointsRedeemed > 0) {
               stashPreviousPaymentIntent(paymentIntent.id);
             }
