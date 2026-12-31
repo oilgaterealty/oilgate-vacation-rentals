@@ -441,7 +441,10 @@ function initAccountPage() {
   let loadedForSignedIn = null;
   const sync = () => {
     const account = window.OilgateAccount?.getState?.();
-    if (account?.ownerHome) { leaveToBackEnd(root, account.ownerHome); return; }
+    if (account?.owner) {
+      if (account.ownerChecked) leaveToBackEnd(root, account.ownerHome);
+      return;
+    }
     const isSignedIn = Boolean(account?.signedIn);
     if (loadedForSignedIn === isSignedIn) return;
     loadedForSignedIn = isSignedIn;

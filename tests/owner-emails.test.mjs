@@ -88,7 +88,7 @@ test('guest-profile: an owner cannot edit or delete through the guest account ei
 });
 
 // Runs og-account.js against a stand-in page.
-async function openPage({ stored = null, hash = '', reply }) {
+async function openPage({ stored = null, hash = '', path = '/', reply, during }) {
   const store = new Map(stored ? [['ogid:ovr:session:v1', JSON.stringify(stored)]] : []);
   const went = [];
   const element = () => {
@@ -110,7 +110,7 @@ async function openPage({ stored = null, hash = '', reply }) {
   const saved = Object.fromEntries(['window', 'document', 'localStorage', 'history', 'fetch'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const set = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
   const win = {
-    location: { hash, pathname: '/', search: '', href: 'https://site.example/', assign: (u) => went.push(u) },
+    location: { hash, pathname: path, search: '', href: 'https://site.example/', assign: (u) => went.push(u) },
     dispatchEvent() {}
   };
   set('window', win);
@@ -122,16 +122,17 @@ async function openPage({ stored = null, hash = '', reply }) {
     querySelector: () => header,
     createElement: () => { const e = element(); made.push(e); return e; }
   });
-  set('fetch', async () => reply());
+  set('fetch', async (url, init) => reply(String(url), init));
   try {
     // Run as text: the file has no exports, so Node would run an import of it only once.
     new Function(fs.readFileSync(new URL('v5-preview/assets/og-account.js', ROOT), 'utf8'))();
+    const extra = during ? await during(win.OilgateAccount, store) : null;
     await new Promise((r) => setTimeout(r, 20));
     const [wrap] = made;
     wrap.querySelector('[data-og-acct-menu]').hidden = true;
     wrap.querySelector('[data-og-acct-btn]').handlers.click();
     return {
-      went, account: win.OilgateAccount, token: await win.OilgateAccount.getToken(),
+      went, extra, account: win.OilgateAccount, token: await win.OilgateAccount.getToken(),
       menu: wrap.querySelector('[data-og-acct-menu]').innerHTML,
       kept: JSON.parse(store.get('ogid:ovr:session:v1') || 'null')
     };
@@ -172,7 +173,69 @@ test('site: a fresh guest sign-in stays on the page with the guest account', asy
 test('site: the server has the last word, so an old owner mark is dropped for a guest', async () => {
   const page = await openPage({ stored: { ...session, owner: { home: BACK_END } }, reply: guestReply });
   assert.equal(page.account.getState().signedIn, true);
-  assert.equal(page.kept.owner, undefined);
+  assert.equal(page.kept.owner, null);
+});
+
+const later = (ms, make) => new Promise((r) => setTimeout(() => r(make()), ms));
+const isProfile = (url) => url.endsWith('/guest-profile');
+const expired = { ...session, expires_at: 1 };
+
+test('checkout: an owner token is never handed out while the first answer is on its way', async () => {
+  const page = await openPage({ stored: session, reply: () => later(15, ownerReply), during: (account) => account.getToken() });
+  assert.equal(page.extra, null);
+});
+
+test('checkout: a guest token is handed out after the first answer, or when no answer comes', async () => {
+  for (const reply of [() => later(15, guestReply), async () => { throw new Error('offline'); }]) {
+    const page = await openPage({ stored: session, reply, during: (account) => account.getToken() });
+    assert.equal(page.extra, 'tok');
+  }
+});
+
+test('site: overlapping calls renew an old session once and keep the owner answer', async () => {
+  let renewed = 0;
+  const page = await openPage({
+    stored: expired,
+    reply: (url) => {
+      if (url.includes('/auth/v1/token')) {
+        renewed += 1;
+        return later(10, () => Response.json({ access_token: `new${renewed}`, refresh_token: 'r2', expires_in: 3600 }));
+      }
+      return ownerReply();
+    },
+    during: (account) => Promise.all([account.getToken(), account.refreshProfile(), account.getToken()])
+  });
+  assert.equal(renewed, 1);
+  assert.equal(page.extra[0], null);
+  assert.equal(page.extra[2], null);
+  assert.equal(page.kept.owner.home, BACK_END);
+  assert.equal(page.kept.access_token, 'new1');
+});
+
+test('site: signing out wins over a renewal or an answer that arrives later', async () => {
+  for (const stored of [session, expired]) {
+    for (const answer of [guestReply, ownerReply]) {
+      const page = await openPage({
+        stored,
+        reply: (url) => later(10, () => (isProfile(url) ? answer() : Response.json({ access_token: 'new', refresh_token: 'r2', expires_in: 3600 }))),
+        during: async (account) => { account.signOut(); }
+      });
+      assert.equal(page.kept, null);
+      assert.equal(page.account.getState().signedIn, false);
+      assert.equal(page.account.getState().profile, null);
+      assert.deepEqual(page.went, []);
+    }
+  }
+});
+
+test('account page: it hears "owner" only as unchecked until the server has answered on this load', async () => {
+  const early = await openPage({ stored: { ...session, owner: { home: BACK_END } }, path: '/account.html', reply: () => later(10, guestReply), during: async (account) => account.getState() });
+  assert.equal(early.extra.owner, true);
+  assert.equal(early.extra.ownerChecked, false);
+  assert.equal(early.account.getState().signedIn, true);
+  const confirmed = await openPage({ hash: '#access_token=tok&refresh_token=ref&expires_in=3600', path: '/account.html', reply: ownerReply });
+  assert.equal(confirmed.account.getState().ownerChecked, true);
+  assert.deepEqual(confirmed.went, []);
 });
 
 test('the public code holds no owner email and no back end address', () => {

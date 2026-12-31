@@ -55,24 +55,44 @@ function writeStoredSession(session) {
 const listeners = new Set();
 const state = { session: null, profile: null, savedCards: [], stays: [] };
 
-// The server decides who is an owner (guest-profile answers 403 owner_account).
-// The answer is kept with the session so later pages know it from the start.
+// Every sign-in and sign-out starts a new session number, so an answer that
+// arrives late for an earlier session is ignored.
+let sessionNumber = 0;
+function startSession(session) {
+  sessionNumber += 1;
+  state.session = session; state.profile = null; state.savedCards = []; state.stays = [];
+  profileCheck = null;
+  writeStoredSession(session);
+}
+
+// The server decides owner or guest (guest-profile answers 403 owner_account).
+// session.owner is its last answer: unset = not asked yet, null = guest,
+// { home, email, name } = owner. The page asks again on every load.
+let profileCheck = null; // { done } while and after this page asks
 const isOwner = () => Boolean(state.session?.access_token && state.session.owner);
 const ownerHome = () => {
   const url = isOwner() ? String(state.session.owner.home || '') : '';
   return url.startsWith('https://') ? url : null;
 };
 function setOwner(owner) {
-  if (!state.session || (!owner && !state.session.owner)) return;
-  const { owner: _previous, ...rest } = state.session;
-  state.session = owner ? { ...rest, owner } : rest;
+  state.session = { ...state.session, owner };
   writeStoredSession(state.session);
+}
+
+// The rest of the site never gets an owner's token. While the first answer for a
+// session is on its way, wait for it.
+async function getToken() {
+  if (state.session?.owner === undefined) await profileCheck?.promise;
+  return isOwner() ? null : refreshSessionIfNeeded();
 }
 
 // To the rest of the site an owner is not a signed-in guest.
 function getState() {
   if (isOwner()) {
-    return { signedIn: false, user: null, profile: null, savedCards: [], stays: [], owner: true, ownerHome: ownerHome() };
+    return {
+      signedIn: false, user: null, profile: null, savedCards: [], stays: [],
+      owner: true, ownerChecked: Boolean(profileCheck?.done), ownerHome: ownerHome()
+    };
   }
   return {
     signedIn: Boolean(state.session?.access_token),
@@ -99,60 +119,83 @@ async function authFetch(path, opts = {}) {
   return data;
 }
 
+let refreshing = null;
 async function refreshSessionIfNeeded() {
   const s = state.session;
   if (!s?.access_token) return null;
   const nowSec = Math.floor(Date.now() / 1000);
   if (s.expires_at && s.expires_at > nowSec + 60) return s.access_token;
   if (!s.refresh_token) return s.access_token;
+  if (refreshing?.session !== sessionNumber) {
+    refreshing = { session: sessionNumber, promise: refreshSession(s, sessionNumber, nowSec) };
+  }
+  const mine = refreshing;
+  try { return await mine.promise; } finally { if (refreshing === mine) refreshing = null; }
+}
+
+async function refreshSession(s, number, nowSec) {
   try {
     const next = await authFetch('/auth/v1/token?grant_type=refresh_token', {
       method: 'POST',
       body: JSON.stringify({ refresh_token: s.refresh_token })
     });
+    if (number !== sessionNumber) return null;
     state.session = {
+      ...state.session,
       access_token: next.access_token,
       refresh_token: next.refresh_token || s.refresh_token,
       expires_at: next.expires_at || (nowSec + Number(next.expires_in || 3600)),
-      user: next.user || s.user,
-      ...(s.owner ? { owner: s.owner } : {})
+      user: next.user || s.user
     };
     writeStoredSession(state.session);
     return state.session.access_token;
   } catch {
-    state.session = null; state.profile = null; state.savedCards = []; state.stays = [];
-    writeStoredSession(null);
+    if (number === sessionNumber) startSession(null);
     return null;
   }
 }
 
-async function loadGuestProfile() {
+function loadGuestProfile() {
+  const check = { done: false };
+  profileCheck = check;
+  check.promise = askForProfile(check);
+  return check.promise;
+}
+
+async function askForProfile(check) {
+  const number = sessionNumber;
   const token = await refreshSessionIfNeeded();
   if (!token) {
+    if (state.session) return null;
     state.profile = null; state.savedCards = []; state.stays = [];
     notify();
     return null;
   }
   try {
-    const res = await fetch(GUEST_PROFILE_URL, { headers: { 'Authorization': `Bearer ${token}` } });
-    if (res.status === 403) {
-      const data = await res.json().catch(() => ({}));
-      if (data.error === 'owner_account' && state.session?.access_token === token) {
-        setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
-      }
-    } else if (res.ok) {
+    const res = await fetch(GUEST_PROFILE_URL, {
+      headers: { 'Authorization': `Bearer ${token}` },
+      signal: AbortSignal.timeout(12000)
+    });
+    const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
+    if (number !== sessionNumber) return null;
+    if (res.ok) {
       setOwner(null);
-      const data = await res.json();
+      check.done = true;
       state.profile = data.profile || null;
       state.savedCards = Array.isArray(data.savedCards) ? data.savedCards : [];
       state.stays = Array.isArray(data.stays) ? data.stays : [];
       notify();
       return data;
     }
+    if (res.status === 403 && data.error === 'owner_account') {
+      setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
+    }
   } catch { /* fallback */ }
+  if (number !== sessionNumber) return null;
+  check.done = true;
   const u = state.session?.user || {};
   const meta = u.user_metadata || {};
-  const owner = isOwner() ? state.session.owner : {};
+  const owner = state.session?.owner || {};
   state.profile = {
     ogidUserId: u.id || '', email: owner.email || u.email || '',
     fullName: owner.name || meta.full_name || meta.name || '', phone: u.phone || meta.phone || '',
@@ -164,10 +207,11 @@ async function loadGuestProfile() {
 }
 
 // Right after a sign-in: guests stay on the page, the owner goes to the back end.
+// The account page sends the owner on by itself.
 async function finishSignIn() {
   await loadGuestProfile();
   const home = ownerHome();
-  if (home) window.location.assign(home);
+  if (home && !/\/account(\.html)?$/.test(window.location.pathname)) window.location.assign(home);
 }
 
 function captureOAuthHash() {
@@ -176,13 +220,12 @@ function captureOAuthHash() {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const accessToken = params.get('access_token');
   if (!accessToken) return false;
-  state.session = {
+  startSession({
     access_token: accessToken,
     refresh_token: params.get('refresh_token') || '',
     expires_at: Math.floor(Date.now() / 1000) + Number(params.get('expires_in') || 3600),
     user: null
-  };
-  writeStoredSession(state.session);
+  });
   try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch { /* ignore */ }
   return true;
 }
@@ -338,12 +381,11 @@ function mountAccountUi() {
               body: JSON.stringify({ email, password, data: { full_name: fullName } })
             });
             if (data.access_token) {
-              state.session = {
+              startSession({
                 access_token: data.access_token, refresh_token: data.refresh_token || '',
                 expires_at: data.expires_at || (Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600)),
                 user: data.user || { email }
-              };
-              writeStoredSession(state.session);
+              });
               await finishSignIn();
               closeModal();
             } else {
@@ -355,12 +397,11 @@ function mountAccountUi() {
               method: 'POST',
               body: JSON.stringify({ email, password })
             });
-            state.session = {
+            startSession({
               access_token: data.access_token, refresh_token: data.refresh_token || '',
               expires_at: data.expires_at || (Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600)),
               user: data.user || { email }
-            };
-            writeStoredSession(state.session);
+            });
             await finishSignIn();
             closeModal();
           }
@@ -462,16 +503,7 @@ function mountAccountUi() {
     if (!item) return;
     const action = item.getAttribute('data-og-action');
     if (action === 'signout') {
-      closeMenu();
-      const token = state.session?.access_token;
-      if (token) {
-        fetch(`${OGID_URL}/auth/v1/logout`, {
-          method: 'POST', headers: { 'apikey': OGID_ANON_KEY, 'Authorization': `Bearer ${token}` }
-        }).catch(() => undefined);
-      }
-      state.session = null; state.profile = null; state.savedCards = []; state.stays = [];
-      writeStoredSession(null);
-      notify();
+      signOut();
       return;
     }
     openPanelModal(action);
@@ -490,14 +522,13 @@ function mountAccountUi() {
         method: 'POST', headers: { 'apikey': OGID_ANON_KEY, 'Authorization': `Bearer ${token}` }
       }).catch(() => undefined);
     }
-    state.session = null; state.profile = null; state.savedCards = []; state.stays = [];
-    writeStoredSession(null);
+    startSession(null);
     notify();
   };
   window.OilgateAccount = {
     signOut,
     getState, openAuthModal,
-    getToken: async () => (isOwner() ? null : refreshSessionIfNeeded()), refreshProfile: loadGuestProfile,
+    getToken, refreshProfile: loadGuestProfile,
     onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); }
   };
   renderButton();
