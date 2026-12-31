@@ -42,6 +42,7 @@ Check `supabase secrets list --project-ref ylvgptemlfdjcnjmhgta` (names only; ne
 | `PAYPAL_CLIENT_SECRET` | **Required** | Required for PayPal OAuth and fallback HMAC signing of `custom_id`. |
 | `OVR_LINK_SECRET` | **Required** for `guest-link` (live since Dec 31, 2026) | Seals guest links and lets `scripts/guest-link.mjs` make them. Saved in Oilgate Keys as `ovr-guest-link-secret`. It has no database, payment or refund access. Changing it ends every link already sent. |
 | `OVR_CRON_SECRET` | **Optional** (recommended; set in GitHub Actions) | `auto-refund-deposits` accepts `OVR_CRON_SECRET` OR `SUPABASE_SERVICE_ROLE_KEY` as Bearer token (falls back to `SUPABASE_SERVICE_ROLE_KEY` if unset). |
+| `OVR_OWNER_HOME_URL` | **Required** for `guest-profile` and `guest-account` | The back end address the owner's own emails are sent to after signing in. A setting, kept out of the public code. If unset, owner emails still get no guest account, but nothing sends them on. |
 | `OVR_ORDER_SIGNING_SECRET` | **Optional** (not set live today) | Falls back to `PAYPAL_CLIENT_SECRET` in `paypal-create-order` and `paypal-capture-order`. |
 | `PAYPAL_API_BASE` | **Optional** (not set live today) | Defaults to `https://api-m.paypal.com` (live) in all 4 PayPal functions. |
 | `OVR_AUTO_REFUND_DELAY_HOURS` | **Optional** (not set live today) | Defaults to `48` hours after checkout (`create-payment-intent`). |
@@ -57,6 +58,7 @@ Check `supabase secrets list --project-ref ylvgptemlfdjcnjmhgta` (names only; ne
 | `paypal-capture-order` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_ORDER_SIGNING_SECRET`, `PAYPAL_API_BASE` |
 | `refund-security-deposit` | `false` (`--no-verify-jwt`) | Required: `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `STRIPE_MODE`, `STRIPE_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_ADMIN_CLAIM_TOKEN`, `OVR_ADMIN_REFUND_TOKEN`, `PAYPAL_API_BASE` |
 | `guest-link` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `OVR_LINK_SECRET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` |
+| `guest-profile`, `guest-account` | `false` (`--no-verify-jwt`) | Required: `OVR_OWNER_HOME_URL`, `STRIPE_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`. Oilgate ID decides owner or guest (`_shared/owner-account.ts`). |
 | `auto-refund-deposits` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `STRIPE_MODE`, `STRIPE_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_CRON_SECRET`, `PAYPAL_API_BASE` |
 
 ## Step 2 — Deploy functions FIRST

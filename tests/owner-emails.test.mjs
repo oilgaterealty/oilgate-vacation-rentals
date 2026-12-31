@@ -1,0 +1,183 @@
+// The owner's own emails get no guest account and go to the back end. The one
+// address Oilgate ID locks as a customer, and every real guest, keep the guest account.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const BACK_END = 'https://back-end.example/str';
+const ROOT = new URL('../', import.meta.url);
+
+// What Oilgate ID answers on /me for each kind of person.
+const PEOPLE = {
+  owner: { email: 'owner@example.com', me: { person: { name: 'Olive Owner' }, emails: ['owner@example.com', 'owner.two@example.com'], apps: [{ slug: 'crew', level: 'owner' }, { slug: 'realty', level: 'owner' }] } },
+  ownerSecondEmail: { email: 'owner.two@example.com', me: { person: { name: 'Olive Owner' }, emails: ['owner@example.com', 'owner.two@example.com'], apps: [{ slug: 'crew', level: 'owner' }] } },
+  lockedCustomer: { email: 'locked@example.com', me: { person: { name: 'Lou Locked' }, emails: ['locked@example.com'], role: 'client', isOwner: false, apps: [{ slug: 'crew', level: 'owner' }] } },
+  guest: { email: 'guest@example.com', me: { person: { name: 'Gale Guest' }, emails: ['guest@example.com'], apps: [] } },
+  clientWithOwnApp: { email: 'client@example.com', me: { person: { name: 'Cam Client' }, emails: ['client@example.com'], apps: [{ slug: 'client-site', level: 'owner' }, { slug: 'crew', level: 'member' }] } }
+};
+
+async function withFunction(slug, { meDown = false } = {}, run) {
+  const saved = { fetch: globalThis.fetch, Deno: globalThis.Deno };
+  const calls = [];
+  let handler;
+  const env = { SUPABASE_URL: 'https://db.example', SUPABASE_SERVICE_ROLE_KEY: 'svc', OVR_OWNER_HOME_URL: BACK_END };
+  globalThis.Deno = { serve: (h) => { handler = h; }, env: { get: (k) => env[k] } };
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    calls.push(`${init.method || 'GET'} ${u}`);
+    const who = PEOPLE[String(init.headers?.Authorization || '').replace('Bearer ', '')];
+    if (u.endsWith('/auth/v1/user')) {
+      return who ? Response.json({ id: `id-${who.email}`, email: who.email, user_metadata: {} }) : new Response('{}', { status: 401 });
+    }
+    if (u.endsWith('/oilgate-id/me')) return meDown ? new Response('{}', { status: 503 }) : Response.json(who.me);
+    if (u.startsWith('https://db.example/')) return Response.json(init.method === 'POST' ? [JSON.parse(init.body)] : []);
+    throw new Error(`unexpected call ${u}`);
+  };
+  try {
+    await import(`../supabase/functions/${slug}/index.ts?owner=${Math.random()}`);
+    const ask = (token, method = 'GET') => handler(new Request('https://fn.example/', {
+      method,
+      headers: { Authorization: `Bearer ${token}`, origin: 'https://vacationrentals.oilgaterealty.com' },
+      ...(method === 'PATCH' ? { body: '{"fullName":"X"}' } : {})
+    }));
+    await run(ask, calls);
+  } finally {
+    Object.assign(globalThis, saved);
+    if (!saved.Deno) delete globalThis.Deno;
+  }
+}
+
+for (const slug of ['guest-profile', 'guest-account']) {
+  test(`${slug}: every owner email is sent to the back end and nothing is stored for it`, async () => {
+    await withFunction(slug, {}, async (ask, calls) => {
+      for (const who of ['owner', 'ownerSecondEmail']) {
+        const res = await ask(who);
+        assert.equal(res.status, 403);
+        assert.equal(res.headers.get('access-control-allow-origin'), 'https://vacationrentals.oilgaterealty.com');
+        assert.deepEqual(await res.json(), {
+          error: 'owner_account', ownerHome: BACK_END, email: PEOPLE[who].email, fullName: 'Olive Owner'
+        });
+      }
+      assert.deepEqual(calls.filter((c) => c.includes('db.example')), []);
+    });
+  });
+
+  test(`${slug}: the locked customer address, real guests and clients keep the guest account`, async () => {
+    await withFunction(slug, {}, async (ask) => {
+      for (const who of ['lockedCustomer', 'guest', 'clientWithOwnApp']) {
+        const res = await ask(who);
+        assert.equal(res.status, 200, who);
+        assert.equal((await res.json()).profile.email, PEOPLE[who].email);
+      }
+      assert.equal((await ask('nobody')).status, 401);
+    });
+  });
+
+  test(`${slug}: guests still get in when the owner check cannot be read`, async () => {
+    await withFunction(slug, { meDown: true }, async (ask) => {
+      assert.equal((await ask('guest')).status, 200);
+    });
+  });
+}
+
+test('guest-profile: an owner cannot edit or delete through the guest account either', async () => {
+  await withFunction('guest-profile', {}, async (ask) => {
+    assert.equal((await ask('owner', 'PATCH')).status, 403);
+    assert.equal((await ask('owner', 'DELETE')).status, 403);
+  });
+});
+
+// Runs og-account.js against a stand-in page.
+async function openPage({ stored = null, hash = '', reply }) {
+  const store = new Map(stored ? [['ogid:ovr:session:v1', JSON.stringify(stored)]] : []);
+  const went = [];
+  const element = () => {
+    const kids = new Map();
+    const el = {
+      style: {}, dataset: {}, hidden: false, innerHTML: '', handlers: {},
+      setAttribute() {}, getAttribute: () => null, appendChild() {}, insertBefore() {}, contains: () => false,
+      querySelectorAll: () => [], closest: () => null,
+      addEventListener(type, fn) { el.handlers[type] = fn; },
+      querySelector(sel) {
+        if (sel === '.og-acct-wrap' || sel === 'nav') return null;
+        if (!kids.has(sel)) kids.set(sel, element());
+        return kids.get(sel);
+      }
+    };
+    return el;
+  };
+  const made = [];
+  const saved = Object.fromEntries(['window', 'document', 'localStorage', 'history', 'fetch'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  const set = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  const win = {
+    location: { hash, pathname: '/', search: '', href: 'https://site.example/', assign: (u) => went.push(u) },
+    dispatchEvent() {}
+  };
+  set('window', win);
+  set('localStorage', { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) });
+  set('history', { replaceState() {} });
+  const header = element();
+  set('document', {
+    readyState: 'complete', body: element(), addEventListener() {},
+    querySelector: () => header,
+    createElement: () => { const e = element(); made.push(e); return e; }
+  });
+  set('fetch', async () => reply());
+  try {
+    // Run as text: the file has no exports, so Node would run an import of it only once.
+    new Function(fs.readFileSync(new URL('v5-preview/assets/og-account.js', ROOT), 'utf8'))();
+    await new Promise((r) => setTimeout(r, 20));
+    const [wrap] = made;
+    wrap.querySelector('[data-og-acct-menu]').hidden = true;
+    wrap.querySelector('[data-og-acct-btn]').handlers.click();
+    return {
+      went, account: win.OilgateAccount, token: await win.OilgateAccount.getToken(),
+      menu: wrap.querySelector('[data-og-acct-menu]').innerHTML,
+      kept: JSON.parse(store.get('ogid:ovr:session:v1') || 'null')
+    };
+  } finally {
+    for (const [k, d] of Object.entries(saved)) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  }
+}
+
+const ownerReply = () => Response.json({ error: 'owner_account', ownerHome: BACK_END, email: 'owner@example.com', fullName: 'Olive Owner' }, { status: 403 });
+const guestReply = () => Response.json({ profile: { email: 'guest@example.com', fullName: 'Gale Guest' }, savedCards: [], stays: [] });
+const session = { access_token: 'tok', refresh_token: 'ref', expires_at: 4102444800, user: { email: 'someone@example.com' } };
+
+test('site: a fresh owner sign-in goes to the back end, and the rest of the site sees no guest', async () => {
+  const page = await openPage({ hash: '#access_token=tok&refresh_token=ref&expires_in=3600', reply: ownerReply });
+  assert.deepEqual(page.went, [BACK_END]);
+  assert.equal(page.account.getState().signedIn, false);
+  assert.equal(page.account.getState().ownerHome, BACK_END);
+  assert.equal(page.token, null);
+});
+
+test('site: an owner who only browses is not moved, and the menu offers the back end and Sign Out only', async () => {
+  const page = await openPage({ stored: session, reply: ownerReply });
+  assert.deepEqual(page.went, []);
+  assert.ok(page.menu.includes(`href="${BACK_END}"`) && page.menu.includes('Sign Out') && page.menu.includes('owner@example.com'));
+  for (const guestItem of ['/account.html', 'Saved Cards', 'My Stays', 'Profile &amp; Phone']) assert.equal(page.menu.includes(guestItem), false, guestItem);
+  assert.equal(page.kept.owner.home, BACK_END);
+});
+
+test('site: a fresh guest sign-in stays on the page with the guest account', async () => {
+  const page = await openPage({ hash: '#access_token=tok&refresh_token=ref&expires_in=3600', reply: guestReply });
+  assert.deepEqual(page.went, []);
+  assert.equal(page.account.getState().signedIn, true);
+  assert.equal(page.account.getState().profile.email, 'guest@example.com');
+  assert.equal(page.token, 'tok');
+  assert.ok(page.menu.includes('/account.html'));
+});
+
+test('site: the server has the last word, so an old owner mark is dropped for a guest', async () => {
+  const page = await openPage({ stored: { ...session, owner: { home: BACK_END } }, reply: guestReply });
+  assert.equal(page.account.getState().signedIn, true);
+  assert.equal(page.kept.owner, undefined);
+});
+
+test('the public code holds no owner email and no back end address', () => {
+  for (const file of ['v5-preview/assets/og-account.js', 'assets/account.js', 'supabase/functions/_shared/owner-account.ts', 'supabase/functions/guest-profile/index.ts', 'supabase/functions/guest-account/index.ts']) {
+    const text = fs.readFileSync(new URL(file, ROOT), 'utf8');
+    assert.doesNotMatch(text, /[a-z0-9.]+@(gmail|yahoo)\.com|oggenerationalwealth/i, file);
+  }
+});

@@ -55,7 +55,25 @@ function writeStoredSession(session) {
 const listeners = new Set();
 const state = { session: null, profile: null, savedCards: [], stays: [] };
 
+// The server decides who is an owner (guest-profile answers 403 owner_account).
+// The answer is kept with the session so later pages know it from the start.
+const isOwner = () => Boolean(state.session?.access_token && state.session.owner);
+const ownerHome = () => {
+  const url = isOwner() ? String(state.session.owner.home || '') : '';
+  return url.startsWith('https://') ? url : null;
+};
+function setOwner(owner) {
+  if (!state.session || (!owner && !state.session.owner)) return;
+  const { owner: _previous, ...rest } = state.session;
+  state.session = owner ? { ...rest, owner } : rest;
+  writeStoredSession(state.session);
+}
+
+// To the rest of the site an owner is not a signed-in guest.
 function getState() {
+  if (isOwner()) {
+    return { signedIn: false, user: null, profile: null, savedCards: [], stays: [], owner: true, ownerHome: ownerHome() };
+  }
   return {
     signedIn: Boolean(state.session?.access_token),
     user: state.session?.user || null,
@@ -96,7 +114,8 @@ async function refreshSessionIfNeeded() {
       access_token: next.access_token,
       refresh_token: next.refresh_token || s.refresh_token,
       expires_at: next.expires_at || (nowSec + Number(next.expires_in || 3600)),
-      user: next.user || s.user
+      user: next.user || s.user,
+      ...(s.owner ? { owner: s.owner } : {})
     };
     writeStoredSession(state.session);
     return state.session.access_token;
@@ -116,7 +135,13 @@ async function loadGuestProfile() {
   }
   try {
     const res = await fetch(GUEST_PROFILE_URL, { headers: { 'Authorization': `Bearer ${token}` } });
-    if (res.ok) {
+    if (res.status === 403) {
+      const data = await res.json().catch(() => ({}));
+      if (data.error === 'owner_account' && state.session?.access_token === token) {
+        setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
+      }
+    } else if (res.ok) {
+      setOwner(null);
       const data = await res.json();
       state.profile = data.profile || null;
       state.savedCards = Array.isArray(data.savedCards) ? data.savedCards : [];
@@ -127,13 +152,22 @@ async function loadGuestProfile() {
   } catch { /* fallback */ }
   const u = state.session?.user || {};
   const meta = u.user_metadata || {};
+  const owner = isOwner() ? state.session.owner : {};
   state.profile = {
-    ogidUserId: u.id || '', email: u.email || '',
-    fullName: meta.full_name || meta.name || '', phone: u.phone || meta.phone || '',
+    ogidUserId: u.id || '', email: owner.email || u.email || '',
+    fullName: owner.name || meta.full_name || meta.name || '', phone: u.phone || meta.phone || '',
     stripeCustomerId: null, avatarUrl: meta.avatar_url || null, avatarColor: meta.avatar_color || null
   };
+  if (isOwner()) { state.savedCards = []; state.stays = []; }
   notify();
   return { profile: state.profile, savedCards: [], stays: [] };
+}
+
+// Right after a sign-in: guests stay on the page, the owner goes to the back end.
+async function finishSignIn() {
+  await loadGuestProfile();
+  const home = ownerHome();
+  if (home) window.location.assign(home);
 }
 
 function captureOAuthHash() {
@@ -225,6 +259,14 @@ function mountAccountUi() {
     const avatarLg = p.avatarUrl
       ? `<span class="og-acct-avatar-lg"><img src="${esc(p.avatarUrl)}" alt=""></span>`
       : `<span class="og-acct-avatar-lg" style="background:${esc(bg)}">${esc(initialsOf(displayName, email))}</span>`;
+    const home = ownerHome();
+    const items = isOwner()
+      ? (home ? `<a class="og-acct-item og-acct-item--primary" role="menuitem" href="${esc(home)}"><span>Open Back End</span><span aria-hidden="true">&rarr;</span></a>` : '')
+      : `
+      <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>My Account &amp; Stays</span><span aria-hidden="true">&rarr;</span></a>
+      <button type="button" class="og-acct-item" role="menuitem" data-og-action="profile"><span>Profile &amp; Phone</span></button>
+      <button type="button" class="og-acct-item" role="menuitem" data-og-action="cards"><span>Saved Cards</span><span>${state.savedCards.length || ''}</span></button>
+      <button type="button" class="og-acct-item" role="menuitem" data-og-action="stays"><span>My Stays</span><span>${state.stays.length || ''}</span></button>`;
     menu.innerHTML = `
       <div class="og-acct-menu-head">
         ${avatarLg}
@@ -233,10 +275,7 @@ function mountAccountUi() {
           <div class="og-acct-email">${esc(email)}</div>
         </div>
       </div>
-      <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>My Account &amp; Stays</span><span aria-hidden="true">&rarr;</span></a>
-      <button type="button" class="og-acct-item" role="menuitem" data-og-action="profile"><span>Profile &amp; Phone</span></button>
-      <button type="button" class="og-acct-item" role="menuitem" data-og-action="cards"><span>Saved Cards</span><span>${state.savedCards.length || ''}</span></button>
-      <button type="button" class="og-acct-item" role="menuitem" data-og-action="stays"><span>My Stays</span><span>${state.stays.length || ''}</span></button>
+      ${items}
       <button type="button" class="og-acct-item og-acct-item--danger" role="menuitem" data-og-action="signout"><span>Sign Out</span></button>
     `;
   };
@@ -305,7 +344,7 @@ function mountAccountUi() {
                 user: data.user || { email }
               };
               writeStoredSession(state.session);
-              await loadGuestProfile();
+              await finishSignIn();
               closeModal();
             } else {
               msg.className = 'og-auth-msg is-success';
@@ -322,7 +361,7 @@ function mountAccountUi() {
               user: data.user || { email }
             };
             writeStoredSession(state.session);
-            await loadGuestProfile();
+            await finishSignIn();
             closeModal();
           }
         } catch (err) {
@@ -457,7 +496,8 @@ function mountAccountUi() {
   };
   window.OilgateAccount = {
     signOut,
-    getState, getToken: refreshSessionIfNeeded, openAuthModal, refreshProfile: loadGuestProfile,
+    getState, openAuthModal,
+    getToken: async () => (isOwner() ? null : refreshSessionIfNeeded()), refreshProfile: loadGuestProfile,
     onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); }
   };
   renderButton();
@@ -465,9 +505,9 @@ function mountAccountUi() {
 
 const hadHash = captureOAuthHash();
 if (!hadHash) state.session = readStoredSession();
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => { mountAccountUi(); if (state.session?.access_token) loadGuestProfile(); });
-} else {
+const start = () => {
   mountAccountUi();
-  if (state.session?.access_token) loadGuestProfile();
-}
+  if (state.session?.access_token) (hadHash ? finishSignIn : loadGuestProfile)();
+};
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+else start();
