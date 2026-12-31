@@ -279,6 +279,17 @@ test('site: an account that was shown goes away when a later check refuses it', 
   assert.equal(page.account.getState().checkFailed, true);
 });
 
+test('site: a session saved by the older Google sign-in, with no user in it, gets its join date and keeps its tokens', async () => {
+  const { user, ...bare } = session;
+  const reply = (url) => (url.endsWith('/auth/v1/user') ? Response.json({ id: 'u9', email: 'guest@example.com', created_at: '2025-05-02T00:00:00Z' }) : guestReply());
+  const page = await openPage({ stored: bare, reply });
+  assert.equal(page.account.getState().user.created_at, '2025-05-02T00:00:00Z');
+  assert.deepEqual([page.kept.access_token, page.kept.refresh_token, page.kept.user.id], ['tok', 'ref', 'u9']);
+  const refused = await openPage({ stored: bare, reply: (url) => (url.endsWith('/auth/v1/user') ? new Response('{}', { status: 401 }) : guestReply()) });
+  assert.equal(refused.kept.access_token, 'tok');
+  assert.ok(refused.menu.includes('Gale Guest'));
+});
+
 test('account page: a refused session is Try Again, not a signed-out page under a signed-in header', () => {
   const text = fs.readFileSync(new URL('assets/account.js', ROOT), 'utf8');
   assert.doesNotMatch(text, /status === 401/);
