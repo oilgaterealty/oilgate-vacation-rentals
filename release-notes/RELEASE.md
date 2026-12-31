@@ -4,7 +4,7 @@
 
 **Merging to `main` publishes the site.** `.github/workflows/publish-site.yml` runs the security gate and every test, uploads the allow-listed public files to Cloudflare Pages, then checks the live site. If the check fails it puts the previous version back and the run fails, which emails the owner. It looks again every 6 hours for a change whose publish never ran.
 
-- **Undo:** GitHub, Actions, **Publish site**, Run workflow, and put the earlier deployment id in **undo**. Each publish prints the id to use. An undone change stays off: publishing waits until it is reverted or fixed in `main`. If GitHub Actions itself is broken, press **Rollback** on the earlier deployment in Cloudflare (Workers & Pages, `oilgate-vacation-rentals`, Deployments).
+- **Undo:** GitHub, Actions, **Publish site**, Run workflow, and put the earlier deployment id in **undo**. Each publish prints the id to use. An undone release stays off. Reverting it in `main` publishes by itself; after any other fix, run **Publish site** with **undo** left empty. If GitHub Actions itself is broken, press **Rollback** on the earlier deployment in Cloudflare (Workers & Pages, `oilgate-vacation-rentals`, Deployments).
 - **Payment functions stay manual.** Publishing never touches Supabase. If payment pages and function code change together, publishing holds until the functions are released with Steps 1 and 2 below. `node scripts/publish-site.mjs functions` lists exactly which ones to deploy, shared code included. Check each one after deploying, then put the released commit's full id in `release-notes/functions-live.txt` and merge it. That merge publishes the pages.
 - **GitHub down or locked:** the live site keeps running, because Cloudflare serves it. On the PC, run `release-notes/publish-without-github.ps1`. It takes the newest code from the GitLab copy, runs the tests and publishes with the same script. `-Undo <id>` puts an earlier version back.
 - **The key** is `CLOUDFLARE_PAGES_TOKEN` in the `live-site` environment on GitHub, which only `main` can use. It can edit Cloudflare Pages in the Oilgate Realty account and nothing else. It is saved in Oilgate Keys as `cloudflare-realty-pages-token`.
@@ -94,8 +94,10 @@ wrangler whoami
 # 2. Preview exact file list and diff vs baseline 373e5f2 (copies nothing)
 node release-notes/stage-site.mjs --dry-run
 
-# 3. Stage ONLY allow-listed public files
+# 3. Stage ONLY allow-listed public files, into a folder that does not exist yet
+if (Test-Path ../ovr-site-staged) { throw 'Remove ../ovr-site-staged first' }
 node release-notes/stage-site.mjs --out ../ovr-site-staged
+if ($LASTEXITCODE) { throw 'Staging failed. Do not deploy.' }
 
 # 4. Verify account again and deploy ONLY ../ovr-site-staged to Cloudflare Pages
 $env:CLOUDFLARE_ACCOUNT_ID = "d89433a4f23085ae180ad50e3ad20812"

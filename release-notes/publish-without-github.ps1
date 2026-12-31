@@ -2,10 +2,12 @@
 # Takes the newest main from the GitLab copy, runs the checks and every test, then uses
 # the same publish script GitHub uses. Keys come from Oilgate Keys and are never printed.
 #   .\publish-without-github.ps1              publish the GitLab copy's main
+#   .\publish-without-github.ps1 -Resume      the same, after an undo, once main is fixed
 #   .\publish-without-github.ps1 -Check       show what is live, change nothing
 #   .\publish-without-github.ps1 -Undo <id>   put an earlier version back
 [CmdletBinding(DefaultParameterSetName = 'Publish')]
 param(
+  [Parameter(ParameterSetName = 'Publish')][switch]$Resume,
   [Parameter(ParameterSetName = 'Undo', Mandatory)][ValidateNotNullOrEmpty()][string]$Undo,
   [Parameter(ParameterSetName = 'Check', Mandatory)][switch]$Check
 )
@@ -51,12 +53,13 @@ try {
     Invoke-Checked 'Tests failed. Nothing was published.' { node --test @tests | Select-Object -Last 9 }
   }
 
-  $env:CLOUDFLARE_API_TOKEN = Get-OilgateSecret 'cloudflare-realty-pages-token'
-  Invoke-Checked 'It did not finish. Read the message above.' {
-    if ($Check) { node scripts/publish-site.mjs status }
-    elseif ($Undo) { node scripts/publish-site.mjs undo $Undo }
-    else { node scripts/publish-site.mjs publish }
+  $run = switch ($PSCmdlet.ParameterSetName) {
+    'Check' { , @('status') }
+    'Undo' { , @('undo', $Undo) }
+    'Publish' { if ($Resume) { , @('publish', '--resume') } else { , @('publish') } }
   }
+  $env:CLOUDFLARE_API_TOKEN = Get-OilgateSecret 'cloudflare-realty-pages-token'
+  Invoke-Checked 'It did not finish. Read the message above.' { node scripts/publish-site.mjs @run }
 } finally {
   Remove-Item Env:CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
   Set-Location $start

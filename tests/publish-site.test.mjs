@@ -17,18 +17,19 @@ test('publish: a changed public file goes live', () => {
 
 test('publish: a version that is live, undone, older or invisible to guests is left alone', () => {
   assert.equal(decidePublish({ ...base, liveCommit: 'new' }).action, 'skip');
-  const undone = decidePublish({ ...base, newestCommit: 'new', newestId: 'bbbbbbbb' });
-  assert.equal(undone.action, 'skip');
-  assert.match(undone.reason, /undone.*bbbbbbbb/);
   assert.equal(decidePublish({ ...base, liveIsNewer: true }).action, 'skip');
   assert.equal(decidePublish({ ...base, publicChanges: [] }).action, 'skip');
 });
 
-test('publish: an undone change that is still in main never comes back by itself', () => {
-  const held = decidePublish({ ...base, newestCommit: 'bad', newestId: 'bbbbbbbb', withdrawnChanges: ['index.html'] });
+test('publish: after an undo, only a full revert or a person brings publishing back', () => {
+  const undone = { ...base, undoneChanges: ['index.html'] };
+  const held = decidePublish(undone);
   assert.equal(held.action, 'hold');
-  assert.match(held.reason, /index\.html.*undo with bbbbbbbb/s);
-  assert.equal(decidePublish({ ...base, newestCommit: 'bad', withdrawnChanges: [] }).action, 'publish');
+  assert.match(held.reason, /index\.html.*Run workflow/s);
+  assert.equal(decidePublish({ ...undone, resume: true }).action, 'publish');
+  assert.equal(decidePublish({ ...base, undoneChanges: [] }).action, 'publish');
+  // Saying "main is fine" never skips the payment hold.
+  assert.equal(decidePublish({ ...undone, resume: true, publicChanges: ['deposit.html'], functionChanges: ['supabase/functions/x/index.ts'] }).action, 'hold');
 });
 
 test('publish: payment pages wait for payment functions, other pages do not', () => {

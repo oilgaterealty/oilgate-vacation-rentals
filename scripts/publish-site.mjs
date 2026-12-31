@@ -3,7 +3,7 @@
 // Runs the same way in GitHub Actions, on a PC, or from the GitLab copy when
 // GitHub is unavailable. Needs git, Node 22+, npx and a Cloudflare key.
 //
-//   node scripts/publish-site.mjs publish
+//   node scripts/publish-site.mjs publish [--resume]   (--resume: publish again after an undo)
 //   node scripts/publish-site.mjs undo <deployment id> (short or full)
 //   node scripts/publish-site.mjs status
 //   node scripts/publish-site.mjs functions   (payment functions in main that are not live yet)
@@ -38,20 +38,18 @@ export const isPaymentPage = (file) =>
 
 // Decides what a publish should do. Pure, so the tests can cover every case.
 //   publicChanges    public files that differ between the live site and this commit
-//   withdrawnChanges public files that an undo took off the site and that are still the same in this commit
-export function decidePublish({ head, liveCommit, newestCommit = liveCommit, newestId = '', liveIsNewer = false, publicChanges, withdrawnChanges = [], functionChanges }) {
-  if (head === liveCommit) return { action: 'skip', reason: 'This version is already live.' };
-  if (head === newestCommit) {
-    return { action: 'skip', reason: `This version was published and then undone, so it stays off. To bring it back, run undo with ${newestId}.` };
-  }
-  if (liveIsNewer) return { action: 'skip', reason: 'A newer version is already published.' };
+//   undoneChanges    after an undo: public files the undo took back that main has not put back too
+//   resume           a person asked for this publish after an undo
+export function decidePublish({ head, liveCommit, liveIsNewer = false, publicChanges, undoneChanges = [], resume = false, functionChanges }) {
+  if (head === liveCommit) return { action: 'skip', live: true, reason: 'This version is already live.' };
+  if (liveIsNewer && !resume) return { action: 'skip', reason: 'A newer version is already published.' };
   if (publicChanges.length === 0) return { action: 'skip', reason: 'Nothing guests can see has changed.' };
-  if (withdrawnChanges.length > 0) {
+  if (undoneChanges.length > 0 && !resume) {
     return {
       action: 'hold',
       reason:
-        `An earlier change was undone but is still in main (${withdrawnChanges.join(', ')}), so publishing now would bring it back. ` +
-        `Revert or fix it in main. If it was fine after all, run undo with ${newestId}, then publish again.`,
+        `The last release was undone, and main still differs from the live site in ${undoneChanges.join(', ')}. ` +
+        'Reverting that release in main publishes by itself. If main is fixed another way, press Run workflow on "Publish site" with undo left empty.',
     };
   }
   const paymentPages = publicChanges.filter(isPaymentPage);
@@ -108,7 +106,6 @@ const gitOk = (...args) => spawnSync('git', args, { cwd: ROOT, stdio: 'ignore' }
 const changedBetween = (from, to, ...paths) => [
   ...new Set(git('diff', '--name-only', '--no-renames', '-z', from, to, '--', ...paths).split('\0').filter(Boolean)),
 ];
-const blob = (commit, file) => spawnSync('git', ['rev-parse', '--verify', '--quiet', `${commit}:${file}`], { cwd: ROOT, encoding: 'utf8' }).stdout.trim();
 const commitOf = (d) => d?.deployment_trigger?.metadata?.commit_hash || '';
 
 function say(text) {
@@ -123,17 +120,18 @@ function token() {
 }
 
 async function cf(pathname = '', init = {}) {
+  const tries = init.method ? 1 : 4; // never repeat a change by itself
   for (let attempt = 1; ; attempt += 1) {
     let res;
     try {
       res = await fetch(`${API}${pathname}`, { ...init, signal: AbortSignal.timeout(30000), headers: { Authorization: `Bearer ${token()}` } });
     } catch (err) {
-      if (attempt >= 4) throw err;
+      if (attempt >= tries) throw err;
     }
     if (res) {
       const json = await res.json().catch(() => ({}));
       if (res.ok && json.success) return json.result;
-      if (res.status < 500 || attempt >= 4) {
+      if (res.status < 500 || attempt >= tries) {
         const why = (json.errors || []).map((e) => `${e.code} ${e.message}`).join('; ');
         throw new Error(`Cloudflare answered ${res.status}. ${why}`);
       }
@@ -186,28 +184,35 @@ const MUST_LOAD = ['index.html', 'direct/checkout.html', 'deposit.html', 'paymen
 // have to load; scripts, styles and data must match exactly.
 // Stops at the first bad group, so putting the old version back always has time.
 async function checkSite(deployment, staged, changed) {
+  const deadline = Date.now() + 8 * 60000;
   const files = [...new Set([...MUST_LOAD, ...changed])].filter((f) => f !== 'CNAME' && f !== '404.html' && staged.has(f));
-  const unseen = [];
-  for (let i = 0; i < files.length; i += 10) {
-    const bad = [];
+  const bad = [];
+  const unsure = [];
+  for (let i = 0; i < files.length && !bad.length; i += 10) {
+    if (Date.now() > deadline) {
+      unsure.push(...files.slice(i));
+      break;
+    }
     await Promise.all(files.slice(i, i + 10).map(async (file) => {
       const expected = staged.get(file);
+      const isPage = file.endsWith('.html');
       const [own, live] = await Promise.all([
         look(`${deployment.url}/${encodeURI(pageUrl(file))}`, expected),
-        look(`${LIVE_URL}/${encodeURI(pageUrl(file))}?published=${deployment.short_id}`, file.endsWith('.html') ? null : expected),
+        look(`${LIVE_URL}/${encodeURI(pageUrl(file))}?published=${deployment.short_id}`, isPage ? null : expected),
       ]);
       if (own === 'wrong' || live === 'wrong') bad.push(file);
-      else if (own !== 'ok' && live !== 'ok') bad.push(`${file} (could not be read at all)`);
-      else if (live !== 'ok') unseen.push(file);
+      // A page on the live address only proves it loads, so its own address has to match too.
+      else if (own !== 'ok' && (isPage || live !== 'ok')) unsure.push(file);
     }));
-    if (bad.length) return { bad, unseen, checked: files.length };
   }
-  return { bad: [], unseen, checked: files.length };
+  return { bad, unsure, checked: files.length };
 }
 
 async function makeLive(id) {
-  await cf(`/deployments/${id}/rollback`, { method: 'POST' });
-  await waitForLive(id);
+  let failed = null;
+  await cf(`/deployments/${id}/rollback`, { method: 'POST' }).catch((err) => { failed = err; });
+  // A lost answer can still have worked, so what is live decides.
+  await waitForLive(id).catch((err) => { throw failed || err; });
 }
 
 // Puts the previous version back after a bad publish, and says exactly where that ended.
@@ -217,7 +222,8 @@ async function putBack(made, before, problem) {
   try {
     await makeLive(before.id);
   } catch (err) {
-    throw new Error(`${problem} Putting ${before.short_id} back also failed (${err.message}). ${made.short_id} is still live. Run undo with ${before.short_id} now, or press Rollback on it in Cloudflare.`);
+    const live = await liveDeployment().then((d) => d.short_id, () => 'unknown');
+    throw new Error(`${problem} Putting ${before.short_id} back also failed (${err.message}). Live now: ${live}. Run undo with ${before.short_id} now, or press Rollback on it in Cloudflare.`);
   }
   throw new Error(`${problem} The site was put back to ${before.short_id}.`);
 }
@@ -250,6 +256,7 @@ function upload(dir, head) {
   const run = spawnSync(win ? 'npx.cmd' : 'npx', win ? args.map((a) => `"${a}"`) : args, {
     cwd,
     shell: win,
+    timeout: 5 * 60000,
     stdio: 'inherit',
     env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: ACCOUNT_ID, CLOUDFLARE_API_TOKEN: token(), WRANGLER_SEND_METRICS: 'false', CI: '1' },
   });
@@ -274,34 +281,40 @@ async function findUpload(head, knownIds) {
   return null;
 }
 
-async function publish() {
+async function publish({ resume }) {
   if (git('status', '--porcelain', '--untracked-files=no')) throw new Error('This copy has unsaved edits. Commit or discard them first.');
   const head = git('rev-parse', 'HEAD');
   const deployments = await productionDeployments();
   const before = await liveDeployment();
   const newest = deployments[0];
   const live = commitOf(before);
+  const has = (commit) => Boolean(commit) && gitOk('cat-file', '-e', `${commit}^{commit}`);
   // A live version that this copy cannot place in main's history counts as "everything changed",
   // so a version uploaded by hand can never block a release.
-  const known = Boolean(live) && gitOk('cat-file', '-e', `${live}^{commit}`);
-  const placed = known && gitOk('merge-base', '--is-ancestor', live, 'HEAD');
-  const undone = newest.id !== before.id && gitOk('cat-file', '-e', `${commitOf(newest)}^{commit}`);
+  const placed = has(live) && gitOk('merge-base', '--is-ancestor', live, 'HEAD');
   const publicChanges = placed ? changedBetween(live, 'HEAD').filter(isAllowListedPublicFile) : publicFiles();
-  const withdrawnChanges = undone && known
-    ? changedBetween(live, commitOf(newest)).filter(isAllowListedPublicFile).filter((f) => blob('HEAD', f) === blob(commitOf(newest), f))
-    : [];
+  let undoneChanges = [];
+  if (newest.id !== before.id) {
+    undoneChanges = has(live) && has(commitOf(newest))
+      ? changedBetween(live, commitOf(newest)).filter((f) => publicChanges.includes(f))
+      : ['a version this copy does not know'];
+  }
   const functionChanges = unreleasedFunctionFiles();
   const decision = decidePublish({
     head,
     liveCommit: live,
-    newestCommit: commitOf(newest),
-    newestId: newest.short_id,
-    liveIsNewer: known && gitOk('merge-base', '--is-ancestor', 'HEAD', live),
+    liveIsNewer: has(live) && gitOk('merge-base', '--is-ancestor', 'HEAD', live),
     publicChanges,
-    withdrawnChanges,
+    undoneChanges,
+    resume,
     functionChanges,
   });
   if (functionChanges.length) console.log(`::warning::Payment functions changed in main but are not live: ${functionChanges.join(', ')}`);
+  if (decision.live) {
+    const sick = [];
+    for (const file of MUST_LOAD) if ((await look(`${LIVE_URL}/${pageUrl(file)}?look=${before.short_id}`)) === 'wrong') sick.push(file);
+    if (sick.length) throw new Error(`This version is already live, but these do not load: ${sick.join(', ')}. To put an earlier version back, run undo with its id.`);
+  }
   if (decision.action === 'skip') return say(`Not published. ${decision.reason}`);
   if (decision.action === 'hold') {
     // The merge that caused it already failed and told the owner. The 6-hour look stays quiet.
@@ -311,6 +324,7 @@ async function publish() {
 
   const { out, staged } = stage();
   console.log(`Publishing ${head.slice(0, 7)}: ${publicChanges.length > 40 ? `${publicChanges.length} files` : publicChanges.join(', ')}`);
+  if ((await liveDeployment()).id !== before.id) throw new Error('Someone changed the live version just now, so this publish stopped. Run it again.');
   const uploaded = upload(out, head);
   const made = await findUpload(head, new Set(deployments.map((d) => d.id)));
   if (!made) {
@@ -318,7 +332,7 @@ async function publish() {
     throw new Error(`The upload ${uploaded ? 'finished, but Cloudflare does not list the new version' : 'failed'}. Live now: ${now.short_id}${now.id === before.id ? ', the same as before' : ', check the site'}.`);
   }
   let problem = '';
-  let result = { bad: [], unseen: [], checked: 0 };
+  let result = { bad: [], unsure: [], checked: 0 };
   try {
     await waitForLive(made.id);
     result = await checkSite(made, staged, publicChanges);
@@ -327,7 +341,9 @@ async function publish() {
     problem = err.message;
   }
   if (problem) await putBack(made, before, problem);
-  if (result.unseen.length) console.log(`::warning::Only checked on Cloudflare's own address, not the live one: ${result.unseen.join(', ')}`);
+  if (result.unsure.length) {
+    throw new Error(`Published ${made.short_id}, but these could not be checked: ${result.unsure.join(', ')}. Look at ${LIVE_URL}. To undo it, run undo with ${before.short_id}.`);
+  }
   say(
     `Published ${head.slice(0, 7)} as ${made.short_id}. ${result.checked} files checked at ${LIVE_URL}. ` +
       `To undo it, run "Publish site" with undo set to ${before.short_id}.`,
@@ -339,9 +355,14 @@ async function undo(id) {
   const now = await liveDeployment();
   if (now.id === target.id) return say(`${target.short_id} is already live.`);
   await makeLive(target.id);
+  // A publish that was already uploading could land on top of this, so the undo stays and wins.
+  for (let i = 0; i < 12; i += 1) {
+    await sleep(10000);
+    if ((await liveDeployment()).id !== target.id) await makeLive(target.id);
+  }
   const seen = await look(`${LIVE_URL}/?undo=${target.short_id}`);
   if (seen === 'wrong') throw new Error(`${target.short_id} is live, but the home page does not load.`);
-  say(`Undone. ${target.short_id} (${commitOf(target).slice(0, 7)}) is live again. It was ${now.short_id}. Publishing waits until the undone change is reverted or fixed in main.`);
+  say(`Undone. ${target.short_id} (${commitOf(target).slice(0, 7)}) is live again. It was ${now.short_id}. Reverting the bad change in main publishes by itself. After any other fix, run "Publish site" with undo left empty.`);
 }
 
 async function status() {
@@ -359,7 +380,7 @@ function functions() {
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
-  if (command === 'publish') return publish();
+  if (command === 'publish') return publish({ resume: rest.includes('--resume') });
   if (command === 'undo') return undo(rest[0]);
   if (command === 'status') return status();
   if (command === 'functions') return functions();
