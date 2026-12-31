@@ -52,7 +52,7 @@ export const PROTECTED_RULES = [
   },
   {
     name: "build_deploy_deps_config_shell",
-    re: /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|bunfig\.toml|deno\.jsonc?|deno\.lock)$|(^|\/)(wrangler\.(toml|json|jsonc)|Dockerfile(\.[^/]+)?|\.dockerignore|docker-compose[^/]*\.ya?ml|CNAME|_headers|_redirects|sw\.js|netlify\.toml|vercel\.json)$|(^|\/)docker(\/|$)|(^|\/)(vite(\.[^/]+)?\.config\.(ts|js|mjs|cjs)|vitest\.config\.(ts|js|mjs|cjs)|tsconfig(\.[^/]+)?\.json|eslint\.config\.[^/]+|\.oxlintrc\.json|playwright(\.[^/]+)?\.config\.[^/]+)$|^index\.html$|^src\/routes\/__root\.tsx$|^src\/main\.tsx$|^src\/router\.tsx$|^scripts\//i,
+    re: /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|bunfig\.toml|deno\.jsonc?|deno\.lock)$|(^|\/)(wrangler\.(toml|json|jsonc)|Dockerfile(\.[^/]+)?|\.dockerignore|docker-compose[^/]*\.ya?ml|CNAME|_headers|_redirects|sw\.js|netlify\.toml|vercel\.json)$|(^|\/)docker(\/|$)|(^|\/)(vite(\.[^/]+)?\.config\.(ts|js|mjs|cjs)|vitest\.config\.(ts|js|mjs|cjs)|tsconfig(\.[^/]+)?\.json|eslint\.config\.[^/]+|\.oxlintrc\.json|playwright(\.[^/]+)?\.config\.[^/]+)$|^index\.html$|^src\/routes\/__root\.tsx$|^src\/main\.tsx$|^src\/router\.tsx$|^(scripts|release-notes)\//i,
   },
 ];
 

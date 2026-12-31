@@ -3,6 +3,7 @@
 // persists guest_payment_profiles in Supabase, lists Stripe saved cards & OVR stays.
 
 import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
+import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -48,24 +49,18 @@ async function verifyOilgateToken(authHeader: string | null) {
     let fullName = String(meta.full_name || meta.name || '').trim();
     let avatarUrl = typeof meta.avatar_url === 'string' ? meta.avatar_url : null;
     let avatarColor = typeof meta.avatar_color === 'string' ? meta.avatar_color : null;
-    try {
-      const meRes = await fetch(`${OGID_SUPABASE_URL}/functions/v1/oilgate-id/me`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (meRes.ok) {
-        const me = await meRes.json();
-        if (me?.person?.name) fullName = String(me.person.name).trim();
-        if (me?.person?.avatar_url) avatarUrl = String(me.person.avatar_url);
-        if (me?.person?.avatar_color) avatarColor = String(me.person.avatar_color);
-      }
-    } catch { /* optional */ }
+    const me = await readOilgateProfile(OGID_SUPABASE_URL, token);
+    if (me?.person?.name) fullName = String(me.person.name).trim();
+    if (me?.person?.avatar_url) avatarUrl = String(me.person.avatar_url);
+    if (me?.person?.avatar_color) avatarColor = String(me.person.avatar_color);
     return {
       id: String(u.id),
       email: String(u.email).trim().toLowerCase(),
       fullName,
       phone: String(u.phone || meta.phone || '').trim(),
       avatarUrl,
-      avatarColor
+      avatarColor,
+      isOwner: isOwnerProfile(me)
     };
   } catch {
     return null;
@@ -102,6 +97,8 @@ Deno.serve(async (req: Request) => {
 
   const ogUser = await verifyOilgateToken(req.headers.get('authorization'));
   if (!ogUser) return jsonResponse({ error: 'Valid Oilgate ID session required.' }, 401, origin);
+  // The owner's own emails get no guest account, so nothing below runs for them.
+  if (ogUser.isOwner) return jsonResponse(ownerAccountBody(ogUser, Deno.env.get('OVR_OWNER_HOME_URL')), 403, origin);
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
