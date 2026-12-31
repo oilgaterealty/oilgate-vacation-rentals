@@ -240,27 +240,29 @@ export function currentOgIdDest() {
   return safeOgIdDest(`${pathname}${query ? `?${query}` : ''}${/^#[\w-]+$/.test(hash) ? hash : ''}`);
 }
 
-function readPending() {
+/** The saved sign-in, once: reading it always erases it. Null when there is none or it is too old. */
+function takePending() {
   try {
     const raw = window.sessionStorage.getItem(PENDING_KEY);
-    if (!raw) return null;
-    const p = JSON.parse(raw);
+    window.sessionStorage.removeItem(PENDING_KEY);
+    const p = JSON.parse(raw || 'null');
     if (typeof p?.state !== 'string' || typeof p?.verifier !== 'string' || typeof p?.at !== 'number') return null;
-    if (Date.now() - p.at > PENDING_MAX_AGE_MS) return null;
-    return p;
+    return Date.now() - p.at > PENDING_MAX_AGE_MS ? null : p;
   } catch {
     return null;
   }
 }
 
-function takePending() {
-  const p = readPending();
-  try {
-    window.sessionStorage.removeItem(PENDING_KEY);
-  } catch {
-    // Storage blocked: nothing to remove.
-  }
-  return p;
+/** Erases the saved sign-in and answers the safe page it wanted. Also for a sign-in that was given up. */
+export function takePendingOgIdDest() {
+  return safeOgIdDest(takePending()?.dest ?? '/');
+}
+
+/** The same page without a guest's sealed link, which never goes to another tab. */
+function withoutGuestLink(dest) {
+  const url = new URL(dest, 'https://app.invalid');
+  url.searchParams.delete('g');
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 /** True from Sign Out until the next finished sign-in in this browser. */
@@ -356,18 +358,14 @@ export function finishOgIdSignIn(client, options = {}) {
 async function runFinish(client, options) {
   if (!captureOgIdReturn() || !captured) return { status: 'none', dest: '/' };
   const { code, state } = captured;
-  const pending = readPending();
+  const pending = takePending(); // one use, whatever happens next
   const dest = safeOgIdDest(pending?.dest ?? '/');
   // No verifier in this tab (a replayed or foreign return): refuse. Nothing is redeemed.
   if (!pending) return { status: 'error', reason: 'state_mismatch', dest };
-  if (!code || !state || !sameString(state, pending.state)) {
-    takePending();
-    return { status: 'error', reason: 'state_mismatch', dest };
-  }
+  if (!code || !state || !sameString(state, pending.state)) return { status: 'error', reason: 'state_mismatch', dest };
   const tokenHash = await redeemCode(code, pending.verifier, options);
-  takePending();
   if (!tokenHash) return { status: 'error', reason: 'redeem_failed', dest };
-  const { error } = await client.auth.verifyOtp({ token_hash: tokenHash, type: 'email' });
+  const { error } = await client.auth.verifyOtp({ token_hash: tokenHash, type: 'email' }).catch((err) => ({ error: err }));
   if (!error) {
     try {
       window.sessionStorage.removeItem(RESTART_KEY);
@@ -615,7 +613,7 @@ export function mountOgIdLoginCard(container, { returnPath, inline = false, busy
       stayed({
         tone: 'error',
         text: "Sign-in can't open inside this frame.",
-        link: { href: `${window.location.origin}${target}`, label: 'Open In A New Tab' }
+        link: { href: `${window.location.origin}${withoutGuestLink(target)}`, label: 'Open In A New Tab' }
       });
     }, () => stayed(DID_NOT_FINISH));
   }

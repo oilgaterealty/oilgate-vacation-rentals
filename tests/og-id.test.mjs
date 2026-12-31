@@ -171,6 +171,63 @@ test('finish: matching state redeems code + verifier once, verifyOtp gets the to
   assert.equal(win.sessionStorage.getItem('ogid:pending'), null, 'pending state is one use');
 });
 
+test('the saved sign-in is erased by the first read, also when it is too old, given up or fails', async () => {
+  const save = (win, at = Date.now()) => win.sessionStorage.setItem('ogid:pending', JSON.stringify({ state: 'S', verifier: 'V', app: kit.OG_ID_APP, dest: '/direct/checkout?g=sealed', at }));
+  let { win } = installWindow(`${ORIGIN}/`);
+  save(win);
+  assert.equal(kit.takePendingOgIdDest(), '/direct/checkout?g=sealed');
+  assert.equal(win.sessionStorage.getItem('ogid:pending'), null);
+  save(win, Date.now() - 16 * 60 * 1000);
+  assert.equal(kit.takePendingOgIdDest(), '/', 'too old: not used');
+  assert.equal(win.sessionStorage.getItem('ogid:pending'), null, 'too old: erased');
+  kit.resetOgIdKitForTests();
+  ({ win } = installWindow(`${ORIGIN}/ogid-callback#ogid_code=C&state=S`));
+  save(win);
+  win.sessionStorage.setItem('ogid:restarted', '1');
+  const client = fakeClient();
+  client.auth.verifyOtp = async () => { throw new Error('offline'); };
+  const result = await kit.finishOgIdSignIn(client, { fetchImpl: fakeFetch([{ status: 200, body: { token_hash: 'H' } }]).impl });
+  assert.equal(result.status, 'error');
+  assert.equal(result.dest, '/direct/checkout?g=sealed', 'trying again still comes back to the same page');
+});
+
+test('inside another site\u2019s frame, the new-tab link never carries a guest\u2019s sealed link', async () => {
+  const { win } = installWindow(`${ORIGIN}/direct/checkout?g=sealed.secret`, { framedBy: 'https://other.example' });
+  win.dispatchEvent = () => true;
+  win.addEventListener = () => {};
+  globalThis.CustomEvent ??= class { constructor(type, init) { this.type = type; Object.assign(this, init); } };
+  const clicks = {};
+  const container = {
+    innerHTML: '', isConnected: true, querySelectorAll: () => [],
+    querySelector: (sel) => ({ addEventListener: (_type, fn) => { clicks[sel] = fn; } })
+  };
+  globalThis.document = { getElementById: () => ({}) };
+  win.matchMedia = () => ({ matches: false });
+  win.navigator = {};
+  try {
+    kit.mountOgIdLoginCard(container, {});
+    clicks['[data-testid="ogl-ogid"]']();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.match(container.innerHTML, /Open In A New Tab/);
+    assert.doesNotMatch(container.innerHTML, /sealed/);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test('coming back to any page drops an unfinished sign-in\u2019s kept details, and keeps a finished one\u2019s for checkout', async () => {
+  const kept = await import('../assets/checkout-signin.js');
+  const store = memoryStorage();
+  const put = (extra) => store.setItem(kept.SIGNIN_DRAFT_KEY, JSON.stringify({ at: Date.now(), stay: 's', returnPath: '/x', ...extra }));
+  for (const [extra, stays] of [[{}, false], [{ signedIn: true, at: 1 }, false], [{ signedIn: true }, true]]) {
+    put(extra);
+    kept.dropUnfinishedSignInDraft(store);
+    assert.equal(store.getItem(kept.SIGNIN_DRAFT_KEY) !== null, stays);
+  }
+  const account = read('v5-preview/assets/og-account.js');
+  assert.match(account, /const forgetUnfinishedSignIn = \(\) => \{ takePendingOgIdDest\(\); dropUnfinishedSignInDraft\(\); \};\s+forgetUnfinishedSignIn\(\);/);
+  assert.match(account, /if \(e\.persisted\) \{ forgetUnfinishedSignIn\(\);/);
+});
 test('finish: wrong state or no pending sign-in redeems nothing', async () => {
   kit.resetOgIdKitForTests();
   let env = installWindow(`${ORIGIN}/ogid-callback#ogid_code=CODE123&state=WRONG`);

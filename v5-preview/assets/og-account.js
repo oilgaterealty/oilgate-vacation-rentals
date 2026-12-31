@@ -14,9 +14,10 @@ import {
   getOgIdClient,
   mountOgIdLoginCard,
   readStoredOgIdSession,
-  safeOgIdDest
+  safeOgIdDest,
+  takePendingOgIdDest
 } from '../../assets/og-id.js?v=20261231ogid2';
-import { clearSignInDraft } from '../../assets/checkout-signin.js?v=20261231ogid2';
+import { clearSignInDraft, dropUnfinishedSignInDraft } from '../../assets/checkout-signin.js?v=20261231ogid2';
 import { isInstalledApp, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231ogid2';
 
 const GUEST_PROFILE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-profile';
@@ -435,8 +436,11 @@ window.OilgateAccount = {
 function startSession() {
   // Another tab signed in or out (a null key means all storage was cleared).
   window.addEventListener('storage', (e) => { if (e.key === null || e.key === OG_ID_STORAGE_KEY) followStoredSession(); });
-  // The browser may bring this page back as it was before a sign-out somewhere else.
-  window.addEventListener('pageshow', (e) => { if (e.persisted) followStoredSession(); });
+  // Here again without a finished sign-in: nothing of it is kept, on a fresh load or after Back.
+  // After Back, someone may also have signed out somewhere else.
+  const forgetUnfinishedSignIn = () => { takePendingOgIdDest(); dropUnfinishedSignInDraft(); };
+  forgetUnfinishedSignIn();
+  window.addEventListener('pageshow', (e) => { if (e.persisted) { forgetUnfinishedSignIn(); followStoredSession(); } });
   // Checkout reads its own kept details; on any other page an unfinished sign-in's are dropped.
   if (!document.querySelector('[data-universal-checkout]')) clearSignInDraft();
   const fresh = takeFreshSignIn();

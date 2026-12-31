@@ -39,6 +39,12 @@ export function settleSignInDraft(signedIn, dest, storage) {
   else clearSignInDraft(storage);
 }
 
+/** Any page of this site is open again: what an unfinished or old sign-in left behind goes. */
+export function dropUnfinishedSignInDraft(storage) {
+  const draft = readDraft(storage);
+  if (!draft || draft.signedIn !== true || Date.now() - Number(draft.at) >= DRAFT_MAX_AGE_MS) clearSignInDraft(storage);
+}
+
 /** The kept details, once, after a finished sign-in for this same stay. Anything else is erased. */
 export function takeSignInDraft(stay, storage) {
   const draft = readDraft(storage);

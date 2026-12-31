@@ -346,6 +346,7 @@ export async function mountUniversalCheckout({
   const guestLink = await openGuestLink(window.location.search, resolvedConfig.guestLinkEndpoint);
   if (guestLink && !guestLink.ok) {
     signInHolds.release('loading');
+    clearSignInDraft();
     root.innerHTML = `
       <div class="up-panel up-link-problem" role="alert">
         <p>${escapeHtml(guestLink.error)}</p>

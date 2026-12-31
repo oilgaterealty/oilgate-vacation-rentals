@@ -1,6 +1,6 @@
 // /ogid-callback: finishes an OG-ID sign-in for this static site, then returns the person to the
 // page they started from (checkout keeps the chosen stay in that address).
-import { captureOgIdReturn, finishOgIdSignIn, getOgIdClient, mountOgIdLoginCard } from './og-id.js?v=20261231ogid2';
+import { captureOgIdReturn, finishOgIdSignIn, getOgIdClient, mountOgIdLoginCard, takePendingOgIdDest } from './og-id.js?v=20261231ogid2';
 import { settleSignInDraft } from './checkout-signin.js?v=20261231ogid2';
 
 // First thing: take the one-time code out of the address bar.
@@ -14,7 +14,7 @@ async function run() {
   try {
     result = await finishOgIdSignIn(await getOgIdClient());
   } catch {
-    result = { status: 'error', dest: pendingDest() };
+    result = { status: 'error', dest: takePendingOgIdDest() }; // the sign-in library itself could not load
   }
   if (result.status === 'restarting') return; // already on its way back to OG-ID
   settleSignInDraft(result.status === 'signed_in', result.dest);
@@ -24,11 +24,6 @@ async function run() {
     return;
   }
   mountOgIdLoginCard(root, { returnPath: result.dest, notices: [{ tone: 'error', text: 'OG-ID sign-in did not finish. Try again.' }] });
-}
-
-/** The page the person started from, when the sign-in library itself could not load. */
-function pendingDest() {
-  try { return JSON.parse(window.sessionStorage.getItem('ogid:pending') || '{}').dest || '/'; } catch { return '/'; }
 }
 
 run();
