@@ -1,6 +1,17 @@
 # Oilgate Vacation Rentals — Release Runbook (Round 8)
 
-> **Local test copy only.** Branch `fix/payment-gaps-r8`. Release requires explicit approval. Run the pre-release checks below before cutover.
+## How the site publishes now (since Dec 31, 2026)
+
+**Merging to `main` publishes the site.** `.github/workflows/publish-site.yml` runs the security gate and every test, uploads the allow-listed public files to Cloudflare Pages, then checks the live site. If the check fails it puts the previous version back and the run fails, which emails the owner. It looks again every 6 hours for a change whose publish never ran.
+
+- **Undo:** GitHub, Actions, **Publish site**, Run workflow, and put the earlier deployment id in **undo**. Each publish prints the id to use. An undone version stays off until its id is put back or a new change is merged, so take the bad change out of `main` too.
+- **Payment functions stay manual.** Publishing never touches Supabase. If payment pages and function code change together, publishing holds until the functions are released with Steps 1 and 2 below. Then put the released commit's full id in `release-notes/functions-live.txt` and merge it. That merge publishes the pages.
+- **GitHub down or locked:** the live site keeps running, because Cloudflare serves it. On the PC, run `release-notes/publish-without-github.ps1`. It takes the newest code from the GitLab copy, runs the tests and publishes with the same script. `-Undo <id>` puts an earlier version back.
+- **The key** is `CLOUDFLARE_PAGES_TOKEN` in the `live-site` environment on GitHub, which only `main` can use. It can edit Cloudflare Pages in the Oilgate Realty account and nothing else. It is saved in Oilgate Keys as `cloudflare-realty-pages-token`.
+
+The steps below are for payment function releases and for publishing by hand.
+
+> **Round 8 runbook.** Payment function releases require explicit approval. Run the pre-release checks below before cutover.
 
 No database schema migrations are required for this release. All atomic locking, operation journals, loyalty reservations, refund ledgers, review flags, and daily alert dedupe rows use the existing `public.ovr_payment_events` table.
 
@@ -8,8 +19,8 @@ No database schema migrations are required for this release. All atomic locking,
 
 - **Static site host:** **Cloudflare Pages** project **`oilgate-vacation-rentals`** in the **Oilgate Realty** Cloudflare account (`d89433a4f23085ae180ad50e3ad20812`, `oilgaterealty@gmail.com`'s Account).
   - **WARNING — WRONG ACCOUNT ON THIS PC:** The `wrangler` CLI currently signed in on this PC belongs to the **Oilgate AI** Cloudflare account (`4c883fbcb3e3d13215ee4bd3c777e91e`), **NOT** Oilgate Realty. Check `wrangler whoami` FIRST and **STOP** if it does not show `d89433a4f23085ae180ad50e3ad20812`.
-  - **NOT** GitHub Pages. Pushing to GitHub does not update the live site.
-- **Live now:** Cloudflare Pages deployment **`40311612`** (commit **`a97400b`**, Dec 31, 2026: `7c63a1e` plus the pre-filled guest links only). To undo it, roll back to deployment **`5a581570`** (commit **`7c63a1e`**). The Pepper changes merged Dec 28 (PRs 38, 39 and 42) are in `main` but not live yet. The Dec 27 release was `cb5300b5` (`373e5f2`).
+  - **NOT** GitHub Pages. GitHub publishes to Cloudflare through `publish-site.yml`.
+- **Live now:** run `node scripts/publish-site.mjs status`, or open the latest **Publish site** run. Releases before automatic publishing: `51533633` (commit `ea69636`, Dec 31, PRs 38, 39 and 42), `40311612` (`a97400b`, Dec 31, guest links), `5a581570` (`7c63a1e`, Dec 28), `cb5300b5` (`373e5f2`, Dec 27).
 - **Live domain:** `https://vacationrentals.oilgaterealty.com`
 - **Supabase project:** `Oilgate Realty` (`ylvgptemlfdjcnjmhgta`, org `rdkektyoqsegzpyqcldn`)
 - Deploy the functions below FIRST with their matching shared code. Verify recovery before serving the three public files. No schema or scheduler changes.
@@ -69,7 +80,7 @@ Smoke-check after function deploy:
 - `POST /functions/v1/auto-refund-deposits` with `{"dryRun":true}` returns `200` and writes zero rows.
 - `POST /functions/v1/guest-link` with `{"token":"x"}` returns `404`, and with `{"action":"create"}` and no bearer returns `401`.
 
-## Step 3 — Stage and upload static site to Cloudflare Pages SECOND (allow-list only)
+## Step 3 — Static site SECOND (merging to `main` does this; by hand only if needed)
 
 Never publish the repository root directly. The **only** allowed upload folder is the output of `release-notes/stage-site.mjs`, which enforces an explicit public allow-list and excludes all `.md` files, dotfiles, `tests/`, `supabase/`, `release-notes/`, `scripts/`, and agent files:
 
