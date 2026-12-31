@@ -20,7 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-site
+  # An undo never waits behind a publish, and a later publish can't push it out of the line.
+  group: publish-site${{ inputs.undo && '-undo' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -64,6 +65,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
           TESTED: ${{ github.sha }}
         run: |
-          # Publish exactly the commit that was tested. A newer commit has its own run.
-          git checkout --quiet --detach "$TESTED"
+          # Only the newest main, and only as tested. A newer commit has its own run.
+          if [ "$(git rev-parse HEAD)" != "$TESTED" ]; then
+            echo "Not published here. A newer change is in main and has its own run."
+            exit 0
+          fi
           node scripts/publish-site.mjs publish

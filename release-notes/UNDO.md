@@ -1,6 +1,6 @@
 # Oilgate Vacation Rentals — Rollback & Undo Runbook (Round 8)
 
-**To undo a site change:** GitHub, Actions, **Publish site**, Run workflow, and put the earlier deployment id in **undo**. If GitHub is down, run `release-notes/publish-without-github.ps1 -Undo <id>` on the PC. Then take the bad change out of `main`, because the next merge publishes `main` again. The rest of this file is for undoing the Round 8 payment release.
+**To undo a site change:** GitHub, Actions, **Publish site**, Run workflow, and put the earlier deployment id in **undo**. If GitHub is down, run `release-notes/publish-without-github.ps1 -Undo <id>` on the PC. Then revert or fix the bad change in `main`; publishing waits until that is done. If both fail, press **Rollback** on the earlier deployment in Cloudflare. The rest of this file is for undoing the Round 8 payment release.
 
 Restore Cloudflare Pages deployment `cb5300b5` (commit `373e5f2`) first. Check for cached `20261227r8` and `20261227r8b` clients. Keep `.github/workflows/ovr-auto-refund-deposits.yml` and Stripe’s `refund.failed` subscription active throughout reconciliation.
 

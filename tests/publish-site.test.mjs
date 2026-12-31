@@ -4,24 +4,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ACCOUNT_ID, PROJECT, decidePublish, findDeployment, isPaymentPage, judgeResponse } from '../scripts/publish-site.mjs';
+import { isAllowListedPublicFile } from '../release-notes/stage-site.mjs';
+import { ACCOUNT_ID, PROJECT, decidePublish, findDeployment, functionsToDeploy, isPaymentPage, judgeResponse } from '../scripts/publish-site.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
-const base = { head: 'new', deployedCommits: ['old'], publicChanges: ['styles.css'], functionChanges: [] };
+const base = { head: 'new', liveCommit: 'old', publicChanges: ['styles.css'], functionChanges: [] };
 
 test('publish: a changed public file goes live', () => {
   assert.equal(decidePublish(base).action, 'publish');
 });
 
 test('publish: a version that is live, undone, older or invisible to guests is left alone', () => {
-  assert.equal(decidePublish({ ...base, deployedCommits: ['new'], liveCommit: 'new' }).action, 'skip');
-  const undone = decidePublish({ ...base, deployedCommits: ['new', 'old'], liveCommit: 'old' });
+  assert.equal(decidePublish({ ...base, liveCommit: 'new' }).action, 'skip');
+  const undone = decidePublish({ ...base, newestCommit: 'new', newestId: 'bbbbbbbb' });
   assert.equal(undone.action, 'skip');
-  assert.match(undone.reason, /undone/);
+  assert.match(undone.reason, /undone.*bbbbbbbb/);
   assert.equal(decidePublish({ ...base, liveIsNewer: true }).action, 'skip');
-  assert.equal(decidePublish({ ...base, liveIsNewer: true, allowOlder: true }).action, 'publish');
   assert.equal(decidePublish({ ...base, publicChanges: [] }).action, 'skip');
+});
+
+test('publish: an undone change that is still in main never comes back by itself', () => {
+  const held = decidePublish({ ...base, newestCommit: 'bad', newestId: 'bbbbbbbb', withdrawnChanges: ['index.html'] });
+  assert.equal(held.action, 'hold');
+  assert.match(held.reason, /index\.html.*undo with bbbbbbbb/s);
+  assert.equal(decidePublish({ ...base, newestCommit: 'bad', withdrawnChanges: [] }).action, 'publish');
 });
 
 test('publish: payment pages wait for payment functions, other pages do not', () => {
@@ -31,8 +38,25 @@ test('publish: payment pages wait for payment functions, other pages do not', ()
   assert.match(held.reason, /functions-live\.txt/);
   assert.equal(decidePublish({ ...base, functionChanges }).action, 'publish');
   assert.equal(decidePublish({ ...base, publicChanges: ['direct/checkout.html'] }).action, 'publish');
-  for (const f of ['payments/payments-core.js', 'direct/checkout.html', 'deposit.html', 'deposit.js', 'deposit.css']) assert.ok(isPaymentPage(f), f);
+  for (const f of ['payments/payments-core.js', 'direct/checkout.html', 'deposit.html', 'deposit.js', 'deposit.css', 'account.html']) assert.ok(isPaymentPage(f), f);
   for (const f of ['index.html', 'v5-preview/assets/pepper.js']) assert.ok(!isPaymentPage(f), f);
+  // Anything public that calls a function has to be on the guarded list.
+  const files = execFileSync('git', ['ls-files', '-z'], { cwd: ROOT, encoding: 'utf8' }).split('\0').filter((f) => /\.(js|html)$/.test(f) && isAllowListedPublicFile(f));
+  const callers = files.filter((f) => read(f).includes('functions/v1'));
+  assert.ok(callers.length >= 3);
+  for (const f of callers) assert.ok(isPaymentPage(f), `${f} calls a payment function but is not guarded`);
+});
+
+test('functions: a shared file names every function that uses it', () => {
+  const sources = {
+    'supabase/functions/_shared/a.ts': '',
+    'supabase/functions/_shared/b.ts': "import { x } from './a.ts';",
+    'supabase/functions/one/index.ts': "import { y } from '../_shared/b.ts';",
+    'supabase/functions/two/index.ts': '',
+  };
+  assert.deepEqual(functionsToDeploy(['supabase/functions/_shared/a.ts'], sources), ['one']);
+  assert.deepEqual(functionsToDeploy(['supabase/functions/two/index.ts'], sources), ['two']);
+  assert.deepEqual(functionsToDeploy(['README.md'], sources), []);
 });
 
 test('publish: only a page we really saw go wrong counts as wrong', () => {

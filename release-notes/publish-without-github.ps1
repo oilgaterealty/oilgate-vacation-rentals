@@ -1,45 +1,64 @@
 # Publishes the site, or undoes it, when GitHub is down or the account is locked.
-# Takes the newest main from the GitLab copy, runs every test, then uses the same
-# publish script GitHub uses. Keys come from Oilgate Keys and are never printed.
+# Takes the newest main from the GitLab copy, runs the checks and every test, then uses
+# the same publish script GitHub uses. Keys come from Oilgate Keys and are never printed.
 #   .\publish-without-github.ps1              publish the GitLab copy's main
 #   .\publish-without-github.ps1 -Check       show what is live, change nothing
 #   .\publish-without-github.ps1 -Undo <id>   put an earlier version back
-param([string]$Undo, [switch]$Check)
+[CmdletBinding(DefaultParameterSetName = 'Publish')]
+param(
+  [Parameter(ParameterSetName = 'Undo', Mandatory)][ValidateNotNullOrEmpty()][string]$Undo,
+  [Parameter(ParameterSetName = 'Check', Mandatory)][switch]$Check
+)
 
 $ErrorActionPreference = 'Stop'
 Import-Module "$env:USERPROFILE\OilgateLocalTools\secrets\OilgateSecrets.psm1" -Force
-$work = Join-Path $env:TEMP "ovr-publish-$(Get-Date -Format yyyyMMddHHmmss)"
+$work = Join-Path $env:TEMP "ovr-publish-$([guid]::NewGuid().ToString('N'))"
 $repo = 'https://gitlab.com/oilgate-ai-group/oilgate-mirrors/oilgate-vacation-rentals.git'
-$pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("oauth2:$(Get-OilgateSecret 'gitlab-mirror-pat')"))
+$start = Get-Location
+$gitNames = 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'
+
+function Invoke-Checked([string]$Problem, [scriptblock]$Run) {
+  # Node and git write notes to stderr, which must not count as a failure by itself.
+  $ErrorActionPreference = 'Continue'
+  & $Run
+  if ($LASTEXITCODE) { throw $Problem }
+}
 
 try {
-  # Git reads these settings from the environment, so the key never shows in a command line.
-  $env:GIT_CONFIG_COUNT = '3'
-  $env:GIT_CONFIG_KEY_0 = 'http.https://gitlab.com/.extraHeader'; $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: Basic $pair"
-  $env:GIT_CONFIG_KEY_1 = 'credential.helper'; $env:GIT_CONFIG_VALUE_1 = ''
-  $env:GIT_CONFIG_KEY_2 = 'core.autocrlf'; $env:GIT_CONFIG_VALUE_2 = 'false'
-  git clone --quiet --branch main $repo $work
-  if ($LASTEXITCODE) { throw 'The GitLab copy could not be downloaded.' }
-  Remove-Item Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0
-  $env:GIT_CONFIG_COUNT = '0'
+  try {
+    # Git reads the key from the environment, so it never shows in a command line.
+    $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("oauth2:$(Get-OilgateSecret 'gitlab-mirror-pat')"))
+    $env:GIT_CONFIG_COUNT = '1'
+    $env:GIT_CONFIG_KEY_0 = 'http.https://gitlab.com/.extraHeader'
+    $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: Basic $pair"
+    # github-main is used when the GitLab copy's own main had drifted from GitHub.
+    $branch = 'main'
+    if (git -c credential.helper= ls-remote --heads $repo github-main) { $branch = 'github-main' }
+    Invoke-Checked 'The GitLab copy could not be downloaded.' {
+      git -c credential.helper= -c core.autocrlf=false clone --quiet --branch $branch $repo $work
+    }
+  } finally {
+    $pair = $null
+    foreach ($name in $gitNames) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+  }
   Set-Location $work
+  git config core.autocrlf false
   Write-Host "GitLab copy: $(git log -1 --format='%h %cd %s')"
 
-  if (-not $Undo -and -not $Check) {
-    node .github/scripts/oilgate-security-gate-check.mjs
-    if ($LASTEXITCODE) { throw 'The security check failed. Nothing was published.' }
-    node --test (Get-ChildItem tests -Filter *.test.mjs | ForEach-Object { "tests/$($_.Name)" }) | Select-Object -Last 9
-    if ($LASTEXITCODE) { throw 'Tests failed. Nothing was published.' }
+  if ($PSCmdlet.ParameterSetName -eq 'Publish') {
+    Invoke-Checked 'The security check failed. Nothing was published.' { node .github/scripts/oilgate-security-gate-check.mjs }
+    $tests = @('.github/scripts/stitch-loop-path-guard.test.mjs') + (Get-ChildItem tests -Filter *.test.mjs | ForEach-Object { "tests/$($_.Name)" })
+    Invoke-Checked 'Tests failed. Nothing was published.' { node --test @tests | Select-Object -Last 9 }
   }
 
   $env:CLOUDFLARE_API_TOKEN = Get-OilgateSecret 'cloudflare-realty-pages-token'
-  if ($Check) { node scripts/publish-site.mjs status }
-  elseif ($Undo) { node scripts/publish-site.mjs undo $Undo }
-  else { node scripts/publish-site.mjs publish }
-  if ($LASTEXITCODE) { throw 'It did not finish. Read the message above.' }
+  Invoke-Checked 'It did not finish. Read the message above.' {
+    if ($Check) { node scripts/publish-site.mjs status }
+    elseif ($Undo) { node scripts/publish-site.mjs undo $Undo }
+    else { node scripts/publish-site.mjs publish }
+  }
 } finally {
-  $env:CLOUDFLARE_API_TOKEN = $null
-  $env:GIT_CONFIG_COUNT = $null
-  Set-Location $env:USERPROFILE
+  Remove-Item Env:CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
+  Set-Location $start
   if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 }
