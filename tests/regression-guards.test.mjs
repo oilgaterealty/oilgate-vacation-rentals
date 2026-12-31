@@ -355,8 +355,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
   'account.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261231acct3'), `${rel} must cache-bust og-account.css?v=20261231acct3`);
-    assert.ok(html.includes('og-account.js?v=20261231acct3'), `${rel} must cache-bust og-account.js?v=20261231acct3`);
+    assert.ok(html.includes('og-account.css?v=20261231acct4'), `${rel} must cache-bust og-account.css?v=20261231acct4`);
+    assert.ok(html.includes('og-account.js?v=20261231acct4'), `${rel} must cache-bust og-account.js?v=20261231acct4`);
   }
 });
 
@@ -543,7 +543,7 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
 
   assert.ok(acctHtml.includes('data-acct-root'), 'account.html must render [data-acct-root]');
-  assert.ok(acctHtml.includes('assets/account.js?v=20261231acct3'), 'account.html must load assets/account.js');
+  assert.ok(acctHtml.includes('assets/account.js?v=20261231acct4'), 'account.html must load assets/account.js');
   assert.ok(acctJs.includes('https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account'), 'account.js must call live guest-account Edge Function');
   assert.ok(!/preview_signed_in|Jordan Taylor|example\.com/.test(acctJs), 'account.js must carry no sample guest');
   assert.ok(acctJs.includes('100 pts/$1 earned') && acctJs.includes('2,000 pts = $1 redeemed'), 'account.js must display exact loyalty rules');
