@@ -120,4 +120,4 @@ Preserve all journal rows. No function deletion or database rollback is required
 
 ## Guest links (`guest-link`)
 
-Rolling back the static site makes sealed `#g=` links open a blank checkout. Resend those guests a plain deposit link. Leave the `guest-link` function deployed. It holds no data and moves no money.
+Rolling back the static site makes sealed `?g=` links open a blank checkout. Resend those guests a plain deposit link. Leave the `guest-link` function deployed. It holds no data and moves no money.

@@ -19,7 +19,7 @@ Oilgate Vacation Rentals runs **Option A with zero manual refunds on clean stays
 5. **Links we send a guest: always make them with `scripts/guest-link.mjs`.**
    - `node scripts/guest-link.mjs deposit B12345678` or `node scripts/guest-link.mjs quote B12345678`. For a quote to someone who is not in Lodgify yet, pass `--stay --checkin --checkout --guests --name --email --phone`.
    - The link opens checkout with the home, dates, guest count, booking number, name, email and phone filled in, so the guest only accepts the terms and pays. The script lists anything we do not have. It needs `OVR_LINK_SECRET`, which can only make and open these links.
-   - The address holds one sealed code (`#g=...`). It shows no guest detail, is never sent to a server log, and stops working if changed. Name, email and phone come from Lodgify through the `guest-link` function when the guest opens it. A deposit link ends three days after checkout, a quote link at the end of the check-in day.
+   - The address holds one sealed code (`?g=...`). It shows no guest detail and stops working if changed. Name, email and phone come from Lodgify through the `guest-link` function when the guest opens it. A deposit link ends with the check-out day and a quote link with the check-in day. If a stay is extended, send a new one. No link is made for a deposit that is already paid or a quote whose dates are taken.
    - Anyone holding the link can see that guest's name, email and phone, so send it only to the guest.
 6. **Older plain deposit links (still work, guest types their details):**
    - Send guests booked via Airbnb, Vrbo, Booking.com, or Lodgify to:

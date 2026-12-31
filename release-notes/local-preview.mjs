@@ -126,6 +126,7 @@ const fakeFetchImpl = async (url) => {
     if (!stay) return createJsonResponse([], 200);
     return createJsonResponse(buildLodgifyQuotePayload({ ...stay, guests }));
   }
+  if (u.hostname === 'db.preview.invalid') return createJsonResponse([]);
   if (u.hostname === 'api.lodgify.com' && u.pathname.startsWith('/v2/reservations/bookings/')) {
     const id = Number(u.pathname.split('/').pop());
     // Made-up guest. B10000001 is a paid Booking.com stay, B10000002 an open quote request.
@@ -241,11 +242,12 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/guest-link') {
       const chunks = [];
       for await (const c of req) chunks.push(c);
+      const linkEnv = (key) => previewEnv(key) || (key.startsWith('SUPABASE_') ? 'https://db.preview.invalid' : undefined);
       const webRes = await handleGuestLink(new Request(`http://${HOST}:${PORT}${p}`, {
         method: req.method || 'POST',
         headers: { authorization: req.headers.authorization || '' },
         ...(chunks.length ? { body: Buffer.concat(chunks) } : {})
-      }), { fetchImpl: fakeFetchImpl, env: previewEnv });
+      }), { fetchImpl: fakeFetchImpl, env: linkEnv });
       return sendJson(res, webRes.status, await webRes.json());
     }
 

@@ -113,6 +113,7 @@ export function cleanGuest(raw: { name?: unknown; email?: unknown; phone?: unkno
 
 export interface LodgifyGuestBooking {
   reservation: string;
+  otherReferences: string[]; // how older links and payments may have named this booking
   status: string;
   active: boolean;
   channel: string;
@@ -154,6 +155,7 @@ export async function readLodgifyBooking(
       status: 'found',
       booking: {
         reservation: `B${bookingId}`,
+        otherReferences: [bookingId, String(raw.external_booking || '')].filter((r) => /^[A-Za-z0-9._-]{4,80}$/.test(r)),
         status: String(raw.status || ''),
         active: raw.status !== 'Declined' && !raw.is_deleted && !raw.canceled_at,
         channel: CHANNEL_BY_SOURCE[String(raw.source || '')] || 'lodgify',

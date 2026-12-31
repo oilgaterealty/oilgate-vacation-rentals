@@ -2,10 +2,10 @@
 // create (needs OVR_LINK_SECRET as the bearer): makes a deposit or quote link for one guest.
 // open (guest): turns the code in that link into the stay and the guest's own details.
 // OVR_LINK_SECRET can only make and open these links. It has no database, payment or refund access.
-import { LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
+import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
 import {
   cleanGuest, openGuestLinkToken, readLodgifyBooking, sealGuestLink,
-  type GuestDetails, type GuestLinkKind, type StayDetails
+  type GuestDetails, type GuestLinkKind, type LodgifyGuestBooking, type StayDetails
 } from '../_shared/guest-link.ts';
 
 const SITE = 'https://vacationrentals.oilgaterealty.com';
@@ -14,7 +14,8 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:4173',
   'http://localhost:4173'
 ]);
-const DAY_MS = 86_400_000;
+// A day ends at midnight in Akron, which is 5:00 UTC in winter.
+const AKRON_DAY_END_MS = 29 * 3_600_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 30;
 const ipHits = new Map<string, number[]>();
@@ -70,6 +71,34 @@ function stayProblem(stay: StayDetails): string {
   return '';
 }
 
+function guestCountProblem(kind: GuestLinkKind, stay: StayDetails): boolean {
+  return kind === 'quote' && !(Number.isInteger(stay.guests) && stay.guests >= 1 && stay.guests <= 6);
+}
+
+// Checkout blocks a second deposit for the same home and booking number. This also catches one paid
+// before the guest was moved to another home, or under another number for the same booking.
+async function depositPaid(
+  booking: LodgifyGuestBooking,
+  env: (key: string) => string | undefined,
+  fetchImpl: typeof fetch
+): Promise<boolean | null> {
+  const url = env('SUPABASE_URL');
+  const key = env('SUPABASE_SERVICE_ROLE_KEY');
+  if (!url || !key) return null;
+  const refs = [booking.reservation, ...booking.otherReferences].map((r) => `"${r}"`).join(',');
+  const query = new URLSearchParams({
+    lodgify_reservation_id: `in.(${refs})`,
+    deposit_status: 'not.in.(pending,failed,refunded_full)',
+    select: 'deposit_status',
+    limit: '1'
+  });
+  const res = await fetchImpl(`${url}/rest/v1/ovr_security_deposits?${query}`, {
+    headers: { apikey: key, Authorization: `Bearer ${key}` }
+  }).catch(() => null);
+  const rows = res?.ok ? await res.json().catch(() => null) : null;
+  return Array.isArray(rows) ? rows.length > 0 : null;
+}
+
 function mergeGuest(first: Partial<GuestDetails> | undefined, then: GuestDetails | undefined): GuestDetails {
   return {
     name: first?.name || then?.name || '',
@@ -120,11 +149,14 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
       stay = found.booking.stay;
       guest = mergeGuest(claims.guest, found.booking.guest);
       if (claims.kind === 'deposit') {
+        const paid = await depositPaid(found.booking, env, fetchImpl);
+        if (paid === null) return json({ ok: false, code: 'booking_unavailable', retryable: true, error: 'We couldn\u2019t load your booking. Please try again.' }, 503, origin);
+        if (paid) return json({ ok: false, code: 'deposit_paid', error: 'Your deposit is already paid.' }, 409, origin);
         reservation = found.booking.reservation;
         channel = found.booking.channel;
       }
     }
-    if (!stay || stayProblem(stay)) {
+    if (!stay || stayProblem(stay) || guestCountProblem(claims.kind, stay)) {
       return json({ ok: false, code: 'link_invalid', error: 'This link isn\u2019t complete. Message us for a new one.' }, 404, origin);
     }
     return json({ ok: true, kind: claims.kind, stay, reservation, channel, guest }, 200, origin);
@@ -151,27 +183,38 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
     checkout: String(body.checkout ?? ''), guests: Number(body.guests ?? 0)
   };
   let guest = given;
+  if (bookingId && ['stay', 'checkin', 'checkout', 'guests'].some((k) => body[k] != null)) {
+    return json({ ok: false, error: 'Home, dates and guest count come from the booking. Change them in Lodgify first.' }, 400, origin);
+  }
   if (bookingId) {
     const found = await readLodgifyBooking(bookingId, lodgifyKey, fetchImpl);
     if (found.status === 'unavailable') return json({ ok: false, retryable: true, error: 'Lodgify did not answer. Try again.' }, 503, origin);
     if (found.status === 'not_found') return json({ ok: false, error: 'Lodgify has no such booking for our homes.' }, 404, origin);
     if (!found.booking.active) return json({ ok: false, error: 'That booking is declined or cancelled.' }, 409, origin);
     if (kind === 'quote' && found.booking.status === 'Booked') {
-      return json({ ok: false, error: 'That stay is already booked, so checkout would refuse the dates. Send a deposit link instead.' }, 409, origin);
+      return json({ ok: false, error: 'That stay is already booked. Send a deposit link instead.' }, 409, origin);
+    }
+    if (kind === 'deposit') {
+      const paid = await depositPaid(found.booking, env, fetchImpl);
+      if (paid === null) return json({ ok: false, retryable: true, error: 'Could not check for a paid deposit. Try again.' }, 503, origin);
+      if (paid) return json({ ok: false, error: 'That deposit is already paid.' }, 409, origin);
     }
     stay = found.booking.stay;
     guest = mergeGuest(given, found.booking.guest);
-  } else if (!Number.isInteger(stay.guests) || stay.guests < 1 || stay.guests > 6) {
-    return json({ ok: false, error: 'guests must be 1 to 6.' }, 400, origin);
   }
-  const problem = stayProblem(stay);
+  const problem = stayProblem(stay) || (guestCountProblem(kind, stay) ? 'A quote needs 1 to 6 guests.' : '');
   if (problem) return json({ ok: false, error: problem }, 400, origin);
 
-  // A deposit link lasts until three days after checkout, a quote until the end of the check-in day.
-  const expMs = kind === 'deposit'
-    ? Date.parse(`${stay.checkout}T00:00:00Z`) + 3 * DAY_MS
-    : Date.parse(`${stay.checkin}T00:00:00Z`) + DAY_MS;
+  // Checkout stops taking a deposit after the check-out day and a stay after the check-in day.
+  const lastDay = kind === 'deposit' ? stay.checkout : stay.checkin;
+  const expMs = Date.parse(`${lastDay}T00:00:00Z`) + AKRON_DAY_END_MS;
   if (expMs <= nowMs) return json({ ok: false, error: 'Those dates have passed.' }, 409, origin);
+
+  if (kind === 'quote') {
+    const open = await checkLodgifyAvailability(stay.propertyId, stay.checkin, stay.checkout, lodgifyKey, fetchImpl);
+    if (open.degraded) return json({ ok: false, retryable: true, error: 'Lodgify did not answer. Try again.' }, 503, origin);
+    if (!open.available) return json({ ok: false, error: 'Those dates are not open on the calendar.' }, 409, origin);
+  }
 
   const token = await sealGuestLink({
     kind,
@@ -182,7 +225,7 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
   const missing = (['name', 'email', 'phone'] as const).filter((k) => !guest[k]);
   return json({
     ok: true,
-    url: `${SITE}/direct/checkout#g=${token}`,
+    url: `${SITE}/direct/checkout?g=${token}`,
     expiresAt: new Date(expMs).toISOString(),
     home: LODGIFY_ROOM_TYPES[stay.propertyId].name,
     checkin: stay.checkin,
