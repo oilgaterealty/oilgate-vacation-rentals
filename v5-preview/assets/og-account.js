@@ -1,24 +1,33 @@
-// OG-ID — Universal 27px Account Circle + Real Supabase Auth & Guest Profile
-// Connects directly to canonical OG-ID (qapbcjvcslablonfpuyd.supabase.co)
-// and persists guest profile / Stripe customer / stays on Oilgate Realty Supabase.
+// OG-ID: universal 27px account circle, account menu and the shared OG-ID sign-in card.
+// Sign-in and the session live on the OG-ID hub through ../../assets/og-id.js. The guest profile,
+// Stripe customer and stays stay on Oilgate Realty Supabase.
+// Stay signed in: the session saved in this browser decides who is signed in. A slow or failed
+// check never removes it; only Sign Out here, Sign Out in another tab, or the hub saying the
+// session has ended does.
 
-const OGID_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
-const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
+import {
+  OG_ID_STORAGE_KEY,
+  currentOgIdDest,
+  endOgIdSession,
+  fetchOgIdUser,
+  forgetOgIdSession,
+  getOgIdClient,
+  mountOgIdLoginCard,
+  readStoredOgIdSession,
+  safeOgIdDest
+} from '../../assets/og-id.js?v=20261231ogid2';
+import { isInstalledApp, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231ogid2';
+
 const GUEST_PROFILE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-profile';
-const STORAGE_KEY = 'ogid:ovr:session:v1';
+const APP_NAME = 'Oilgate Vacation Rentals';
+const TOKEN_WAIT_MS = 8000;
+const PROFILE_WAIT_MS = 8000;
+const FRESH_KEY = 'ovr_fresh_signin'; // set by /ogid-callback, used once
 
 const BLANK_AVATAR_SVG =
   '<svg viewBox="0 0 24 24" aria-hidden="true">' +
   '<circle cx="12" cy="8.5" r="4.2" fill="#000000"/>' +
   '<path d="M4.5 20.5c0-4.1 3.4-6.8 7.5-6.8s7.5 2.7 7.5 6.8" fill="#000000"/>' +
-  '</svg>';
-
-const GOOGLE_G_SVG =
-  '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">' +
-  '<path fill="#4285F4" d="M21.8 12.2c0-.7-.1-1.4-.2-2H12v3.9h5.5c-.2 1.3-1 2.4-2.1 3.1v2.6h3.4c2-1.8 3-4.5 3-7.6z"/>' +
-  '<path fill="#34A853" d="M12 22c2.8 0 5.1-.9 6.8-2.5l-3.4-2.6c-.9.6-2.1 1-3.4 1-2.6 0-4.9-1.8-5.7-4.2H2.8v2.7C4.5 19.8 8 22 12 22z"/>' +
-  '<path fill="#FBBC05" d="M6.3 13.7c-.2-.6-.3-1.2-.3-1.7s.1-1.2.3-1.7V7.6H2.8C2.1 9 1.7 10.4 1.7 12s.4 3 1.1 4.4l3.5-2.7z"/>' +
-  '<path fill="#EA4335" d="M12 6.1c1.5 0 2.9.5 3.9 1.5l2.9-2.9C17.1 3.1 14.8 2 12 2 8 2 4.5 4.2 2.8 7.6l3.5 2.7C7.1 7.9 9.4 6.1 12 6.1z"/>' +
   '</svg>';
 
 function esc(v) {
@@ -36,59 +45,59 @@ function initialsOf(name, email) {
   return e ? e[0].toUpperCase() : 'OG';
 }
 
-function readStoredSession() {
-  try { const raw = localStorage.getItem(STORAGE_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; }
-}
-function writeStoredSession(session) {
-  try {
-    if (session) localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
-    else localStorage.removeItem(STORAGE_KEY);
-  } catch { /* ignore */ }
+/** Resolves to the value, or to `fallback` when it takes longer than `ms` (never throws). */
+function withTimeout(promise, ms, fallback) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      () => { clearTimeout(timer); resolve(fallback); }
+    );
+  });
 }
 
 const listeners = new Set();
-const state = { session: null, profile: null, savedCards: [], stays: [] };
+const state = { session: readStoredOgIdSession(), profile: null, savedCards: [], stays: [] };
+let person = 0; // goes up whenever who is signed in changes, so a late answer is dropped
 
-// Every sign-in and sign-out starts a new session number, so an answer that
-// arrives late for an earlier session is ignored.
-let sessionNumber = 0;
-function startSession(session) {
-  sessionNumber += 1;
-  state.session = session; state.profile = null; state.savedCards = []; state.stays = [];
+function clearAccountData() {
+  person += 1;
   profileCheck = null;
-  writeStoredSession(session);
+  state.profile = null; state.savedCards = []; state.stays = [];
 }
 
 // The server decides owner or guest (guest-profile answers 403 owner_account).
 // session.owner is its last answer: unset = not asked yet, null = guest,
 // { home, email, name } = owner. The page asks again on every load.
-let profileCheck = null; // { promise, done }: done once the server has answered owner or guest
+let profileCheck = null; // { promise, done, settled }: done once the server has answered owner or guest
 const isOwner = () => Boolean(state.session?.access_token && state.session.owner);
 const ownerHome = () => {
   const url = isOwner() ? String(state.session.owner.home || '') : '';
   return url.startsWith('https://') ? url : null;
 };
-function setOwner(owner) {
-  state.session = { ...state.session, owner };
-  writeStoredSession(state.session);
+
+/** Adds to the session as it is saved right now (it may have been renewed). */
+function saveOnSession(more) {
+  const saved = readStoredOgIdSession();
+  if (!saved) return;
+  state.session = { ...saved, ...more };
+  try { window.localStorage.setItem(OG_ID_STORAGE_KEY, JSON.stringify(state.session)); } catch { /* storage blocked */ }
+}
+const setOwner = (owner) => saveOnSession({ owner });
+
+// A session saved by the older Google sign-in has no user in it. The join date comes from OG-ID.
+async function loadUser(token, who, signal) {
+  if (state.session?.user?.created_at) return;
+  const user = await fetchOgIdUser(token, signal);
+  if (user?.id && who === person) saveOnSession({ user });
 }
 
-// The rest of the site never gets an owner's token. While the first answer for a
-// session is on its way, wait for it.
-async function getToken() {
-  for (let check; state.session?.owner === undefined && check !== profileCheck;) {
-    check = profileCheck;
-    await check?.promise;
-  }
-  return isOwner() ? null : refreshSessionIfNeeded();
-}
-
-// To the rest of the site an owner is not a signed-in guest.
+/** To the rest of the site an owner is not a signed-in guest. */
 function getState() {
   if (isOwner()) {
     return {
       signedIn: false, user: null, profile: null, savedCards: [], stays: [],
-      owner: true, ownerChecked: Boolean(profileCheck?.done), ownerHome: ownerHome()
+      owner: true, ownerChecked: Boolean(profileCheck?.done), ownerAsked: Boolean(profileCheck?.settled), ownerHome: ownerHome()
     };
   }
   return {
@@ -106,112 +115,106 @@ function notify() {
   window.dispatchEvent(new CustomEvent('og-account:changed', { detail: snapshot }));
 }
 
-async function authFetch(path, opts = {}) {
-  const res = await fetch(`${OGID_URL}${path}`, {
-    ...opts,
-    headers: { 'apikey': OGID_ANON_KEY, 'Content-Type': 'application/json', ...(opts.headers || {}) }
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error_description || data.msg || data.error || `Auth error (${res.status})`);
-  return data;
+/** Who a saved session belongs to; '' when it does not say (sessions saved by the older page). */
+const whoIs = (session) => session?.user?.id || session?.user?.email || '';
+
+/** Follows the session saved in this browser (sign-in, sign-out, another tab, a renewal). */
+function followStoredSession() {
+  const next = readStoredOgIdSession();
+  const before = state.session;
+  state.session = next;
+  if (!next) {
+    forgetOgIdSession();
+    if (before) { clearAccountData(); notify(); }
+    return;
+  }
+  if (!before || (whoIs(before) && whoIs(next) && whoIs(before) !== whoIs(next))) {
+    clearAccountData();
+    notify();
+    loadGuestProfile();
+  } else if (next.owner === undefined && before.owner !== undefined) {
+    setOwner(before.owner); // a renewal saves the session without the mark
+  }
 }
 
-let refreshing = null;
-async function refreshSessionIfNeeded() {
-  const s = state.session;
-  if (!s?.access_token) return null;
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (s.expires_at && s.expires_at > nowSec + 60) return s.access_token;
-  if (!s.refresh_token) return s.access_token;
-  if (refreshing?.session !== sessionNumber) {
-    refreshing = { session: sessionNumber, promise: refreshSession(s, sessionNumber, nowSec) };
-  }
-  const mine = refreshing;
-  try { return await mine.promise; } finally { if (refreshing === mine) refreshing = null; }
+/**
+ * This person's current access token, renewed when needed, or null when there is none or the
+ * check did not answer in time. A null here never signs anyone out.
+ */
+async function currentToken() {
+  const saved = readStoredOgIdSession();
+  if (!saved) { followStoredSession(); return null; }
+  if (Number(saved.expires_at) > Math.floor(Date.now() / 1000) + 60) return saved.access_token;
+  const who = person;
+  const answer = await withTimeout(getOgIdClient().then((client) => client.auth.getSession()), TOKEN_WAIT_MS, null);
+  if (who !== person) return null;
+  followStoredSession();
+  return state.session ? answer?.data?.session?.access_token || null : null;
 }
 
-async function refreshSession(s, number, nowSec) {
-  try {
-    const next = await authFetch('/auth/v1/token?grant_type=refresh_token', {
-      method: 'POST',
-      body: JSON.stringify({ refresh_token: s.refresh_token })
-    });
-    if (number !== sessionNumber) return null;
-    state.session = {
-      ...state.session,
-      access_token: next.access_token,
-      refresh_token: next.refresh_token || s.refresh_token,
-      expires_at: next.expires_at || (nowSec + Number(next.expires_in || 3600)),
-      user: next.user || s.user
-    };
-    writeStoredSession(state.session);
-    return state.session.access_token;
-  } catch {
-    if (number === sessionNumber) startSession(null);
-    return null;
+/**
+ * The token for the rest of the site, which never gets an owner's. While the first answer for a
+ * session is on its way, wait for it.
+ */
+async function getToken() {
+  for (let check; state.session && state.session.owner === undefined && check !== profileCheck;) {
+    check = profileCheck;
+    await check?.promise;
   }
+  return isOwner() ? null : currentToken();
 }
 
 function loadGuestProfile() {
-  const check = { done: false };
+  const check = { done: false, settled: false };
   profileCheck = check;
   check.promise = askForProfile(check);
   return check.promise;
 }
 
-// A Google sign-in hands over a session with no user in it. The join date and email come from OG-ID.
-async function loadUser(token, number) {
-  if (state.session?.user?.created_at) return;
-  try {
-    const user = await authFetch('/auth/v1/user', { headers: { 'Authorization': `Bearer ${token}` }, signal: AbortSignal.timeout?.(8000) });
-    if (number !== sessionNumber || !user?.id) return;
-    state.session = { ...state.session, user };
-    writeStoredSession(state.session);
-  } catch { /* the page works without it */ }
-}
-
 async function askForProfile(check) {
-  const number = sessionNumber;
-  const token = await refreshSessionIfNeeded();
-  if (!token) {
-    if (state.session) return null;
-    state.profile = null; state.savedCards = []; state.stays = [];
-    notify();
-    return null;
+  const who = person;
+  const token = await currentToken();
+  if (!state.session || who !== person) return null;
+  if (token) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROFILE_WAIT_MS);
+    try {
+      const [res] = await Promise.all([
+        fetch(GUEST_PROFILE_URL, { headers: { 'Authorization': `Bearer ${token}` }, signal: controller.signal }),
+        loadUser(token, who, controller.signal)
+      ]);
+      const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
+      if (who !== person) return null;
+      if (res.ok) {
+        setOwner(null);
+        check.done = check.settled = true;
+        state.profile = data.profile || null;
+        state.savedCards = Array.isArray(data.savedCards) ? data.savedCards : [];
+        state.stays = Array.isArray(data.stays) ? data.stays : [];
+        notify();
+        return data;
+      }
+      if (res.status === 403 && data.error === 'owner_account') {
+        setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
+        check.done = true;
+      }
+    } catch { /* fallback below */ } finally { clearTimeout(timer); }
+    if (who !== person) return null;
   }
-  try {
-    const [res] = await Promise.all([
-      fetch(GUEST_PROFILE_URL, { headers: { 'Authorization': `Bearer ${token}` }, signal: AbortSignal.timeout?.(8000) }),
-      loadUser(token, number)
-    ]);
-    const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
-    if (number !== sessionNumber) return null;
-    if (res.ok) {
-      setOwner(null);
-      check.done = true;
-      state.profile = data.profile || null;
-      state.savedCards = Array.isArray(data.savedCards) ? data.savedCards : [];
-      state.stays = Array.isArray(data.stays) ? data.stays : [];
-      notify();
-      return data;
-    }
-    if (res.status === 403 && data.error === 'owner_account') {
-      setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
-      check.done = true;
-    }
-  } catch { /* fallback */ }
-  if (number !== sessionNumber) return null;
-  const u = state.session?.user || {};
-  const meta = u.user_metadata || {};
-  const owner = state.session?.owner || {};
-  state.profile = {
-    ogidUserId: u.id || '', email: owner.email || u.email || '',
-    fullName: owner.name || meta.full_name || meta.name || '', phone: u.phone || meta.phone || '',
-    stripeCustomerId: null, avatarUrl: meta.avatar_url || null, avatarColor: meta.avatar_color || null
-  };
+  check.settled = true;
+  if (!state.profile || isOwner()) {
+    const u = state.session?.user || {};
+    const meta = u.user_metadata || {};
+    const owner = state.session?.owner || {};
+    state.profile = {
+      ogidUserId: u.id || '', email: owner.email || u.email || '',
+      fullName: owner.name || meta.full_name || meta.name || '', phone: u.phone || meta.phone || '',
+      stripeCustomerId: null, avatarUrl: meta.avatar_url || null, avatarColor: meta.avatar_color || null
+    };
+  }
   if (isOwner()) { state.savedCards = []; state.stays = []; }
   notify();
-  return { profile: state.profile, savedCards: [], stays: [] };
+  return { profile: state.profile, savedCards: state.savedCards, stays: state.stays };
 }
 
 // Right after a sign-in: guests stay on the page, the owner goes to the back end.
@@ -222,55 +225,14 @@ async function finishSignIn() {
   if (home && !/\/account(\.html)?$/.test(window.location.pathname)) window.location.assign(home);
 }
 
-// Where the link in a sign-in email brings the guest: this same page, with the stay as it is
-// on the checkout form now. Only known booking details go along, never a payment's own.
-// A guest who has paid, or is back from a payment or photo ID, goes to their account instead
-// of a fresh payment form. So does one on a sealed guest link: that link alone opens the
-// guest's details, so it never goes into an email.
-function emailReturnAddress(href, doc) {
-  const from = new URL(href);
-  const old = from.searchParams;
-  const account = `${from.origin}/account`;
-  const isHidden = selector => Boolean(doc.querySelector(selector)?.hidden);
-  if (/\/account(\.html)?$/.test(from.pathname)) return account;
-  if (['payment_intent', 'payment_intent_client_secret', 'redirect_status', 'didit_return'].some(name => old.has(name))) return account;
-  if (isHidden('[data-up-form]') || isHidden('[data-up-method-grid]')) return account;
-  if (old.get('g')) return account;
-  const url = new URL(from.pathname, from.origin);
-  const date = value => (/^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '');
-  const word = value => (/^[a-z0-9_-]{1,60}$/i.test(value) ? value : '');
-  for (const [name, id, clean, ...keys] of [
-    ['mode', '', word, 'mode'],
-    ['stay', 'up-stay-select', word, 'unit', 'stay', 'property'],
-    ['checkin', 'up-arrival', date, 'checkin_date', 'checkin', 'arrival'],
-    ['checkout', 'up-departure', date, 'checkout_date', 'checkout', 'departure'],
-    ['guests', 'up-guests', value => (/^\d{1,2}$/.test(value) ? value : ''), 'guests', 'adults'],
-    ['reservation', 'up-reservation-id', value => value.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 80), 'reservation', 'lodgify_reservation_id'],
-    ['channel', 'up-channel-source', word, 'channel'],
-    ['ref', 'up-referral-code', value => value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32), 'ref', 'referral']
-  ]) {
-    const field = id && doc.getElementById(id);
-    const values = field ? [field.value] : keys.map(key => old.get(key));
-    const value = values.map(raw => clean(String(raw || '').trim())).find(Boolean);
-    if (value) url.searchParams.set(name, value);
+function takeFreshSignIn() {
+  try {
+    const fresh = window.sessionStorage.getItem(FRESH_KEY) === '1';
+    window.sessionStorage.removeItem(FRESH_KEY);
+    return fresh;
+  } catch {
+    return false;
   }
-  return url.href;
-}
-
-function captureOAuthHash() {
-  const hash = window.location.hash || '';
-  if (!hash.includes('access_token=')) return false;
-  const params = new URLSearchParams(hash.replace(/^#/, ''));
-  const accessToken = params.get('access_token');
-  if (!accessToken) return false;
-  startSession({
-    access_token: accessToken,
-    refresh_token: params.get('refresh_token') || '',
-    expires_at: Math.floor(Date.now() / 1000) + Number(params.get('expires_in') || 3600),
-    user: null
-  });
-  try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch { /* ignore */ }
-  return true;
 }
 
 function renderAvatarInner() {
@@ -282,6 +244,19 @@ function renderAvatarInner() {
   return p?.avatarUrl ? `<img src="${esc(p.avatarUrl)}" alt="">` : `<span>${esc(initialsOf(name, email))}</span>`;
 }
 
+/** Signs out of this app only. The screen is cleared before anything is awaited. */
+function signOut() {
+  const told = endOgIdSession();
+  state.session = null;
+  clearAccountData();
+  notify();
+  return told;
+}
+
+function installMenuItem() {
+  return isInstalledApp() ? '' : '<button type="button" class="og-acct-item" role="menuitem" data-og-action="install"><span>Install App</span></button>';
+}
+
 function mountAccountUi() {
   const topInner = document.querySelector('header.top .top-inner');
   if (!topInner || topInner.querySelector('.og-acct-wrap')) return;
@@ -290,7 +265,7 @@ function mountAccountUi() {
   const wrap = document.createElement('div');
   wrap.className = 'og-acct-wrap';
   wrap.innerHTML = `
-    <button type="button" class="og-acct-btn og-account-btn" data-og-acct-btn aria-label="Sign in with OG-ID" aria-haspopup="menu" aria-expanded="false" title="OG-ID">
+    <button type="button" class="og-acct-btn og-account-btn" data-og-acct-btn aria-label="Account menu" aria-haspopup="menu" aria-expanded="false" title="OG-ID">
       ${BLANK_AVATAR_SVG}
     </button>
     <div class="og-acct-menu" data-og-acct-menu role="menu" aria-label="OG-ID menu" hidden></div>
@@ -318,7 +293,13 @@ function mountAccountUi() {
   const menu = wrap.querySelector('[data-og-acct-menu]');
   const modalBody = backdrop.querySelector('[data-og-modal-body]');
   const closeMenu = () => { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); };
-  const closeModal = () => { backdrop.hidden = true; };
+  const closeModal = () => {
+    if (backdrop.hidden) return;
+    backdrop.hidden = true;
+    backdrop.classList.remove('og-auth-backdrop--card');
+    modalBody.innerHTML = '';
+    btn.focus();
+  };
 
   const renderButton = () => {
     const signedIn = Boolean(state.session?.access_token);
@@ -332,12 +313,19 @@ function mountAccountUi() {
     } else {
       btn.style.background = '#ffffff';
       btn.style.color = '#000000';
-      btn.setAttribute('aria-label', 'Sign in with OG-ID');
+      btn.setAttribute('aria-label', 'Account menu');
       btn.title = 'OG-ID';
     }
   };
 
   const renderMenu = () => {
+    if (!state.session) {
+      menu.innerHTML = `
+        <button type="button" class="og-acct-item og-acct-item--primary" role="menuitem" data-og-action="signin"><span>Sign In</span></button>
+        ${installMenuItem()}
+      `;
+      return;
+    }
     const p = state.profile || {};
     const displayName = p.fullName || 'Oilgate Member';
     const email = p.email || state.session?.user?.email || '';
@@ -359,107 +347,31 @@ function mountAccountUi() {
         </div>
       </div>
       ${items}
+      ${installMenuItem()}
       <button type="button" class="og-acct-item og-acct-item--danger" role="menuitem" data-og-action="signout"><span>Sign Out</span></button>
     `;
   };
 
-  const openAuthModal = (initialTab = 'signin') => {
+  /**
+   * The shared OG-ID card in this site's dialog. Same window, never a popup. `returnPath` is
+   * where the guest lands after signing in (checkout passes its chosen stay); default: this page.
+   * The first argument is kept for older callers.
+   */
+  const openAuthModal = (_legacyTab, options = {}) => {
     closeMenu();
-    let tab = initialTab;
-    const renderAuth = () => {
-      modalBody.innerHTML = `
-        <div class="og-auth-head">
-          <h2 class="og-auth-title">OG-ID</h2>
-          <button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button>
-        </div>
-        <p class="og-auth-sub">Sign in once across Oilgate to pre-fill guest details, save cards for future stays, and view your reservations.</p>
-        <div class="og-auth-tabs" role="tablist">
-          <button type="button" class="og-auth-tab ${tab === 'signin' ? 'is-active' : ''}" data-og-tab="signin">Sign In</button>
-          <button type="button" class="og-auth-tab ${tab === 'signup' ? 'is-active' : ''}" data-og-tab="signup">Create Account</button>
-          <button type="button" class="og-auth-tab ${tab === 'magic' ? 'is-active' : ''}" data-og-tab="magic">Magic Link</button>
-        </div>
-        <form data-og-auth-form>
-          ${tab === 'signup' ? '<div class="og-auth-field"><label for="og-auth-name">Full name</label><input id="og-auth-name" name="fullName" type="text" autocomplete="name" required placeholder="Your full name"></div>' : ''}
-          <div class="og-auth-field"><label for="og-auth-email">Email</label><input id="og-auth-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com"></div>
-          ${tab !== 'magic' ? `<div class="og-auth-field"><label for="og-auth-pass">Password</label><input id="og-auth-pass" name="password" type="password" autocomplete="${tab === 'signup' ? 'new-password' : 'current-password'}" required minlength="6" placeholder="Password"></div>` : ''}
-          <button type="submit" class="og-auth-submit" data-og-submit>${tab === 'signup' ? 'Create OG-ID' : tab === 'magic' ? 'Send Sign-In Link' : 'Sign In'}</button>
-        </form>
-        <button type="button" class="og-auth-google" data-og-google>${GOOGLE_G_SVG}<span>Continue with Google</span></button>
-        <div class="og-auth-msg" data-og-auth-msg role="status" aria-live="polite"></div>
-      `;
-      modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
-      modalBody.querySelectorAll('[data-og-tab]').forEach(tBtn => {
-        tBtn.addEventListener('click', () => { tab = tBtn.getAttribute('data-og-tab'); renderAuth(); });
-      });
-      modalBody.querySelector('[data-og-google]')?.addEventListener('click', () => {
-        const redirectTo = encodeURIComponent(window.location.href.split('#')[0]);
-        window.location.href = `${OGID_URL}/auth/v1/authorize?provider=google&redirect_to=${redirectTo}`;
-      });
-      const form = modalBody.querySelector('[data-og-auth-form]');
-      const msg = modalBody.querySelector('[data-og-auth-msg]');
-      const submitBtn = modalBody.querySelector('[data-og-submit]');
-      form?.addEventListener('submit', async e => {
-        e.preventDefault();
-        const fd = new FormData(form);
-        const email = String(fd.get('email') || '').trim();
-        const password = String(fd.get('password') || '');
-        const fullName = String(fd.get('fullName') || '').trim();
-        const returnTo = encodeURIComponent(emailReturnAddress(window.location.href, document));
-        submitBtn.disabled = true;
-        msg.className = 'og-auth-msg';
-        msg.textContent = 'Connecting to OG-ID...';
-        try {
-          if (tab === 'magic') {
-            await authFetch(`/auth/v1/otp?redirect_to=${returnTo}`, {
-              method: 'POST',
-              body: JSON.stringify({ email, create_user: true })
-            });
-            msg.className = 'og-auth-msg is-success';
-            msg.textContent = 'Check your email for your OG-ID sign-in link.';
-          } else if (tab === 'signup') {
-            const data = await authFetch(`/auth/v1/signup?redirect_to=${returnTo}`, {
-              method: 'POST',
-              body: JSON.stringify({ email, password, data: { full_name: fullName } })
-            });
-            if (data.access_token) {
-              startSession({
-                access_token: data.access_token, refresh_token: data.refresh_token || '',
-                expires_at: data.expires_at || (Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600)),
-                user: data.user || { email }
-              });
-              await finishSignIn();
-              closeModal();
-            } else {
-              msg.className = 'og-auth-msg is-success';
-              msg.textContent = 'Check your email and open the link to finish.';
-            }
-          } else {
-            const data = await authFetch('/auth/v1/token?grant_type=password', {
-              method: 'POST',
-              body: JSON.stringify({ email, password })
-            });
-            startSession({
-              access_token: data.access_token, refresh_token: data.refresh_token || '',
-              expires_at: data.expires_at || (Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600)),
-              user: data.user || { email }
-            });
-            await finishSignIn();
-            closeModal();
-          }
-        } catch (err) {
-          msg.className = 'og-auth-msg is-error';
-          msg.textContent = err?.message || 'Unable to sign in right now.';
-        } finally {
-          submitBtn.disabled = false;
-        }
-      });
-    };
-    renderAuth();
+    const returnPath = safeOgIdDest(options.returnPath ?? currentOgIdDest());
+    modalBody.innerHTML = `
+      <div class="og-auth-card-head"><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div>
+      <div data-og-card></div>
+    `;
+    modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
+    mountOgIdLoginCard(modalBody.querySelector('[data-og-card]'), { returnPath, inline: true, onInstall: closeModal });
+    backdrop.classList.add('og-auth-backdrop--card');
     backdrop.hidden = false;
+    modalBody.querySelector('[data-testid="ogl-ogid"]')?.focus();
   };
 
   btn.addEventListener('click', () => {
-    if (!state.session?.access_token) return openAuthModal('signin');
     const nextOpen = menu.hidden;
     if (nextOpen) renderMenu();
     menu.hidden = !nextOpen;
@@ -469,39 +381,61 @@ function mountAccountUi() {
   menu.addEventListener('click', e => {
     const item = e.target.closest('[data-og-action]');
     if (!item) return;
-    if (item.getAttribute('data-og-action') === 'signout') signOut();
+    const action = item.getAttribute('data-og-action');
+    if (action === 'signout') { closeMenu(); signOut(); return; }
+    if (action === 'signin') { openAuthModal(); return; }
+    if (action === 'install') { closeMenu(); triggerOgIdInstall({ appName: APP_NAME, returnFocus: btn }); }
   });
 
   document.addEventListener('click', e => { if (!menu.hidden && !wrap.contains(e.target)) closeMenu(); });
   backdrop.addEventListener('click', e => { if (e.target === backdrop) closeModal(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeMenu(); closeModal(); } });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (!menu.hidden) { closeMenu(); btn.focus(); } closeModal(); } });
 
-  listeners.add(() => { renderButton(); if (!menu.hidden) renderMenu(); });
-  const signOut = () => {
-    closeMenu();
-    const token = state.session?.access_token;
-    if (token) {
-      fetch(`${OGID_URL}/auth/v1/logout`, {
-        method: 'POST', headers: { 'apikey': OGID_ANON_KEY, 'Authorization': `Bearer ${token}` }
-      }).catch(() => undefined);
-    }
-    startSession(null);
-    notify();
-  };
-  window.OilgateAccount = {
-    signOut,
-    getState, openAuthModal,
-    getToken, refreshProfile: loadGuestProfile,
-    onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); }
-  };
+  let shownSignedIn = Boolean(state.session);
+  listeners.add(() => {
+    const signedIn = Boolean(state.session);
+    // Signing in or out (here or in another tab) takes any open card or account panel away.
+    if (shownSignedIn !== signedIn) { closeMenu(); closeModal(); menu.innerHTML = ''; }
+    shownSignedIn = signedIn;
+    renderButton();
+    if (!menu.hidden) renderMenu();
+  });
+  window.OilgateAccount.openAuthModal = openAuthModal;
   renderButton();
 }
 
-const hadHash = captureOAuthHash();
-if (!hadHash) state.session = readStoredSession();
-const start = () => {
-  mountAccountUi();
-  if (state.session?.access_token) (hadHash ? finishSignIn : loadGuestProfile)();
+// The public API pages use (account page, checkout). openAuthModal is replaced once the header
+// mounts; before that (or on a page without the header) it shows the card in a plain dialog.
+window.OilgateAccount = {
+  signOut,
+  getState,
+  getToken,
+  openAuthModal: (_tab, options = {}) => {
+    const holder = document.createElement('div');
+    holder.className = 'og-auth-backdrop og-auth-backdrop--card';
+    holder.setAttribute('role', 'dialog');
+    holder.setAttribute('aria-modal', 'true');
+    holder.innerHTML = '<div class="og-auth-modal"><div class="og-auth-card-head"><button type="button" class="og-auth-close" aria-label="Close">&times;</button></div><div data-og-card></div></div>';
+    document.body.appendChild(holder);
+    holder.querySelector('.og-auth-close')?.addEventListener('click', () => holder.remove());
+    mountOgIdLoginCard(holder.querySelector('[data-og-card]'), { returnPath: options.returnPath, inline: true, onInstall: () => holder.remove() });
+  },
+  refreshProfile: loadGuestProfile,
+  onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); }
 };
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
-else start();
+
+function startSession() {
+  // Another tab signed in or out (a null key means all storage was cleared).
+  window.addEventListener('storage', (e) => { if (e.key === null || e.key === OG_ID_STORAGE_KEY) followStoredSession(); });
+  // The browser may bring this page back as it was before a sign-out somewhere else.
+  window.addEventListener('pageshow', (e) => { if (e.persisted) followStoredSession(); });
+  const fresh = takeFreshSignIn();
+  if (state.session) (fresh ? finishSignIn : loadGuestProfile)();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => { mountAccountUi(); startSession(); });
+} else {
+  mountAccountUi();
+  startSession();
+}

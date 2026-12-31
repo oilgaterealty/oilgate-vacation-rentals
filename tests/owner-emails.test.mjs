@@ -4,6 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
+// The sign-in library's cross-tab channel would keep Node running after the tests.
+delete globalThis.BroadcastChannel;
+
 const BACK_END = 'https://back-end.example/str';
 const ROOT = new URL('../', import.meta.url);
 
@@ -87,9 +90,12 @@ test('guest-profile: an owner cannot edit or delete through the guest account ei
   });
 });
 
-// Runs og-account.js against a stand-in page.
-async function openPage({ stored = null, hash = '', path = '/', reply, during }) {
+// Runs og-account.js against a stand-in page. `fresh` is a page opened right after OG-ID signed
+// the person in (/ogid-callback leaves that mark in the tab).
+async function openPage({ stored = null, fresh = false, path = '/', reply, during }) {
   const store = new Map(stored ? [['ogid:ovr:session:v1', JSON.stringify(stored)]] : []);
+  const tab = new Map(fresh ? [['ovr_fresh_signin', '1']] : []);
+  const storage = (map) => ({ getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, v), removeItem: (k) => map.delete(k) });
   const went = [];
   const element = () => {
     const kids = new Map();
@@ -110,11 +116,11 @@ async function openPage({ stored = null, hash = '', path = '/', reply, during })
   const saved = Object.fromEntries(['window', 'document', 'localStorage', 'history', 'fetch'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const set = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
   const win = {
-    location: { hash, pathname: path, search: '', href: 'https://site.example/', assign: (u) => went.push(u) },
-    dispatchEvent() {}
+    location: { hash: '', pathname: path, search: '', origin: 'https://site.example', href: 'https://site.example/', assign: (u) => went.push(u) },
+    localStorage: storage(store), sessionStorage: storage(tab), addEventListener() {}, dispatchEvent() {}
   };
   set('window', win);
-  set('localStorage', { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) });
+  set('localStorage', win.localStorage);
   set('history', { replaceState() {} });
   const header = element();
   set('document', {
@@ -124,8 +130,14 @@ async function openPage({ stored = null, hash = '', path = '/', reply, during })
   });
   set('fetch', async (url, init) => reply(String(url), init));
   try {
-    // Run as text: the file has no exports, so Node would run an import of it only once.
-    new Function(fs.readFileSync(new URL('v5-preview/assets/og-account.js', ROOT), 'utf8'))();
+    // Run as text with a fresh copy of the sign-in module: Node would run an import only once.
+    const deps = {
+      'og-id.js': await import(`../assets/og-id.js?owner=${Math.random()}`),
+      'og-id-install.js': await import('../assets/og-id-install.js')
+    };
+    const source = fs.readFileSync(new URL('v5-preview/assets/og-account.js', ROOT), 'utf8')
+      .replace(/import (\{[^}]*\}) from '[^']*\/([\w-]+\.js)[^']*';/g, "const $1 = deps['$2'];");
+    new Function('deps', source)(deps);
     const extra = during ? await during(win.OilgateAccount, store) : null;
     await new Promise((r) => setTimeout(r, 20));
     const [wrap] = made;
@@ -146,7 +158,7 @@ const guestReply = () => Response.json({ profile: { email: 'guest@example.com', 
 const session = { access_token: 'tok', refresh_token: 'ref', expires_at: 4102444800, user: { email: 'someone@example.com' } };
 
 test('site: a fresh owner sign-in goes to the back end, and the rest of the site sees no guest', async () => {
-  const page = await openPage({ hash: '#access_token=tok&refresh_token=ref&expires_in=3600', reply: ownerReply });
+  const page = await openPage({ stored: session, fresh: true, reply: ownerReply });
   assert.deepEqual(page.went, [BACK_END]);
   assert.equal(page.account.getState().signedIn, false);
   assert.equal(page.account.getState().ownerHome, BACK_END);
@@ -162,7 +174,7 @@ test('site: an owner who only browses is not moved, and the menu offers the back
 });
 
 test('site: a fresh guest sign-in stays on the page with the guest account', async () => {
-  const page = await openPage({ hash: '#access_token=tok&refresh_token=ref&expires_in=3600', reply: guestReply });
+  const page = await openPage({ stored: session, fresh: true, reply: guestReply });
   assert.deepEqual(page.went, []);
   assert.equal(page.account.getState().signedIn, true);
   assert.equal(page.account.getState().profile.email, 'guest@example.com');
@@ -199,7 +211,7 @@ test('site: overlapping calls renew an old session once and keep the owner answe
     reply: (url) => {
       if (url.includes('/auth/v1/token')) {
         renewed += 1;
-        return later(10, () => Response.json({ access_token: `new${renewed}`, refresh_token: 'r2', expires_in: 3600 }));
+        return later(10, () => Response.json({ access_token: `new${renewed}`, refresh_token: 'r2', expires_in: 3600, token_type: 'bearer', user: session.user }));
       }
       return ownerReply();
     },
@@ -217,7 +229,7 @@ test('site: signing out wins over a renewal or an answer that arrives later', as
     for (const answer of [guestReply, ownerReply]) {
       const page = await openPage({
         stored,
-        reply: (url) => later(10, () => (isProfile(url) ? answer() : Response.json({ access_token: 'new', refresh_token: 'r2', expires_in: 3600 }))),
+        reply: (url) => later(10, () => (isProfile(url) ? answer() : Response.json({ access_token: 'new', refresh_token: 'r2', expires_in: 3600, token_type: 'bearer', user: session.user }))),
         during: async (account) => { account.signOut(); }
       });
       assert.equal(page.kept, null);
@@ -233,7 +245,7 @@ test('account page: it hears "owner" only as unchecked until the server has answ
   assert.equal(early.extra.owner, true);
   assert.equal(early.extra.ownerChecked, false);
   assert.equal(early.account.getState().signedIn, true);
-  const confirmed = await openPage({ hash: '#access_token=tok&refresh_token=ref&expires_in=3600', path: '/account.html', reply: ownerReply });
+  const confirmed = await openPage({ stored: session, fresh: true, path: '/account.html', reply: ownerReply });
   assert.equal(confirmed.account.getState().ownerChecked, true);
   assert.deepEqual(confirmed.went, []);
 });

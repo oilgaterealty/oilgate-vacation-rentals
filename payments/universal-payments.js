@@ -6,6 +6,7 @@
  * Confirm & Pay last at the bottom.
  */
 
+import { saveSignInDraft, signInReturnPath, takeSignInDraft } from '../assets/checkout-signin.js?v=20261231ogid2';
 import {
   PROPERTIES,
   formatUsd,
@@ -23,7 +24,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r8c';
+} from './payments-core.js?v=20261227r8d';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -643,7 +644,7 @@ export async function mountUniversalCheckout({
               <div data-up-fees-row hidden><dt data-up-fees-label>Property &amp; booking fees</dt><dd data-up-fees>$0.00</dd></div>
               <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
               <div data-up-points-row hidden>
-                <dt data-up-points-label>Oilgate ID Rewards</dt>
+                <dt data-up-points-label>OG-ID Rewards</dt>
                 <dd class="up-free" data-up-points-discount>-$0.00</dd>
               </div>
               <div data-up-deposit-row ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
@@ -656,7 +657,7 @@ export async function mountUniversalCheckout({
             <ul class="up-policy-bullets" data-up-policy-bullets>
               <li data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>${DEPOSIT_POLICY_FALLBACK_NOTE}</li>
               <li>Check-in 3:00 PM &middot; Check-out 11:00 AM &middot; Door code sent at 2:45 PM.</li>
-              <li>Quick photo ID + selfie check required after booking before your door code activates (one-time for Oilgate ID guests).</li>
+              <li>Quick photo ID + selfie check required after booking before your door code activates (one-time for OG-ID guests).</li>
             </ul>
           </div>
         </aside>
@@ -675,8 +676,8 @@ export async function mountUniversalCheckout({
             <div class="up-section" data-up-guest-section>
               <h3 class="up-section-title">1. Guest details</h3>
               <div class="up-ogid-bar" data-up-ogid-bar>
-                <span data-up-ogid-status>Have an Oilgate ID? Sign in to pre-fill details &amp; save your card.</span>
-                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign in with Oilgate ID</button>
+                <span data-up-ogid-status>Have an OG-ID?</span>
+                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign In</button>
               </div>
               ${
                 isDepositOnly
@@ -721,7 +722,7 @@ export async function mountUniversalCheckout({
                 <label class="up-checkbox up-rewards-toggle">
                   <input type="checkbox" id="up-redeem-rewards" name="redeemRewards">
                   <span>
-                    <strong>Redeem Oilgate ID Rewards</strong>
+                    <strong>Redeem OG-ID Rewards</strong>
                     <span class="up-rewards-sub" data-up-rewards-sub>2,000 pts = $1 &middot; up to 100% of stay subtotal (refundable deposit stays separate).</span>
                   </span>
                 </label>
@@ -747,7 +748,7 @@ export async function mountUniversalCheckout({
                 <div class="up-save-card-row" data-up-save-card-wrap hidden>
                   <label class="up-checkbox">
                     <input type="checkbox" id="up-save-card" name="saveCard" checked>
-                    <span>Save card for future stays (Oilgate ID)</span>
+                    <span>Save card for future stays (OG-ID)</span>
                   </label>
                 </div>
               </div>
@@ -816,6 +817,25 @@ export async function mountUniversalCheckout({
   const rewardsSubEl = root.querySelector('[data-up-rewards-sub]');
   const termsInput = root.querySelector('#up-terms');
   const msgEl = root.querySelector('[data-up-msg]');
+  // Counts wallet and PayPal confirmations in progress, only so sign-in can wait for them.
+  let confirming = 0;
+  const whileConfirming = (step) => async (...args) => {
+    confirming += 1;
+    try { return await step(...args); } finally { confirming -= 1; }
+  };
+  // Back from OG-ID: put back what the guest had typed before signing in.
+  const signInDraft = takeSignInDraft();
+  if (signInDraft) {
+    for (const [key, input] of [
+      ['guestName', nameInput], ['guestEmail', emailInput], ['guestPhone', phoneInput],
+      ['referralCode', referralInput], ['lodgifyReservationId', reservationInput], ['channelSource', channelSelect]
+    ]) {
+      if (!input || !signInDraft[key]) continue;
+      input.value = signInDraft[key];
+      state[key] = signInDraft[key];
+    }
+    if (signInDraft.selectedMethod) state.selectedMethod = signInDraft.selectedMethod;
+  }
   const returnStatusEl = root.querySelector('[data-up-return-status]');
   const diditCardEl = root.querySelector('[data-up-didit-card]');
   const OVR_LAST_BOOKING_KEY = 'ovr_last_booking';
@@ -997,7 +1017,7 @@ export async function mountUniversalCheckout({
 
     if (isVerified) {
       const subCopy = alreadyVerified
-        ? 'Photo ID already verified on your Oilgate ID &mdash; no extra check needed. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.'
+        ? 'Photo ID already verified on your OG-ID &mdash; no extra check needed. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.'
         : 'Your photo ID is verified and your stay is ready. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.';
       diditCardEl.innerHTML =
         '<div class="up-didit-head"><span class="up-didit-confirmed is-verified">&#10003; Booking confirmed &middot; Photo ID Verified</span>' + refHtml + '</div>' +
@@ -1474,7 +1494,7 @@ export async function mountUniversalCheckout({
     state.effectiveTotalCents = effectiveTotalCents;
     state.redeemPoints = appliedPoints;
     if (pointsRow) pointsRow.hidden = appliedDiscountCents <= 0;
-    if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
+    if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `OG-ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
     if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
 
     const effectiveTotalStr = formatUsd(effectiveTotalCents);
@@ -2036,7 +2056,7 @@ export async function mountUniversalCheckout({
             phoneNumberRequired: true
           });
         });
-        expressEl.on('confirm', async (ev) => {
+        expressEl.on('confirm', whileConfirming(async (ev) => {
           const bd = ev?.billingDetails || {};
           const evName = String(bd.name || '').trim();
           const evEmail = String(bd.email || '').trim();
@@ -2093,7 +2113,7 @@ export async function mountUniversalCheckout({
             msgEl.className = 'up-form-msg is-info';
             msgEl.textContent = 'Your payment is processing. Confirmation will arrive by email shortly. Please do not pay again.';
           }
-        });
+        }));
         expressEl.mount(mountEl);
       };
 
@@ -2402,6 +2422,7 @@ export async function mountUniversalCheckout({
         }
       };
 
+      sharedPaypalConfig.onApprove = whileConfirming(sharedPaypalConfig.onApprove);
       const paypalButtons = paypal.FUNDING?.PAYPAL
         ? paypal.Buttons({ ...sharedPaypalConfig, fundingSource: paypal.FUNDING.PAYPAL })
         : paypal.Buttons(sharedPaypalConfig);
@@ -2431,7 +2452,7 @@ export async function mountUniversalCheckout({
     }
   };
 
-  // Oilgate ID sign-in & pre-fill wiring
+  // OG-ID sign-in & pre-fill wiring
   const ogidStatusEl = root.querySelector('[data-up-ogid-status]');
   const ogidSigninBtn = root.querySelector('[data-up-ogid-signin]');
   const saveCardWrap = root.querySelector('[data-up-save-card-wrap]');
@@ -2442,6 +2463,39 @@ export async function mountUniversalCheckout({
       window.OilgateAccount?.openAuthModal?.('signin');
     });
   }
+
+  // Signing in happens on OG-ID, in this same tab. Right before leaving (from the button above or
+  // the account circle), keep what the guest typed and come back to this stay as it is now.
+  window.addEventListener('ogid:leaving', (ev) => {
+    if (state.submitting || confirming > 0) {
+      ev.detail.reason = 'Your payment is being confirmed. Please wait a moment.';
+      ev.preventDefault();
+      return;
+    }
+    const paid = Boolean(form?.hidden || methodGrid?.hidden);
+    const currentPath = `${window.location.pathname}${window.location.search}`;
+    const returnPath = signInReturnPath({
+      checkoutUrl: checkoutReturnUrl(window.location.href, { ...state, activeBookingRef: '', activeDepositRef: '' }),
+      currentPath,
+      isReturnPage: stripeReturn || urlParams.get('didit_return') === '1',
+      paid,
+      bookingRef: diditCardEl && !diditCardEl.hidden ? loadPendingBookingContext()?.bookingRef : '',
+      isDepositOnly
+    });
+    ev.detail.returnPath = returnPath;
+    if (paid) return;
+    saveSignInDraft({
+      guestName: nameInput.value,
+      guestEmail: emailInput.value,
+      guestPhone: phoneInput.value,
+      referralCode: referralInput?.value,
+      lodgifyReservationId: reservationInput?.value,
+      channelSource: channelSelect?.value,
+      selectedMethod: state.selectedMethod
+    });
+    // The Back button on OG-ID finds the same stay too.
+    try { window.history.replaceState(window.history.state, '', returnPath); } catch { /* keep the address */ }
+  });
 
   const GUEST_ACCOUNT_ENDPOINT = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account';
   const syncRewardsBox = () => {
@@ -2459,6 +2513,7 @@ export async function mountUniversalCheckout({
     }
   };
   let lastOgSignedIn = false;
+  const accountFilled = {}; // fields filled from the account, to clear again at Sign Out
   let rewardsGeneration = 0;
   const fetchGuestRewardsBalance = async (generation) => {
     const current = () => lastOgSignedIn && generation === rewardsGeneration;
@@ -2495,8 +2550,7 @@ export async function mountUniversalCheckout({
     const prof = acct?.profile;
     if (signedIn) {
       if (ogidStatusEl) {
-        const who = prof?.fullName || prof?.email || 'Oilgate ID';
-        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) \u2014 details pre-filled.`;
+        ogidStatusEl.textContent = `Signed in as ${prof?.fullName || prof?.email || 'your OG-ID'}`;
       }
       if (ogidSigninBtn) ogidSigninBtn.hidden = true;
       if (saveCardWrap) saveCardWrap.hidden = (state.selectedMethod || 'card') !== 'card';
@@ -2507,18 +2561,25 @@ export async function mountUniversalCheckout({
       if (prof?.fullName && !nameInput.value.trim()) {
         nameInput.value = prof.fullName;
         state.guestName = prof.fullName;
+        accountFilled.guestName = prof.fullName;
       }
       if (prof?.email && !emailInput.value.trim()) {
         emailInput.value = prof.email;
         state.guestEmail = prof.email;
+        accountFilled.guestEmail = prof.email;
       }
       if (prof?.phone && !phoneInput.value.trim()) {
         phoneInput.value = prof.phone;
         state.guestPhone = prof.phone;
+        accountFilled.guestPhone = prof.phone;
       }
       if (!isDepositOnly) fetchGuestRewardsBalance(generation);
     } else {
-      if (ogidStatusEl) ogidStatusEl.textContent = 'Have an Oilgate ID? Sign in to pre-fill details & save your card.';
+      if (ogidStatusEl) ogidStatusEl.textContent = 'Have an OG-ID?';
+      for (const [key, input] of [['guestName', nameInput], ['guestEmail', emailInput], ['guestPhone', phoneInput]]) {
+        if (accountFilled[key] && input.value === accountFilled[key]) { input.value = ''; state[key] = ''; }
+        delete accountFilled[key];
+      }
       if (ogidSigninBtn) ogidSigninBtn.hidden = false;
       if (saveCardWrap) saveCardWrap.hidden = true;
       state.saveCard = false;
