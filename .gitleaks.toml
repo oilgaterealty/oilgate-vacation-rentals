@@ -8,5 +8,5 @@ description = "Allow public client-side Stripe publishable keys (pk_*) and publi
 regexTarget = "line"
 regexes = [
   '''"stripePublishableKey"\s*:\s*"pk_(?:live|test)_[0-9A-Za-z]+"''',
-  '''(?:OGID_ANON_KEY|HUB_ANON)\s*=\s*['"]eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6[A-Za-z0-9_-]*InJvbGUiOiJhbm9uI[A-Za-z0-9_.-]+['"]'''
+  '''(?:OGID_ANON_KEY|HUB_ANON)\s*=\s*['"]eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6[A-Za-z0-9_-]*(?:InJvbGUiOiJhbm9uI|LCJyb2xlIjoiYW5vbiI|Iiwicm9sZSI6ImFub24i)[A-Za-z0-9_.-]+['"]'''
 ]
