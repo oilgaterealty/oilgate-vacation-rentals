@@ -414,6 +414,12 @@ function renderDashboard(root, data) {
   });
 }
 
+// The owner's own emails have no guest account. This page sends them to the back end.
+function leaveToBackEnd(root, home) {
+  if (String(home || '').startsWith('https://')) window.location.replace(home);
+  else renderSignedOut(root);
+}
+
 async function loadAndRender(root) {
   const params = new URLSearchParams(window.location.search);
   if (params.get('preview_signed_in') === '1') { renderDashboard(root, PREVIEW_DATA); return; }
@@ -424,6 +430,10 @@ async function loadAndRender(root) {
   try {
     const res = await fetch(GUEST_ACCOUNT_URL, { headers: { 'Authorization': `Bearer ${token}` } });
     if (res.status === 401) { renderSignedOut(root); return; }
+    if (res.status === 403) {
+      const { error, ownerHome } = await res.json().catch(() => ({}));
+      if (error === 'owner_account') { leaveToBackEnd(root, ownerHome); return; }
+    }
     if (!res.ok) throw new Error('Unable to load your account right now.');
     const data = await res.json();
     renderDashboard(root, data);
@@ -439,7 +449,12 @@ function initAccountPage() {
   if (params.get('preview_signed_in') === '1') { renderDashboard(root, PREVIEW_DATA); return; }
   let loadedForSignedIn = null;
   const sync = () => {
-    const isSignedIn = Boolean(window.OilgateAccount?.getState?.()?.signedIn);
+    const account = window.OilgateAccount?.getState?.();
+    if (account?.owner) {
+      if (account.ownerChecked) leaveToBackEnd(root, account.ownerHome);
+      return;
+    }
+    const isSignedIn = Boolean(account?.signedIn);
     if (loadedForSignedIn === isSignedIn) return;
     loadedForSignedIn = isSignedIn;
     loadAndRender(root);
