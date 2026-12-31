@@ -133,7 +133,8 @@ async function openPage({ stored = null, fresh = false, path = '/', reply, durin
     // Run as text with a fresh copy of the sign-in module: Node would run an import only once.
     const deps = {
       'og-id.js': await import(`../assets/og-id.js?owner=${Math.random()}`),
-      'og-id-install.js': await import('../assets/og-id-install.js')
+      'og-id-install.js': await import('../assets/og-id-install.js'),
+      'checkout-signin.js': await import('../assets/checkout-signin.js')
     };
     const source = fs.readFileSync(new URL('v5-preview/assets/og-account.js', ROOT), 'utf8')
       .replace(/import (\{[^}]*\}) from '[^']*\/([\w-]+\.js)[^']*';/g, "const $1 = deps['$2'];");
@@ -146,6 +147,7 @@ async function openPage({ stored = null, fresh = false, path = '/', reply, durin
     return {
       went, extra, account: win.OilgateAccount, token: await win.OilgateAccount.getToken(),
       menu: wrap.querySelector('[data-og-acct-menu]').innerHTML,
+      button: wrap.querySelector('[data-og-acct-btn]').innerHTML,
       kept: JSON.parse(store.get('ogid:ovr:session:v1') || 'null')
     };
   } finally {
@@ -238,6 +240,49 @@ test('site: signing out wins over a renewal or an answer that arrives later', as
       assert.deepEqual(page.went, []);
     }
   }
+});
+
+const named = { ...session, user: { id: 'u1', email: 'someone@example.com', phone: '3305550100', user_metadata: { full_name: 'Sam Saved', avatar_url: 'https://pic.example/a.png' } } };
+const PRIVATE = /someone@example|Sam Saved|3305550100|pic\.example/;
+const seen = (page) => JSON.stringify([page.menu, page.button, page.account.getState()]);
+
+test('site: a check that fails, is refused or never answers shows no saved name, email or phone, and keeps the session', async () => {
+  for (const reply of [
+    async () => { throw new Error('offline'); },
+    () => new Response('{}', { status: 500 }),
+    () => new Response('{}', { status: 401 }),
+    () => new Response('{}', { status: 403 })
+  ]) {
+    const page = await openPage({ stored: named, reply });
+    assert.doesNotMatch(seen(page), PRIVATE);
+    assert.equal(page.account.getState().signedIn, true);
+    assert.equal(page.account.getState().checkFailed, true);
+    assert.ok(page.menu.includes('Try Again') && page.menu.includes('Sign Out'));
+    assert.equal(page.kept.access_token, 'tok');
+  }
+});
+
+test('site: nothing saved is shown while the check is on its way, and Try Again brings the account back', async () => {
+  const early = await openPage({ stored: named, reply: () => later(10, guestReply), during: async (account) => JSON.stringify(account.getState()) });
+  assert.doesNotMatch(early.extra, PRIVATE);
+  assert.equal(JSON.parse(early.extra).checkFailed, false);
+  let asked = 0;
+  const page = await openPage({ stored: named, reply: () => ((asked += 1) === 1 ? new Response('{}', { status: 500 }) : guestReply()), during: async (account) => { await later(10, () => 0); await account.refreshProfile(); } });
+  assert.equal(page.account.getState().checkFailed, false);
+  assert.ok(page.menu.includes('Gale Guest'));
+});
+
+test('site: an account that was shown goes away when a later check refuses it', async () => {
+  let asked = 0;
+  const page = await openPage({ stored: named, reply: () => ((asked += 1) === 1 ? guestReply() : new Response('{}', { status: 401 })), during: async (account) => { await later(10, () => 0); await account.refreshProfile(); } });
+  assert.doesNotMatch(seen(page), /Gale Guest|guest@example/);
+  assert.equal(page.account.getState().checkFailed, true);
+});
+
+test('account page: a refused session is Try Again, not a signed-out page under a signed-in header', () => {
+  const text = fs.readFileSync(new URL('assets/account.js', ROOT), 'utf8');
+  assert.doesNotMatch(text, /status === 401/);
+  assert.match(text, /if \(!res\.ok\) throw/);
 });
 
 test('account page: it hears "owner" only as unchecked until the server has answered on this load', async () => {

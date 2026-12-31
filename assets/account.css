@@ -676,8 +676,3 @@
 .acct-signin-view > footer {
   display: none;
 }
-
-/* The sample-data pill shows only in ?preview_signed_in=1. */
-.acct-preview-pill[hidden] {
-  display: none;
-}

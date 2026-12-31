@@ -16,6 +16,7 @@ import {
   readStoredOgIdSession,
   safeOgIdDest
 } from '../../assets/og-id.js?v=20261231ogid2';
+import { clearSignInDraft } from '../../assets/checkout-signin.js?v=20261231ogid2';
 import { isInstalledApp, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231ogid2';
 
 const GUEST_PROFILE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-profile';
@@ -63,7 +64,8 @@ let person = 0; // goes up whenever who is signed in changes, so a late answer i
 function clearAccountData() {
   person += 1;
   profileCheck = null;
-  state.profile = null; state.savedCards = []; state.stays = [];
+  state.profile = null; // null until the server has confirmed the session on this page load
+  state.savedCards = []; state.stays = [];
 }
 
 // The server decides owner or guest (guest-profile answers 403 owner_account).
@@ -94,6 +96,8 @@ async function loadUser(token, who, signal) {
 
 /** To the rest of the site an owner is not a signed-in guest. */
 function getState() {
+  // Nothing the browser remembers about a person is shown before the check: only the id goes out.
+  const id = state.session?.user?.id;
   if (isOwner()) {
     return {
       signedIn: false, user: null, profile: null, savedCards: [], stays: [],
@@ -102,8 +106,9 @@ function getState() {
   }
   return {
     signedIn: Boolean(state.session?.access_token),
-    user: state.session?.user || null,
+    user: (state.profile ? state.session?.user : id && { id }) || null,
     profile: state.profile,
+    checkFailed: Boolean(state.session && !state.profile && profileCheck?.settled),
     savedCards: state.savedCards,
     stays: state.stays
   };
@@ -165,8 +170,10 @@ async function getToken() {
 }
 
 function loadGuestProfile() {
+  const again = Boolean(profileCheck?.settled && !state.profile);
   const check = { done: false, settled: false };
   profileCheck = check;
+  if (again) notify(); // Try Again turns into "loading"
   check.promise = askForProfile(check);
   return check.promise;
 }
@@ -188,7 +195,7 @@ async function askForProfile(check) {
       if (res.ok) {
         setOwner(null);
         check.done = check.settled = true;
-        state.profile = data.profile || null;
+        state.profile = data.profile || {};
         state.savedCards = Array.isArray(data.savedCards) ? data.savedCards : [];
         state.stays = Array.isArray(data.stays) ? data.stays : [];
         notify();
@@ -197,22 +204,16 @@ async function askForProfile(check) {
       if (res.status === 403 && data.error === 'owner_account') {
         setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
         check.done = true;
+        state.profile = { email: data.email || '', fullName: data.fullName || '' };
+        state.savedCards = []; state.stays = [];
+      } else if (res.status === 401 || res.status === 403) {
+        // Refused: keep the session, take the account off the screen, offer Try Again.
+        state.profile = null; state.savedCards = []; state.stays = [];
       }
-    } catch { /* fallback below */ } finally { clearTimeout(timer); }
+    } catch { /* no answer: Try Again */ } finally { clearTimeout(timer); }
     if (who !== person) return null;
   }
   check.settled = true;
-  if (!state.profile || isOwner()) {
-    const u = state.session?.user || {};
-    const meta = u.user_metadata || {};
-    const owner = state.session?.owner || {};
-    state.profile = {
-      ogidUserId: u.id || '', email: owner.email || u.email || '',
-      fullName: owner.name || meta.full_name || meta.name || '', phone: u.phone || meta.phone || '',
-      stripeCustomerId: null, avatarUrl: meta.avatar_url || null, avatarColor: meta.avatar_color || null
-    };
-  }
-  if (isOwner()) { state.savedCards = []; state.stays = []; }
   notify();
   return { profile: state.profile, savedCards: state.savedCards, stays: state.stays };
 }
@@ -236,12 +237,9 @@ function takeFreshSignIn() {
 }
 
 function renderAvatarInner() {
-  if (!state.session?.access_token) return BLANK_AVATAR_SVG;
-  const p = state.profile;
-  const u = state.session?.user;
-  const name = p?.fullName || u?.user_metadata?.full_name || u?.user_metadata?.name || '';
-  const email = p?.email || u?.email || '';
-  return p?.avatarUrl ? `<img src="${esc(p.avatarUrl)}" alt="">` : `<span>${esc(initialsOf(name, email))}</span>`;
+  const p = state.session ? state.profile : null;
+  if (!p) return BLANK_AVATAR_SVG;
+  return p.avatarUrl ? `<img src="${esc(p.avatarUrl)}" alt="">` : `<span>${esc(initialsOf(p.fullName, p.email))}</span>`;
 }
 
 /** Signs out of this app only. The screen is cleared before anything is awaited. */
@@ -294,7 +292,7 @@ function mountAccountUi() {
   const modalBody = backdrop.querySelector('[data-og-modal-body]');
   const closeMenu = () => { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); };
   const closeModal = () => {
-    if (backdrop.hidden) return;
+    if (backdrop.hidden || modalBody.querySelector('[aria-busy="true"]')) return; // on its way to OG-ID
     backdrop.hidden = true;
     backdrop.classList.remove('og-auth-backdrop--card');
     modalBody.innerHTML = '';
@@ -302,14 +300,13 @@ function mountAccountUi() {
   };
 
   const renderButton = () => {
-    const signedIn = Boolean(state.session?.access_token);
-    const p = state.profile;
+    const p = state.session ? state.profile : null;
     btn.innerHTML = renderAvatarInner();
-    if (signedIn) {
-      btn.style.background = p?.avatarUrl ? '#ffffff' : (p?.avatarColor || '#0f2537');
+    if (p) {
+      btn.style.background = p.avatarUrl ? '#ffffff' : (p.avatarColor || '#0f2537');
       btn.style.color = '#ffffff';
-      btn.setAttribute('aria-label', `OG-ID: ${p?.fullName || p?.email || 'Account'}`);
-      btn.title = p?.fullName || p?.email || 'OG-ID';
+      btn.setAttribute('aria-label', `OG-ID: ${p.fullName || p.email || 'Account'}`);
+      btn.title = p.fullName || p.email || 'OG-ID';
     } else {
       btn.style.background = '#ffffff';
       btn.style.color = '#000000';
@@ -326,17 +323,27 @@ function mountAccountUi() {
       `;
       return;
     }
-    const p = state.profile || {};
+    const home = ownerHome();
+    const backEnd = home ? `<a class="og-acct-item og-acct-item--primary" role="menuitem" href="${esc(home)}"><span>Open Back End</span><span aria-hidden="true">&rarr;</span></a>` : '';
+    if (!state.profile) {
+      menu.innerHTML = `
+        ${isOwner() ? backEnd : '<a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>Account Settings</span><span aria-hidden="true">&rarr;</span></a>'}
+        ${profileCheck?.settled
+          ? '<button type="button" class="og-acct-item" role="menuitem" data-og-action="retry"><span>Try Again</span></button>'
+          : '<button type="button" class="og-acct-item" role="menuitem" disabled><span>Loading...</span></button>'}
+        ${installMenuItem()}
+        <button type="button" class="og-acct-item og-acct-item--danger" role="menuitem" data-og-action="signout"><span>Sign Out</span></button>
+      `;
+      return;
+    }
+    const p = state.profile;
     const displayName = p.fullName || 'Oilgate Member';
-    const email = p.email || state.session?.user?.email || '';
+    const email = p.email || '';
     const bg = p.avatarColor || '#0f2537';
     const avatarLg = p.avatarUrl
       ? `<span class="og-acct-avatar-lg"><img src="${esc(p.avatarUrl)}" alt=""></span>`
       : `<span class="og-acct-avatar-lg" style="background:${esc(bg)}">${esc(initialsOf(displayName, email))}</span>`;
-    const home = ownerHome();
-    const items = isOwner()
-      ? (home ? `<a class="og-acct-item og-acct-item--primary" role="menuitem" href="${esc(home)}"><span>Open Back End</span><span aria-hidden="true">&rarr;</span></a>` : '')
-      : `
+    const items = isOwner() ? backEnd : `
       <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>Account Settings</span><span aria-hidden="true">&rarr;</span></a>`;
     menu.innerHTML = `
       <div class="og-acct-menu-head">
@@ -384,6 +391,7 @@ function mountAccountUi() {
     const action = item.getAttribute('data-og-action');
     if (action === 'signout') { closeMenu(); signOut(); return; }
     if (action === 'signin') { openAuthModal(); return; }
+    if (action === 'retry') { loadGuestProfile(); renderMenu(); return; }
     if (action === 'install') { closeMenu(); triggerOgIdInstall({ appName: APP_NAME, returnFocus: btn }); }
   });
 
@@ -429,6 +437,8 @@ function startSession() {
   window.addEventListener('storage', (e) => { if (e.key === null || e.key === OG_ID_STORAGE_KEY) followStoredSession(); });
   // The browser may bring this page back as it was before a sign-out somewhere else.
   window.addEventListener('pageshow', (e) => { if (e.persisted) followStoredSession(); });
+  // Checkout reads its own kept details; on any other page an unfinished sign-in's are dropped.
+  if (!document.querySelector('[data-universal-checkout]')) clearSignInDraft();
   const fresh = takeFreshSignIn();
   if (state.session) (fresh ? finishSignIn : loadGuestProfile)();
 }
