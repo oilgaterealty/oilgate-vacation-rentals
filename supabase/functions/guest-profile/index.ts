@@ -181,7 +181,6 @@ Deno.serve(async (req: Request) => {
         email: ogUser.email,
         full_name: fullName || existing?.full_name || ogUser.fullName || null,
         phone: phone || null,
-        stripe_customer_id: existing?.stripe_customer_id || null,
         avatar_url: existing?.avatar_url || ogUser.avatarUrl || null,
         avatar_color: existing?.avatar_color || ogUser.avatarColor || null,
         updated_at: new Date().toISOString()

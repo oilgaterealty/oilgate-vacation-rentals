@@ -436,6 +436,7 @@ function wireAddCard(root, p, drawCards) {
   const add = root.querySelector('[data-acct-add-card]');
   const form = root.querySelector('[data-acct-card-form]');
   const save = form.querySelector('[type="submit"]');
+  const cancel = form.querySelector('[data-acct-card-cancel]');
   const msg = root.querySelector('[data-acct-cards-msg]');
   let stripe, elements, fields, clientSecret;
   const say = (text, isError = false) => {
@@ -467,10 +468,10 @@ function wireAddCard(root, p, drawCards) {
       say('The card form could not open. Please try again.', true);
     }
   });
-  form.querySelector('[data-acct-card-cancel]').addEventListener('click', () => { close(); say(''); add.focus(); });
+  cancel.addEventListener('click', () => { close(); say(''); add.focus(); });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    save.disabled = true;
+    save.disabled = cancel.disabled = true; // closing mid-save would mix two tries
     say('');
     try {
       const checked = await elements.submit();
@@ -484,6 +485,8 @@ function wireAddCard(root, p, drawCards) {
           payment_method_data: { allow_redisplay: 'always', billing_details: { name: p.name || undefined, email: p.email } }
         }
       });
+      // Stripe has closed this try for good, so the next press starts a new one.
+      if (error?.setup_intent?.status === 'canceled' || error?.code === 'setup_intent_unexpected_state') clientSecret = null;
       if (error) { say(error.message || 'That card was not saved. Please try again.', true); return; }
       close();
       say('Card saved');
@@ -492,7 +495,7 @@ function wireAddCard(root, p, drawCards) {
     } catch (err) {
       say(err.message, true);
     } finally {
-      save.disabled = false;
+      save.disabled = cancel.disabled = false;
     }
   });
 }

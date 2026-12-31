@@ -88,6 +88,12 @@ test('add card: owners are refused and Stripe trouble is said plainly', async ()
   }
 });
 
+test('saving a name never writes over the Stripe customer that a card was just saved to', () => {
+  const src = fs.readFileSync(new URL('supabase/functions/guest-profile/index.ts', ROOT), 'utf8');
+  const patch = src.slice(src.indexOf("req.method === 'PATCH'"), src.indexOf("req.method === 'POST'"));
+  assert.doesNotMatch(patch.slice(0, patch.indexOf('if (!upsertRes.ok)')), /stripe_customer_id/);
+});
+
 test('add card: the page has no card number box of its own and tells Stripe checkout may show the card', () => {
   const js = fs.readFileSync(new URL('assets/account.js', ROOT), 'utf8');
   assert.match(js, /https:\/\/js\.stripe\.com\/v3\//);
