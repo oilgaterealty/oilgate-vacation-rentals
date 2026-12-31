@@ -1,0 +1,75 @@
+name: Publish site
+
+# Every approved change that reaches main goes live here by itself:
+# tests first, then upload to Cloudflare Pages, then a check of the live site.
+# If the check fails, the previous version is put back.
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Catches a change whose publish never ran. Does nothing when main is live.
+    - cron: "37 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      undo:
+        description: "Undo: id of the earlier version to put back, for example 40311612. Leave empty to publish main."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # An undo has its own line, so it never waits behind a publish or gets replaced by one.
+  group: publish-site${{ inputs.undo && '-undo' || '' }}
+  cancel-in-progress: false
+
+jobs:
+  security:
+    if: ${{ !inputs.undo }}
+    uses: ./.github/workflows/oilgate-security-gate.yml
+
+  tests:
+    if: ${{ !inputs.undo }}
+    uses: ./.github/workflows/payments-tests.yml
+
+  publish:
+    needs: [security, tests]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.undo || (needs.security.result == 'success' && needs.tests.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The publishing key lives in this environment, which only main can use.
+    environment:
+      name: live-site
+      url: https://vacationrentals.oilgaterealty.com
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Put an earlier version back
+        if: ${{ inputs.undo }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          UNDO_TO: ${{ inputs.undo }}
+        run: node scripts/publish-site.mjs undo "$UNDO_TO"
+      - name: Publish main and check the live site
+        if: ${{ !inputs.undo }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          TESTED: ${{ github.sha }}
+          # Pressing Run workflow is how a person says main is fine again after an undo.
+          RESUME: ${{ github.event_name == 'workflow_dispatch' && '--resume' || '' }}
+        run: |
+          # Only the newest main, and only as tested. A newer commit has its own run.
+          if [ "$(git rev-parse HEAD)" != "$TESTED" ]; then
+            echo "Not published here. A newer change is in main and has its own run."
+            exit 0
+          fi
+          node scripts/publish-site.mjs publish $RESUME
