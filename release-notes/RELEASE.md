@@ -45,7 +45,7 @@ Check `supabase secrets list --project-ref ylvgptemlfdjcnjmhgta` (names only; ne
 | `paypal-create-order` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_ORDER_SIGNING_SECRET`, `PAYPAL_API_BASE` |
 | `paypal-capture-order` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_ORDER_SIGNING_SECRET`, `PAYPAL_API_BASE` |
 | `refund-security-deposit` | `false` (`--no-verify-jwt`) | Required: `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `STRIPE_MODE`, `STRIPE_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_ADMIN_CLAIM_TOKEN`, `OVR_ADMIN_REFUND_TOKEN`, `PAYPAL_API_BASE` |
-| `guest-link` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `OVR_LINK_SECRET` |
+| `guest-link` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `OVR_LINK_SECRET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` |
 | `auto-refund-deposits` | `false` (`--no-verify-jwt`) | Required: `LODGIFY_API_KEY`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `STRIPE_MODE`, `STRIPE_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`; Optional: `OVR_CRON_SECRET`, `PAYPAL_API_BASE` |
 
 ## Step 2 — Deploy functions FIRST

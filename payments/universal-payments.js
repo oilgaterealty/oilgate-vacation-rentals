@@ -259,10 +259,10 @@ function renderMethodButtons(wallets) {
     .join('');
 }
 
-// A link we send a guest carries one sealed code after the #, which browsers never put in a request
-// or a server log. The guest-link function answers with the stay and that guest's own details.
-export async function openGuestLink(hash, endpoint, fetchImpl = fetch) {
-  const token = new URLSearchParams(String(hash || '').replace(/^#/, '')).get('g');
+// A link we send a guest carries one sealed code that says nothing by itself. The guest-link
+// function answers it with the stay and that guest's own details.
+export async function openGuestLink(search, endpoint, fetchImpl = fetch) {
+  const token = new URLSearchParams(search || '').get('g');
   if (!token) return null;
   const data = await fetchImpl(endpoint, {
     method: 'POST',
@@ -328,11 +328,7 @@ export async function mountUniversalCheckout({
       .catch(() => null));
 
   const validation = validatePaymentsConfig(resolvedConfig);
-  // Another link in the same tab changes only the part after the #, which would not reload the page.
-  window.addEventListener?.('hashchange', () => {
-    if (/[#&]g=/.test(window.location.hash)) window.location.reload();
-  });
-  const guestLink = await openGuestLink(window.location.hash, resolvedConfig.guestLinkEndpoint);
+  const guestLink = await openGuestLink(window.location.search, resolvedConfig.guestLinkEndpoint);
   if (guestLink && !guestLink.ok) {
     root.innerHTML = `
       <div class="up-panel up-link-problem" role="alert">

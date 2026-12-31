@@ -6,14 +6,27 @@ import { parseCheckoutUrlMode } from '../payments/payments-core.js';
 globalThis.document ??= { querySelector: () => null };
 const { openGuestLink } = await import('../payments/universal-payments.js');
 
-const ENV = { OVR_LINK_SECRET: 'test-only-secret', LODGIFY_API_KEY: 'test-only-key' };
+const ENV = { OVR_LINK_SECRET: 'test-only-secret', LODGIFY_API_KEY: 'test-only-key', SUPABASE_URL: 'https://db.test', SUPABASE_SERVICE_ROLE_KEY: 'db-key' };
 const NOW = new Date('2027-01-20T12:00:00Z');
 const BOOKING = {
   id: 25000001, property_id: 603326, arrival: '2027-02-01', departure: '2027-02-02', status: 'Booked',
   source: 'BookingCom', rooms: [{ people: 2 }], is_deleted: false, canceled_at: null,
   guest: { name: 'casey example', email: 'casey.1@guest.booking.com', phone: '+1 330 555 0142' }
 };
-const lodgify = (booking = BOOKING, status = 200) => async (url, init) => {
+const lodgify = (booking = BOOKING, status = 200, { deposits = [], nights = 1 } = {}) => async (url, init) => {
+  const u = new URL(String(url));
+  if (u.hostname === 'db.test') {
+    assert.equal(u.pathname, '/rest/v1/ovr_security_deposits');
+    assert.equal(u.searchParams.get('deposit_status'), 'not.in.(pending,failed,refunded_full)');
+    const refs = u.searchParams.get('lodgify_reservation_id');
+    return new Response(JSON.stringify(deposits.filter((d) => refs.includes(`"${d}"`)).map(() => ({ deposit_status: 'collected' }))));
+  }
+  if (u.pathname.startsWith('/v2/availability/')) {
+    return new Response(JSON.stringify([{
+      property_id: Number(u.pathname.split('/').pop()),
+      periods: [{ start: u.searchParams.get('start'), end: u.searchParams.get('end'), available: nights }]
+    }]));
+  }
   assert.equal(new Headers(init.headers).get('X-ApiKey'), 'test-only-key');
   assert.match(String(url), /\/v2\/reservations\/bookings\/\d+$/);
   return new Response(JSON.stringify(booking), { status });
@@ -28,7 +41,7 @@ async function call(body, { fetchImpl = lodgify(), auth = 'Bearer test-only-secr
   return { status: res.status, headers: res.headers, ...(await res.json()) };
 }
 const create = (body, opts) => call({ action: 'create', ...body }, opts);
-const tokenOf = (url) => new URL(url).hash.slice(3);
+const tokenOf = (url) => new URL(url).searchParams.get('g');
 const open = (url, opts) => call({ token: tokenOf(url) }, { auth: '', ...opts });
 
 test('deposit link opens with the guest, home, dates and booking filled in', async () => {
@@ -43,10 +56,10 @@ test('deposit link opens with the guest, home, dates and booking filled in', asy
   assert.deepEqual(got.stay, { propertyId: '603326', checkin: '2027-02-01', checkout: '2027-02-02', guests: 2 });
 });
 
-test('the link shows no guest detail, keeps its code out of requests, and stays short', async () => {
+test('the link shows no guest detail and stays short', async () => {
   const { url } = await create({ kind: 'deposit', booking: '25000001' });
   const u = new URL(url);
-  assert.equal(u.origin + u.pathname + u.search, 'https://vacationrentals.oilgaterealty.com/direct/checkout');
+  assert.equal(u.origin + u.pathname, 'https://vacationrentals.oilgaterealty.com/direct/checkout');
   assert.ok(url.length < 150, `link is ${url.length} characters`);
   const decoded = Buffer.from(tokenOf(url), 'base64url').toString('latin1');
   for (const leak of ['asey', '555', 'booking', '25000001']) assert.ok(!url.includes(leak) && !decoded.includes(leak), leak);
@@ -90,7 +103,7 @@ test('only the link secret can make links, and nothing works while it is unset',
 
 test('expired, cancelled and unreachable bookings say so and share nothing', async () => {
   const { url, expiresAt } = await create({ kind: 'deposit', booking: 'B25000001' });
-  assert.equal(expiresAt, '2027-02-05T00:00:00.000Z');
+  assert.equal(expiresAt, '2027-02-03T05:00:00.000Z', 'midnight in Akron after the check-out day');
   assert.equal((await open(url, { now: new Date(expiresAt) })).status, 410);
   assert.equal((await open(url, { fetchImpl: lodgify({ ...BOOKING, status: 'Declined' }) })).status, 410);
   assert.equal((await open(url, { fetchImpl: lodgify({ ...BOOKING, canceled_at: '2027-01-19' }) })).status, 410);
@@ -125,7 +138,7 @@ test('quote links work from an open request and refuse a stay that is already bo
 });
 
 test('quote links work for a guest who is not in Lodgify yet', async () => {
-  const none = { fetchImpl: async () => assert.fail('no booking to read') };
+  const none = { fetchImpl: lodgify(null) };
   const quote = {
     kind: 'quote', stay: '603323', checkin: '2027-02-10', checkout: '2027-02-13', guests: 4,
     name: 'jordan sample', email: 'jordan@example.com', phone: '3305550101'
@@ -149,7 +162,7 @@ test('the page turns an opened link into the same settings a plain link gives', 
     const got = await call(JSON.parse(init.body), { auth: '' });
     return { json: async () => got };
   };
-  const link = await openGuestLink(new URL(url).hash, 'https://fn.example/guest-link', viaHandler);
+  const link = await openGuestLink(new URL(url).search, 'https://fn.example/guest-link', viaHandler);
   const mode = parseCheckoutUrlMode(link.search, { now: NOW });
   assert.deepEqual(
     [mode.checkoutMode, mode.propertyId, mode.checkinDate, mode.checkoutDate, mode.guests, mode.lodgifyReservationId, mode.channelSource, mode.hasInvalidParams],
@@ -161,9 +174,46 @@ test('the page turns an opened link into the same settings a plain link gives', 
 
 test('pages opened without a guest link ask for nothing extra, and a failed one can be retried', async () => {
   const never = () => assert.fail('must not fetch');
-  for (const hash of ['', '#main', '#g=', undefined]) assert.equal(await openGuestLink(hash, 'x', never), null);
-  const offline = await openGuestLink('#g=abc', 'x', async () => { throw new Error('offline'); });
+  for (const hash of ['', '?mode=deposit&stay=603326', '?g=', undefined]) assert.equal(await openGuestLink(hash, 'x', never), null);
+  const offline = await openGuestLink('?g=abc', 'x', async () => { throw new Error('offline'); });
   assert.deepEqual([offline.ok, offline.retryable], [false, true]);
-  const gone = await openGuestLink('#g=abc', 'x', async () => ({ json: async () => ({ ok: false, error: 'This link has expired.' }) }));
+  const gone = await openGuestLink('?g=abc', 'x', async () => ({ json: async () => ({ ok: false, error: 'This link has expired.' }) }));
   assert.deepEqual([gone.ok, gone.retryable, gone.error], [false, false, 'This link has expired.']);
+});
+
+test('a deposit already paid is never asked for again, even after a move or under an older number', async () => {
+  const booking = { ...BOOKING, external_booking: '6000000001' };
+  const { url } = await create({ kind: 'deposit', booking: 'B25000001' }, { fetchImpl: lodgify(booking) });
+  for (const paidAs of ['B25000001', '25000001', '6000000001']) {
+    const fetchImpl = lodgify({ ...booking, property_id: 603323 }, 200, { deposits: [paidAs] });
+    const got = await open(url, { fetchImpl });
+    assert.deepEqual([got.status, got.code, got.guest], [409, 'deposit_paid', undefined], paidAs);
+    assert.equal((await create({ kind: 'deposit', booking: 'B25000001' }, { fetchImpl })).status, 409);
+  }
+  const noDb = await open(url, { env: { ...ENV, SUPABASE_URL: '' } });
+  assert.deepEqual([noDb.status, noDb.retryable], [503, true]);
+});
+
+test('a quote is refused when its dates are taken or its guest count does not fit', async () => {
+  const request = { ...BOOKING, status: 'Open' };
+  assert.equal((await create({ kind: 'quote', booking: 'B25000001' }, { fetchImpl: lodgify(request, 200, { nights: 0 }) })).status, 409);
+  const { url } = await create({ kind: 'quote', booking: 'B25000001' }, { fetchImpl: lodgify(request) });
+  for (const rooms of [[{ people: 8 }], [{ people: 0 }], []]) {
+    const fetchImpl = lodgify({ ...request, rooms });
+    assert.equal((await create({ kind: 'quote', booking: 'B25000001' }, { fetchImpl })).status, 400);
+    assert.equal((await open(url, { fetchImpl })).status, 404);
+  }
+  assert.equal((await create({ kind: 'deposit', booking: 'B25000001' }, { fetchImpl: lodgify({ ...BOOKING, rooms: [] }) })).status, 200);
+});
+
+test('a quote still works on the evening of check-in in Akron', async () => {
+  const fetchImpl = lodgify({ ...BOOKING, status: 'Open' });
+  assert.equal((await create({ kind: 'quote', booking: 'B25000001' }, { fetchImpl, now: new Date('2027-02-02T00:30:00Z') })).status, 200);
+  assert.equal((await create({ kind: 'quote', booking: 'B25000001' }, { fetchImpl, now: new Date('2027-02-02T05:00:00Z') })).status, 409);
+});
+
+test('home, dates and guest count cannot be overridden on a booking', async () => {
+  for (const extra of [{ stay: '603323' }, { checkin: '2027-02-03' }, { guests: '3' }]) {
+    assert.equal((await create({ kind: 'deposit', booking: 'B25000001', ...extra })).status, 400);
+  }
 });
