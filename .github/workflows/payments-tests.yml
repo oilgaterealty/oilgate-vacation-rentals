@@ -1,9 +1,11 @@
 name: Payments & Regression Tests
 on:
-  push:
-    branches: [main]
+  # Pushes to main run this through publish-site.yml.
+  workflow_call:
   pull_request:
     branches: [main]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest

@@ -570,6 +570,9 @@ test("16. Path pattern regression matrix blocks sensitive paths and allows benig
     "../escape.ts",
     ".github/workflows/stitch-loop-path-guard.yml",
     "STITCH_CONTEXT.md",
+    "scripts/publish-site.mjs",
+    "release-notes/stage-site.mjs",
+    "release-notes/functions-live.txt",
   ];
 
   for (const p of mustBlock) {
