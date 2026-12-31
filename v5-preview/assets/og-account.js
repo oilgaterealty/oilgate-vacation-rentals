@@ -78,6 +78,12 @@ export function safeOgIdDest(value) {
 
 function currentDest() {
   if (typeof window === 'undefined') return '/';
+  if (typeof document !== 'undefined' && typeof window.location?.href === 'string') {
+    try {
+      const target = new URL(emailReturnAddress(window.location.href, document));
+      return safeOgIdDest(`${target.pathname}${target.search}${target.hash}`);
+    } catch { /* fallback below */ }
+  }
   return safeOgIdDest(`${window.location.pathname}${window.location.search}${window.location.hash}`);
 }
 
@@ -455,6 +461,41 @@ async function finishSignIn(dest = '/') {
     return;
   }
   window.location.replace(targetDest);
+}
+
+// Where a sign-in flow brings the guest back: this same page, with the stay as it is
+// on the checkout form now. Only known booking details go along, never a payment's own.
+// A guest who has paid, or is back from a payment or photo ID, goes to their account instead
+// of a fresh payment form. So does one on a sealed guest link: that link alone opens the
+// guest's details, so it never goes into a sign-in redirect.
+function emailReturnAddress(href, doc) {
+  const from = new URL(href);
+  const old = from.searchParams;
+  const account = `${from.origin}/account`;
+  const isHidden = selector => Boolean(doc.querySelector(selector)?.hidden);
+  if (/\/account(\.html)?$/.test(from.pathname)) return account;
+  if (['payment_intent', 'payment_intent_client_secret', 'redirect_status', 'didit_return'].some(name => old.has(name))) return account;
+  if (isHidden('[data-up-form]') || isHidden('[data-up-method-grid]')) return account;
+  if (old.get('g')) return account;
+  const url = new URL(from.pathname, from.origin);
+  const date = value => (/^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '');
+  const word = value => (/^[a-z0-9_-]{1,60}$/i.test(value) ? value : '');
+  for (const [name, id, clean, ...keys] of [
+    ['mode', '', word, 'mode'],
+    ['stay', 'up-stay-select', word, 'unit', 'stay', 'property'],
+    ['checkin', 'up-arrival', date, 'checkin_date', 'checkin', 'arrival'],
+    ['checkout', 'up-departure', date, 'checkout_date', 'checkout', 'departure'],
+    ['guests', 'up-guests', value => (/^\d{1,2}$/.test(value) ? value : ''), 'guests', 'adults'],
+    ['reservation', 'up-reservation-id', value => value.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 80), 'reservation', 'lodgify_reservation_id'],
+    ['channel', 'up-channel-source', word, 'channel'],
+    ['ref', 'up-referral-code', value => value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32), 'ref', 'referral']
+  ]) {
+    const field = id && doc.getElementById(id);
+    const values = field ? [field.value] : keys.map(key => old.get(key));
+    const value = values.map(raw => clean(String(raw || '').trim())).find(Boolean);
+    if (value) url.searchParams.set(name, value);
+  }
+  return url.href;
 }
 
 function renderAvatarInner() {

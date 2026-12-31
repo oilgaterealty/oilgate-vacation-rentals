@@ -38,7 +38,7 @@ test('1. Canonical OG-ID PKCE guard: zero implicit OAuth, zero #access_token has
   }
 
   const cbHtml = fs.readFileSync(path.join(ROOT, 'ogid-callback/index.html'), 'utf8');
-  assert.ok(cbHtml.includes('/v5-preview/assets/og-account.js?v=20261231acct3'), 'ogid-callback/index.html must load canonical og-account.js');
+  assert.ok(cbHtml.includes('/v5-preview/assets/og-account.js?v=20261231link1'), 'ogid-callback/index.html must load canonical og-account.js');
 });
 
 test('2. Canonical OG-ID PKCE flow: start -> callback capture -> state validation -> ticket redeem -> tab session (no localStorage)', async () => {
