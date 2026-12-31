@@ -14,6 +14,7 @@ import { handlePaypalCreateOrder } from '../supabase/functions/paypal-create-ord
 import { handlePaypalCaptureOrder } from '../supabase/functions/paypal-capture-order/index.ts';
 import { handleAutoRefundDeposits } from '../supabase/functions/auto-refund-deposits/index.ts';
 import { handleRefundSecurityDeposit } from '../supabase/functions/refund-security-deposit/index.ts';
+import { handleGuestLink } from '../supabase/functions/guest-link/index.ts';
 import { handleStripeWebhook } from '../supabase/functions/stripe-webhook/index.ts';
 import { handleDiditWebhook } from '../supabase/functions/didit-webhook/index.ts';
 
@@ -81,6 +82,7 @@ test('All exported OVR Edge Function handlers emit 6/6 security headers on OPTIO
     ['paypal-capture-order', handlePaypalCaptureOrder],
     ['auto-refund-deposits', handleAutoRefundDeposits],
     ['refund-security-deposit', handleRefundSecurityDeposit],
+    ['guest-link', handleGuestLink],
   ];
 
   const env = () => undefined;
