@@ -149,7 +149,7 @@ function renderDashboard(root, data) {
     ? `<img src="${esc(p.avatar_url)}" alt="">`
     : `<span>${esc(initialsOf(p.name, p.email))}</span>`;
   const idControlHtml = p.id_verified
-    ? '<span class="acct-badge acct-badge--verified" data-acct-id-verified>Photo ID Verified &#10003;</span>'
+    ? VERIFIED_BADGE
     : '<button type="button" class="acct-btn acct-btn--gold" data-acct-verify-id>Verify Photo ID (30 sec)</button>';
   const hasStays = Boolean(stays.upcoming?.length || stays.past?.length);
   const upcomingHtml = stays.upcoming?.length
@@ -220,7 +220,7 @@ function renderDashboard(root, data) {
           </form>
         </section>
         <section class="acct-card" id="cards" aria-labelledby="acct-cards-heading">
-          <h2 class="acct-card-title" id="acct-cards-heading">Saved Cards</h2>
+          <h2 class="acct-card-title" id="acct-cards-heading" tabindex="-1">Saved Cards</h2>
           <div data-acct-cards></div>
           <p class="acct-msg" data-acct-cards-msg role="status" aria-live="polite"></p>
         </section>
@@ -311,7 +311,7 @@ function renderDashboard(root, data) {
         })
       });
       const out = await res.json().catch(() => ({}));
-      if (out.alreadyVerified) { await loadAndRender(root); return; }
+      if (out.alreadyVerified) { verifyBtn.outerHTML = VERIFIED_BADGE; return; }
       if (!res.ok || !isDiditUrl(out.verificationUrl)) throw new Error('unavailable');
       window.location.href = out.verificationUrl;
     } catch {
@@ -321,6 +321,8 @@ function renderDashboard(root, data) {
     }
   });
 }
+
+const VERIFIED_BADGE = '<span class="acct-badge acct-badge--verified" data-acct-id-verified>Photo ID Verified &#10003;</span>';
 
 function isDiditUrl(value) {
   try {
@@ -341,7 +343,8 @@ async function followPhotoId(root) {
     button.textContent = 'Checking Your Photo ID...';
     await new Promise(r => setTimeout(r, 4000));
     const data = await fetchAccount().catch(() => null);
-    if (data?.profile?.id_verified) { renderDashboard(root, data); return; }
+    // Only the button changes, so a name or phone number being typed stays put.
+    if (data?.profile?.id_verified) { if (button.isConnected) button.outerHTML = VERIFIED_BADGE; return; }
   }
   const button = root.querySelector('[data-acct-verify-id]');
   if (!button) return;
@@ -397,6 +400,7 @@ function wireSavedCards(root, saved) {
       const { savedCards } = await profileApi('DELETE', { query: `?paymentMethodId=${encodeURIComponent(button.dataset.removeCard)}` });
       draw(savedCards || []);
       msg.textContent = 'Card removed';
+      (list.querySelector('[data-remove-card]') || root.querySelector('#cards h2')).focus();
     } catch (err) {
       button.disabled = false;
       msg.className = 'acct-msg is-error';
@@ -417,6 +421,8 @@ async function fetchAccount() {
   const res = await fetch(GUEST_ACCOUNT_URL, { headers: { 'Authorization': `Bearer ${token}` } });
   if (res.status === 401) return null;
   const data = await res.json().catch(() => ({}));
+  const now = window.OilgateAccount.getState();
+  if (!now.signedIn && !now.owner) return null; // signed out while this was loading
   if (res.status === 403 && data.error === 'owner_account') return { owner: true, ownerHome: data.ownerHome };
   if (!res.ok) throw new Error('Unable to load your account right now.');
   return data;
