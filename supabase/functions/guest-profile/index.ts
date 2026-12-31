@@ -16,11 +16,14 @@ const ALLOWED_ORIGINS = new Set([
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 
+const MAX_CARD_STARTS_PER_HOUR = 5;
+const CARD_UNAVAILABLE = 'Cards cannot be added right now. Please try again.';
+
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
   return {
     'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
     'Vary': 'Origin'
   };
@@ -208,6 +211,53 @@ Deno.serve(async (req: Request) => {
         avatarColor: saved?.avatar_color || ogUser.avatarColor || null
       }
     }, 200, origin);
+  }
+
+  // Add Card on the account page: a SetupIntent saves a card and never charges it. The card number
+  // goes from the guest's browser straight to Stripe. The guest is present whenever the card is used.
+  if (req.method === 'POST') {
+    if (!stripeSecret) return jsonResponse({ error: CARD_UNAVAILABLE }, 503, origin);
+    const stripe = async (path: string, form?: URLSearchParams, idempotencyKey?: string) => {
+      const res = await fetch(`https://api.stripe.com/v1/${path}`, {
+        headers: {
+          'Authorization': `Bearer ${stripeSecret}`,
+          ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {})
+        },
+        ...(form ? { method: 'POST', body: form.toString() } : {})
+      });
+      return res.ok ? await res.json() : null;
+    };
+    try {
+      let customerId = String((await getExisting())?.stripe_customer_id || '');
+      if (!customerId) {
+        // The same key gives the same customer back, so a double press cannot make two.
+        const customer = await stripe('customers', new URLSearchParams({
+          email: ogUser.email, 'metadata[ogid_user_id]': ogUser.id
+        }), `ovr-guest-customer-${ogUser.id}`);
+        if (!customer?.id) return jsonResponse({ error: CARD_UNAVAILABLE }, 502, origin);
+        // Checkout may have stored a customer in the meantime: only fill an empty one, then use what is stored.
+        await fetch(`${supabaseUrl}/rest/v1/guest_payment_profiles?ogid_user_id=eq.${encodeURIComponent(ogUser.id)}&stripe_customer_id=is.null`, {
+          method: 'PATCH', headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
+          body: JSON.stringify({ stripe_customer_id: customer.id, updated_at: new Date().toISOString() })
+        });
+        customerId = String((await getExisting())?.stripe_customer_id || '');
+        if (!customerId) return jsonResponse({ error: CARD_UNAVAILABLE }, 502, origin);
+      }
+      const hourAgo = Math.floor(Date.now() / 1000) - 3600;
+      const recent = await stripe(`setup_intents?customer=${encodeURIComponent(customerId)}&created[gte]=${hourAgo}&limit=${MAX_CARD_STARTS_PER_HOUR}`);
+      if (!Array.isArray(recent?.data)) return jsonResponse({ error: CARD_UNAVAILABLE }, 502, origin);
+      if (recent.data.length >= MAX_CARD_STARTS_PER_HOUR) {
+        return jsonResponse({ error: 'Too many tries. Please add your card again in an hour.' }, 429, origin);
+      }
+      const intent = await stripe('setup_intents', new URLSearchParams({
+        customer: customerId, 'payment_method_types[]': 'card', usage: 'on_session', 'metadata[ogid_user_id]': ogUser.id
+      }));
+      if (!intent?.client_secret) return jsonResponse({ error: CARD_UNAVAILABLE }, 502, origin);
+      return jsonResponse({ clientSecret: intent.client_secret }, 200, origin);
+    } catch {
+      return jsonResponse({ error: CARD_UNAVAILABLE }, 502, origin);
+    }
   }
 
   if (req.method === 'DELETE') {

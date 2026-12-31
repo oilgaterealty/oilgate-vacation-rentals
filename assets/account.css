@@ -549,6 +549,10 @@
 .acct-saved-card:first-child { padding-top: 0; }
 .acct-saved-card:last-child { border-bottom: 0; }
 .acct-saved-card > span:first-child { flex: 1; }
+[data-acct-add-card] { margin-top: 14px; }
+.acct-card-form { margin-top: 14px; }
+.acct-card-form [data-acct-card-fields] { min-height: 230px; margin-bottom: 14px; }
+.acct-btn[hidden], .acct-card-form[hidden] { display: none; }
 
 /* Tap for the rules; nothing extra sits on the page. */
 .acct-info {

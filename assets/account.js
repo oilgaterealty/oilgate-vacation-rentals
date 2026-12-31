@@ -222,6 +222,12 @@ function renderDashboard(root, data) {
         <section class="acct-card" id="cards" aria-labelledby="acct-cards-heading">
           <h2 class="acct-card-title" id="acct-cards-heading" tabindex="-1">Saved Cards</h2>
           <div data-acct-cards></div>
+          <button type="button" class="acct-btn acct-btn--outline" data-acct-add-card>Add Card</button>
+          <form class="acct-card-form" data-acct-card-form hidden>
+            <div data-acct-card-fields></div>
+            <button type="submit" class="acct-btn acct-btn--primary">Save Card</button>
+            <button type="button" class="acct-btn acct-btn--outline" data-acct-card-cancel>Cancel</button>
+          </form>
           <p class="acct-msg" data-acct-cards-msg role="status" aria-live="polite"></p>
         </section>
       </div>
@@ -275,7 +281,7 @@ function renderDashboard(root, data) {
     </div>
   `;
   wireProfileForm(root);
-  wireSavedCards(root, p.saved_payment_methods);
+  wireAddCard(root, p, wireSavedCards(root, p.saved_payment_methods));
 
   const copyBtn = root.querySelector('[data-acct-copy-ref]');
   const refInput = root.querySelector('#acct-ref-url');
@@ -407,6 +413,88 @@ function wireSavedCards(root, saved) {
       msg.textContent = err.message;
     }
   });
+  return draw;
+}
+
+let stripeReady = null;
+function loadStripe() {
+  stripeReady ||= Promise.all([
+    fetch('/payments/payments-config.json').then(r => r.json()),
+    window.Stripe || new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://js.stripe.com/v3/';
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.appendChild(script);
+    })
+  ]).then(([config]) => window.Stripe(config.stripePublishableKey)).catch((err) => { stripeReady = null; throw err; });
+  return stripeReady;
+}
+
+// The card fields are Stripe's own, inside Stripe's frame: this page never sees a card number.
+function wireAddCard(root, p, drawCards) {
+  const add = root.querySelector('[data-acct-add-card]');
+  const form = root.querySelector('[data-acct-card-form]');
+  const save = form.querySelector('[type="submit"]');
+  const msg = root.querySelector('[data-acct-cards-msg]');
+  let stripe, elements, fields, clientSecret;
+  const say = (text, isError = false) => {
+    msg.className = isError ? 'acct-msg is-error' : 'acct-msg';
+    msg.textContent = text;
+  };
+  const close = () => {
+    fields?.destroy();
+    fields = clientSecret = null;
+    form.hidden = true;
+    add.hidden = add.disabled = false;
+  };
+  add.addEventListener('click', async () => {
+    add.disabled = true;
+    say('');
+    try {
+      stripe = await loadStripe();
+      elements = stripe.elements({
+        mode: 'setup', currency: 'usd', paymentMethodTypes: ['card'], setupFutureUsage: 'on_session',
+        appearance: { variables: { colorPrimary: '#012342', colorText: '#17202b', colorDanger: '#b42318', borderRadius: '8px', fontFamily: 'Inter, system-ui, sans-serif' } }
+      });
+      fields = elements.create('payment', { wallets: { applePay: 'never', googlePay: 'never' }, terms: { card: 'never' } });
+      fields.on('loaderror', () => { close(); say('The card form could not open. Please try again.', true); });
+      add.hidden = true;
+      form.hidden = false;
+      fields.mount(form.querySelector('[data-acct-card-fields]'));
+    } catch {
+      close();
+      say('The card form could not open. Please try again.', true);
+    }
+  });
+  form.querySelector('[data-acct-card-cancel]').addEventListener('click', () => { close(); say(''); add.focus(); });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    save.disabled = true;
+    say('');
+    try {
+      const checked = await elements.submit();
+      if (checked.error) return; // Stripe marks the field itself
+      clientSecret ||= (await profileApi('POST')).clientSecret;
+      const { error } = await stripe.confirmSetup({
+        elements, clientSecret, redirect: 'if_required',
+        confirmParams: {
+          return_url: `${window.location.origin}/account.html#cards`,
+          // The guest pressed Save Card, so checkout may offer this card back to them.
+          payment_method_data: { allow_redisplay: 'always', billing_details: { name: p.name || undefined, email: p.email } }
+        }
+      });
+      if (error) { say(error.message || 'That card was not saved. Please try again.', true); return; }
+      close();
+      say('Card saved');
+      const fresh = await profileApi('GET').catch(() => null); // the card is saved even if this read fails
+      if (fresh) drawCards(fresh.savedCards || []);
+    } catch (err) {
+      say(err.message, true);
+    } finally {
+      save.disabled = false;
+    }
+  });
 }
 
 // The owner's own emails have no guest account. This page sends them to the back end.
@@ -435,6 +523,8 @@ async function loadAndRender(root) {
     if (!data) { renderSignedOut(root); return; }
     if (data.owner) { leaveToBackEnd(root, data.ownerHome); return; }
     renderDashboard(root, data);
+    // A bank check can send the guest away and back. Its leftovers do not belong in the address.
+    if (new URLSearchParams(window.location.search).has('setup_intent')) history.replaceState(null, '', window.location.pathname + window.location.hash);
     // Links such as /account.html#cards: the section exists only now.
     const target = /^#[a-z]+$/.test(window.location.hash) && root.querySelector(window.location.hash);
     if (target) target.scrollIntoView();
