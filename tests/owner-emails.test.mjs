@@ -238,6 +238,20 @@ test('account page: it hears "owner" only as unchecked until the server has answ
   assert.deepEqual(confirmed.went, []);
 });
 
+test('site: phones without AbortSignal.timeout still load the guest profile', async () => {
+  const { timeout } = AbortSignal;
+  AbortSignal.timeout = undefined;
+  try {
+    const page = await openPage({ stored: session, reply: guestReply });
+    assert.equal(page.account.getState().profile.fullName, 'Gale Guest');
+  } finally { AbortSignal.timeout = timeout; }
+});
+
+test('account page: an old owner mark moves nobody while the server gives no answer', async () => {
+  const page = await openPage({ stored: { ...session, owner: { home: BACK_END } }, path: '/account.html', reply: () => new Response('{}', { status: 500 }) });
+  assert.equal(page.account.getState().ownerChecked, false);
+});
+
 test('the public code holds no owner email and no back end address', () => {
   for (const file of ['v5-preview/assets/og-account.js', 'assets/account.js', 'supabase/functions/_shared/owner-account.ts', 'supabase/functions/guest-profile/index.ts', 'supabase/functions/guest-account/index.ts']) {
     const text = fs.readFileSync(new URL(file, ROOT), 'utf8');

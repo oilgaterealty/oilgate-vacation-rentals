@@ -68,7 +68,7 @@ function startSession(session) {
 // The server decides owner or guest (guest-profile answers 403 owner_account).
 // session.owner is its last answer: unset = not asked yet, null = guest,
 // { home, email, name } = owner. The page asks again on every load.
-let profileCheck = null; // { done } while and after this page asks
+let profileCheck = null; // { promise, done }: done once the server has answered owner or guest
 const isOwner = () => Boolean(state.session?.access_token && state.session.owner);
 const ownerHome = () => {
   const url = isOwner() ? String(state.session.owner.home || '') : '';
@@ -82,7 +82,10 @@ function setOwner(owner) {
 // The rest of the site never gets an owner's token. While the first answer for a
 // session is on its way, wait for it.
 async function getToken() {
-  if (state.session?.owner === undefined) await profileCheck?.promise;
+  for (let check; state.session?.owner === undefined && check !== profileCheck;) {
+    check = profileCheck;
+    await check?.promise;
+  }
   return isOwner() ? null : refreshSessionIfNeeded();
 }
 
@@ -174,7 +177,7 @@ async function askForProfile(check) {
   try {
     const res = await fetch(GUEST_PROFILE_URL, {
       headers: { 'Authorization': `Bearer ${token}` },
-      signal: AbortSignal.timeout(12000)
+      signal: AbortSignal.timeout?.(8000)
     });
     const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
     if (number !== sessionNumber) return null;
@@ -189,10 +192,10 @@ async function askForProfile(check) {
     }
     if (res.status === 403 && data.error === 'owner_account') {
       setOwner({ home: data.ownerHome || null, email: data.email || '', name: data.fullName || '' });
+      check.done = true;
     }
   } catch { /* fallback */ }
   if (number !== sessionNumber) return null;
-  check.done = true;
   const u = state.session?.user || {};
   const meta = u.user_metadata || {};
   const owner = state.session?.owner || {};
