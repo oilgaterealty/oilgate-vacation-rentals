@@ -21,14 +21,6 @@
   max-width: 1080px;
   margin: 0 auto;
 }
-.acct-eyebrow {
-  margin: 0 0 6px;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: #fea802;
-}
 .acct-title {
   margin: 0;
   font-family: var(--serif, "Cormorant Garamond", Georgia, serif);
@@ -36,12 +28,6 @@
   font-weight: 600;
   line-height: 1.1;
   color: #ffffff;
-}
-.acct-sub {
-  margin: 10px 0 0;
-  max-width: 620px;
-  font-size: 15px;
-  color: rgba(255, 255, 255, 0.84);
 }
 
 .acct-main {
@@ -121,6 +107,7 @@
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
+  min-height: 44px;
   border: 1px solid transparent;
   transition: background 0.15s ease, transform 0.12s ease, border-color 0.15s ease;
 }
@@ -175,11 +162,6 @@
   font-size: 19px;
   font-weight: 700;
   color: #012342;
-}
-.acct-card-sub {
-  margin: 3px 0 0;
-  font-size: 13.5px;
-  color: #535c67;
 }
 
 /* Profile Header Card */
@@ -332,22 +314,9 @@
   color: #012342;
   background: #ffffff;
   border: 1px solid #dfe5ec;
-  border-left: 3px solid #fea802;
   border-radius: 8px;
   padding: 8px 11px;
   line-height: 1.45;
-}
-.acct-empty {
-  background: #faf8f4;
-  border: 1px dashed #d3cab9;
-  border-radius: 12px;
-  padding: 24px 18px;
-  text-align: center;
-}
-.acct-empty p {
-  margin: 0 0 14px;
-  color: #535c67;
-  font-size: 14.5px;
 }
 
 /* Two-Column Lower Grid (Loyalty + Refer & Earn) */
@@ -383,17 +352,12 @@
   color: #fea802;
   margin-top: 3px;
 }
-.acct-loyalty-rule {
-  margin: 0 0 14px;
-  font-size: 13px;
-  color: #535c67;
-}
 .acct-welcome-box {
   background: #f7f4ee;
   border: 1px solid #e4ddd0;
   border-radius: 12px;
   padding: 13px 15px;
-  margin-bottom: 16px;
+  margin: 0;
 }
 .acct-welcome-top {
   display: flex;
@@ -417,11 +381,6 @@
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #fea802, #ffbe3b);
-}
-.acct-welcome-note {
-  margin: 0;
-  font-size: 12.5px;
-  color: #535c67;
 }
 
 /* Ledger */
@@ -501,22 +460,153 @@
   color: #535c67;
   margin-top: 3px;
 }
-.acct-policy-foot {
-  margin: 12px 0 0;
-  font-size: 12px;
-  color: #6b7280;
-  line-height: 1.45;
+
+.acct-since {
+  margin: 3px 0 0;
+  min-height: 21px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #012342;
 }
-.acct-loading {
-  text-align: center;
-  padding: 40px 20px;
-  color: #535c67;
+.acct-msg {
+  margin: 10px 0 0;
+  font-size: 13.5px;
+  color: #0c6b43;
+}
+.acct-msg:empty { display: none; }
+.acct-msg.is-error, [data-acct-didit-msg].acct-msg { color: #b42318; }
+.acct-card > .acct-card-title { margin-bottom: 14px; }
+.acct-card { scroll-margin-top: 16px; }
+.acct-subhead {
+  margin: 20px 0 10px;
   font-size: 15px;
+  font-weight: 700;
+  color: #012342;
+}
+.acct-none {
+  margin: 0;
+  color: #535c67;
+}
+
+/* The three homes: the whole picture is the link. */
+.acct-homes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.acct-home {
+  position: relative;
+  display: block;
+  aspect-ratio: 16 / 10;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #ddd6ca;
+}
+.acct-home img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 0.3s ease;
+}
+.acct-home:hover img { transform: scale(1.03); }
+.acct-home .acct-btn {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  box-shadow: 0 8px 20px rgba(1, 20, 40, 0.35);
+}
+
+/* Profile & Phone, Saved Cards */
+.acct-two-col--even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.acct-form label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #17202b;
+}
+.acct-form input {
+  width: 100%;
+  min-height: 46px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid #ddd6ca;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #012342;
+  font: inherit;
+}
+.acct-saved-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid #ebe5da;
+  color: #17202b;
+  font-size: 14.5px;
+}
+.acct-saved-card:first-child { padding-top: 0; }
+.acct-saved-card:last-child { border-bottom: 0; }
+.acct-saved-card > span:first-child { flex: 1; }
+
+/* Tap for the rules; nothing extra sits on the page. */
+.acct-info {
+  width: 44px;
+  height: 44px;
+  margin: -10px -10px -10px 0;
+  border: 0;
+  background: transparent;
+  color: #012342;
+  font-family: var(--serif, Georgia, serif);
+  font-size: 17px;
+  font-weight: 600;
+  cursor: pointer;
+  position: relative;
+}
+.acct-info::before {
+  content: "";
+  position: absolute;
+  inset: 10px;
+  border: 1.5px solid #012342;
+  border-radius: 50%;
+}
+.acct-popover {
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border: 1px solid #ddd6ca;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #17202b;
+  font-size: 14.5px;
+  line-height: 1.5;
+  box-shadow: 0 24px 60px rgba(1, 16, 34, 0.38);
+}
+.acct-popover::backdrop { background: rgba(1, 20, 40, 0.45); }
+.acct-popover p { margin: 0 0 10px; }
+.acct-popover p:last-child { margin: 0; }
+.acct-pts-rate {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+/* One loading shape, the size of what replaces it, so nothing jumps. */
+.acct-skeleton .acct-card {
+  min-height: 178px;
+  background: linear-gradient(100deg, #ffffff 40%, #f4f0e8 50%, #ffffff 60%) 0 0 / 200% 100%;
+  animation: acct-shimmer 1.4s linear infinite;
+}
+.acct-skeleton .acct-card:nth-child(2) { min-height: 285px; }
+@keyframes acct-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .acct-skeleton .acct-card { animation: none; }
+  .acct-home img { transition: none; }
 }
 
 @media (max-width: 820px) {
-  .acct-two-col {
-    grid-template-columns: 1fr;
+  .acct-two-col, .acct-two-col--even {
+    grid-template-columns: minmax(0, 1fr);
   }
   .acct-stay-card {
     grid-template-columns: 1fr;
@@ -527,6 +617,8 @@
 }
 
 @media (max-width: 600px) {
+  .acct-homes { grid-template-columns: minmax(0, 1fr); }
+  .acct-skeleton .acct-card:nth-child(2) { min-height: 715px; }
   .acct-banner {
     padding: 118px 14px 40px;
   }

@@ -355,8 +355,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
   'account.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261218acct1'), `${rel} must cache-bust og-account.css?v=20261218acct1`);
-    assert.ok(html.includes('og-account.js?v=20261231owner2'), `${rel} must cache-bust og-account.js?v=20261231owner2`);
+    assert.ok(html.includes('og-account.css?v=20261231acct3'), `${rel} must cache-bust og-account.css?v=20261231acct3`);
+    assert.ok(html.includes('og-account.js?v=20261231link1'), `${rel} must cache-bust og-account.js?v=20261231link1`);
   }
 });
 
@@ -543,13 +543,13 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
 
   assert.ok(acctHtml.includes('data-acct-root'), 'account.html must render [data-acct-root]');
-  assert.ok(acctHtml.includes('assets/account.js?v=20261231pill1'), 'account.html must load assets/account.js');
+  assert.ok(acctHtml.includes('assets/account.js?v=20261231acct3'), 'account.html must load assets/account.js');
   assert.ok(acctJs.includes('https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account'), 'account.js must call live guest-account Edge Function');
-  assert.ok(acctJs.includes("preview_signed_in"), 'account.js must support ?preview_signed_in=1');
+  assert.ok(!/preview_signed_in|Jordan Taylor|example\.com/.test(acctJs), 'account.js must carry no sample guest');
   assert.ok(acctJs.includes('100 pts/$1 earned') && acctJs.includes('2,000 pts = $1 redeemed'), 'account.js must display exact loyalty rules');
   assert.ok(acctJs.includes('$25 Welcome Bonus') && acctJs.includes('Copy Link'), 'account.js must display $25 Welcome Bonus and Copy Link');
   assert.ok(acctCss.includes('.acct-stay-card') && acctCss.includes('.acct-loyalty-hero'), 'account.css must style stay cards and loyalty hero');
-  assert.ok(ogJs.includes('href="/account.html"') && ogJs.includes('My Account &amp; Stays'), 'og-account.js menu must link to /account.html');
+  assert.ok(ogJs.includes('href="/account.html"') && ogJs.includes('Account Settings'), 'og-account.js menu must link to /account.html');
 
   assert.ok(mig.includes('public.ovr_loyalty_accounts') && mig.includes('public.ovr_loyalty_ledger') && mig.includes('public.ovr_referrals'), 'migration must create loyalty & referral tables');
   assert.ok(fn.includes('ovr_loyalty_accounts') && fn.includes('ovr_loyalty_ledger') && fn.includes('ovr_referrals') && fn.includes('guest_id_verifications'), 'guest-account Edge Function must query loyalty, referrals, bookings, and ID verifications');
@@ -583,7 +583,7 @@ test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-on
   const sw = fs.readFileSync(path.join(ROOT, 'supabase/functions/stripe-webhook/index.ts'), 'utf8'); const lr = fs.readFileSync(path.join(ROOT, 'supabase/functions/_shared/loyalty-redemption.ts'), 'utf8'); assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('reservePoints') && sw.includes('finalizePointsRedemption') && lr.includes('ovr_loyalty_ledger') && sw.includes('ovr_referrals'), 'create-payment-intent reserves balance and stripe-webhook finalizes redemption/referral atomically');
   assert.equal(acctJs.includes('Tier:'), false, 'account.js must not show unapproved Tier: Member pill');
   assert.equal(acctJs.includes('depositCents || 10000'), false, 'account.js must not hardcode $100 deposit fallback');
-  assert.ok(acctJs.includes('Oilgate ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');
+  assert.ok(acctJs.includes('OG-ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify OG-ID Rewards branding and real referral stat labels');
 });
 
 test('28. Canonical 3-tier security deposit matrix ($100 / $500 / $1,000) backed by ovr_deposit_policy_tiers wired end-to-end', () => {
@@ -721,4 +721,26 @@ test('Guests never see a preview label, and no page shows a scroll bar track', (
   const css = read('v5-preview/assets/v5.css');
   assert.ok(/\*\s*\{\s*scrollbar-width:\s*none;/.test(css), 'v5.css must hide the scroll bar in every scrolling area');
   assert.ok(/\*::-webkit-scrollbar\s*\{\s*display:\s*none;/.test(css), 'v5.css must hide the scroll bar in Safari and older Chrome');
+});
+
+test('Account page: settings live on the page, every home has a book link, and nothing opens a duplicate My Stays', () => {
+  const acctJs = fs.readFileSync(path.join(ROOT, 'assets/account.js'), 'utf8');
+  const ogJs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.js'), 'utf8');
+  for (const id of ['id="stays"', 'id="profile"', 'id="cards"', 'id="rewards"', 'id="refer"']) assert.ok(acctJs.includes(id), id);
+  assert.ok(!/data-og-action="(profile|cards|stays)"|openPanelModal/.test(ogJs), 'the account button must not hold its own copies of page sections');
+  for (const [, href, photo] of acctJs.matchAll(/href: '\/([^'#]+)#availability', photo: '\/([^']+)'/g)) {
+    assert.ok(fs.readFileSync(path.join(ROOT, href), 'utf8').includes('id="availability"'), href);
+    assert.ok(fs.existsSync(path.join(ROOT, photo)), photo);
+  }
+  assert.equal([...acctJs.matchAll(/#availability', photo:/g)].length, 3);
+});
+
+test('Account page: Verify Photo ID speaks the same field names as didit-create-session', () => {
+  const acctJs = fs.readFileSync(path.join(ROOT, 'assets/account.js'), 'utf8');
+  const didit = fs.readFileSync(path.join(ROOT, 'supabase/functions/didit-create-session/index.ts'), 'utf8');
+  for (const field of ['guestEmail', 'guestName', 'oilgateUserId', 'returnUrl']) {
+    assert.ok(acctJs.includes(`${field}:`) && didit.includes(`body.${field}`), field);
+  }
+  for (const field of ['verificationUrl', 'alreadyVerified']) assert.ok(acctJs.includes(`out.${field}`) && didit.includes(field), field);
+  assert.ok(!/guest_email:|didit_url;|out\.didit_url/.test(acctJs), 'the old names never opened the check');
 });
