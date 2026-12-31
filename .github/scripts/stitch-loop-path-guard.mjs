@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Shared Stitch Loop Protected Path Guard decision logic and CLI.
-// Used identically by pull_request_target (enforce + close PR) and
+// Used identically by pull_request_target (fail the check, mark the PR, keep it open) and
 // workflow_dispatch (compare main...head, report-only).
 // Zero external dependencies; requires Node.js 24+ (native fetch).
 
 import { pathToFileURL } from "node:url";
 
 export const OVERRIDE_LABEL = "owner-approved-protected-path";
+export const NEEDS_YES_LABEL = "needs-lavante-yes";
 export const DEFAULT_ALLOWED_APPROVER = "oilgaterealty";
 export const MAX_PR_FILES = 3000;
 export const MAX_COMPARE_FILES = 300;
@@ -289,9 +290,11 @@ function isValidRef(ref) {
   return true;
 }
 
-function buildCloseComment({ reason, overrideReason, matches }) {
+function buildMarkComment({ reason, overrideReason, matches }) {
   const lines = [
-    "### Stitch Loop Protected Path Guard — Blocked & Closed",
+    "### Needs LaVante's yes before it can merge",
+    "",
+    `This PR stays open. It is marked \`${NEEDS_YES_LABEL}\` and its check stays red until the owner approves it.`,
     "",
     `Reason: ${sanitizeForText(reason)}`,
   ];
@@ -314,7 +317,7 @@ function buildCloseComment({ reason, overrideReason, matches }) {
   }
   lines.push("");
   lines.push(
-    `To allow a reviewed protected-path change, the human owner (@${sanitizeForText(DEFAULT_ALLOWED_APPROVER)}) must directly add the label \`${OVERRIDE_LABEL}\` in GitHub (not via a GitHub App), then reopen the PR.`,
+    `To allow a reviewed protected-path change, the human owner (@${sanitizeForText(DEFAULT_ALLOWED_APPROVER)}) must directly add the label \`${OVERRIDE_LABEL}\` in GitHub (not via a GitHub App).`,
   );
   return lines.join("\n");
 }
@@ -324,22 +327,38 @@ function formatErrorMessage(err) {
   return sanitizeForText(err instanceof Error ? err.message : String(err));
 }
 
-async function closeAndComment({ api, repoFull, prNumber, prState, reason, overrideReason, matches }) {
-  let closedPr = false;
-  if (prState !== "closed") {
+async function markAndComment({ api, repoFull, prNumber, reason, overrideReason, matches }) {
+  let alreadyMarked = false;
+  try {
+    const labels = await api.fetchPrLabels(repoFull, prNumber);
+    alreadyMarked = Array.isArray(labels) && labels.some((l) => l && l.name === NEEDS_YES_LABEL);
+  } catch (err) {
+    console.error(`WARN: Could not read labels on PR #${prNumber}: ${formatErrorMessage(err)}`);
+  }
+  let markedPr = alreadyMarked;
+  if (!alreadyMarked) {
     try {
-      await api.closePr(repoFull, prNumber);
-      closedPr = true;
+      await api.addLabel(repoFull, prNumber, NEEDS_YES_LABEL);
+      markedPr = true;
     } catch (err) {
-      console.error(`WARN: Failed to close PR #${prNumber}: ${formatErrorMessage(err)}`);
+      console.error(`WARN: Failed to mark PR #${prNumber}: ${formatErrorMessage(err)}`);
+    }
+    try {
+      await api.commentPr(repoFull, prNumber, buildMarkComment({ reason, overrideReason, matches }));
+    } catch (err) {
+      console.error(`WARN: Failed to post comment on PR #${prNumber}: ${formatErrorMessage(err)}`);
     }
   }
+  return markedPr;
+}
+
+async function clearMark({ api, repoFull, prNumber, labels }) {
+  if (!Array.isArray(labels) || !labels.some((l) => l && l.name === NEEDS_YES_LABEL)) return;
   try {
-    await api.commentPr(repoFull, prNumber, buildCloseComment({ reason, overrideReason, matches }));
+    await api.removeLabel(repoFull, prNumber, NEEDS_YES_LABEL);
   } catch (err) {
-    console.error(`WARN: Failed to post comment on PR #${prNumber}: ${formatErrorMessage(err)}`);
+    console.error(`WARN: Failed to clear the mark on PR #${prNumber}: ${formatErrorMessage(err)}`);
   }
-  return closedPr;
 }
 
 export async function evaluateGuard({
@@ -425,11 +444,10 @@ export async function evaluateGuard({
       prFilesRes = await api.fetchPrFiles(repoFull, num);
     } catch (err) {
       const reason = `GitHub PR files API error (fail-closed): ${formatErrorMessage(err)}`;
-      const closedPr = await closeAndComment({
+      const markedPr = await markAndComment({
         api,
         repoFull,
         prNumber: num,
-        prState,
         reason,
         overrideReason: null,
         matches: [],
@@ -437,7 +455,8 @@ export async function evaluateGuard({
       return {
         exitCode: 1,
         allowed: false,
-        closedPr,
+        closedPr: false,
+        markedPr,
         prAuthor: sanitizeForText(prAuthor),
         reason,
         matches: [],
@@ -461,6 +480,11 @@ export async function evaluateGuard({
     const fileCount = Array.isArray(prFilesRes?.files) ? prFilesRes.files.length : 0;
 
     if (!evalRes.blocked) {
+      try {
+        await clearMark({ api, repoFull, prNumber: num, labels: await api.fetchPrLabels(repoFull, num) });
+      } catch (err) {
+        console.error(`WARN: Could not check the mark on PR #${num}: ${formatErrorMessage(err)}`);
+      }
       return {
         exitCode: 0,
         allowed: true,
@@ -473,11 +497,10 @@ export async function evaluateGuard({
     }
 
     if (evalRes.hardBlock) {
-      const closedPr = await closeAndComment({
+      const markedPr = await markAndComment({
         api,
         repoFull,
         prNumber: num,
-        prState,
         reason: evalRes.reason,
         overrideReason: "Override labels cannot bypass empty or truncated/over-limit PR diffs",
         matches: evalRes.matches,
@@ -485,7 +508,8 @@ export async function evaluateGuard({
       return {
         exitCode: 1,
         allowed: false,
-        closedPr,
+        closedPr: false,
+        markedPr,
         hardBlock: true,
         prAuthor: sanitizeForText(prAuthor),
         reason: evalRes.reason,
@@ -501,11 +525,10 @@ export async function evaluateGuard({
       events = await api.fetchPrEvents(repoFull, num);
     } catch (err) {
       const reason = `GitHub label/event API error (fail-closed): ${formatErrorMessage(err)}`;
-      const closedPr = await closeAndComment({
+      const markedPr = await markAndComment({
         api,
         repoFull,
         prNumber: num,
-        prState,
         reason,
         overrideReason: null,
         matches: evalRes.matches,
@@ -513,7 +536,8 @@ export async function evaluateGuard({
       return {
         exitCode: 1,
         allowed: false,
-        closedPr,
+        closedPr: false,
+        markedPr,
         prAuthor: sanitizeForText(prAuthor),
         reason,
         matches: evalRes.matches,
@@ -529,6 +553,7 @@ export async function evaluateGuard({
     });
 
     if (override.approved) {
+      await clearMark({ api, repoFull, prNumber: num, labels });
       return {
         exitCode: 0,
         allowed: true,
@@ -541,11 +566,10 @@ export async function evaluateGuard({
       };
     }
 
-    const closedPr = await closeAndComment({
+    const markedPr = await markAndComment({
       api,
       repoFull,
       prNumber: num,
-      prState,
       reason: evalRes.reason,
       overrideReason: override.reason,
       matches: evalRes.matches,
@@ -554,7 +578,8 @@ export async function evaluateGuard({
     return {
       exitCode: 1,
       allowed: false,
-      closedPr,
+      closedPr: false,
+      markedPr,
       overrideApproved: false,
       overrideReason: override.reason,
       prAuthor: sanitizeForText(prAuthor),
@@ -673,13 +698,18 @@ export function createGitHubApi(token, fetchImpl = fetch) {
       };
     },
 
-    async closePr(repoFull, prNumber) {
-      const url = `https://api.github.com/repos/${repoFull}/pulls/${prNumber}`;
+    async addLabel(repoFull, prNumber, label) {
+      const url = `https://api.github.com/repos/${repoFull}/issues/${prNumber}/labels`;
       await requestJson(url, {
-        method: "PATCH",
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ state: "closed" }),
+        body: JSON.stringify({ labels: [label] }),
       });
+    },
+
+    async removeLabel(repoFull, prNumber, label) {
+      const url = `https://api.github.com/repos/${repoFull}/issues/${prNumber}/labels/${encodeURIComponent(label)}`;
+      await requestJson(url, { method: "DELETE" });
     },
 
     async commentPr(repoFull, prNumber, body) {
@@ -739,8 +769,8 @@ async function runCli() {
   if (result.overrideReason) {
     console.log(`Override check: ${sanitizeForText(result.overrideReason)}`);
   }
-  if (result.closedPr) {
-    console.log("Action: PR closed.");
+  if (result.markedPr) {
+    console.log(`Action: PR marked ${NEEDS_YES_LABEL} and left open.`);
   }
   if (Array.isArray(result.matches) && result.matches.length > 0) {
     console.log("Protected path matches:");

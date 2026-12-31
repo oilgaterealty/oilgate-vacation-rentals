@@ -10,7 +10,7 @@
 - **North Star Metric:** Direct STR booking conversion rate, guest inquiry-to-checkout completion, and stay-tied deposit satisfaction.
 
 ## 2. Protected Paths & Guardrails
-- **Enforced by `.github/workflows/stitch-loop-path-guard.yml`** (`pull_request_target`, `main`'s copy always runs; applies to **all** PRs including `@oilgaterealty`; inspects both `filename` and `previous_filename`; fails **and closes** any PR touching protected paths unless human `@oilgaterealty` directly adds `owner-approved-protected-path` with `performed_via_github_app === null`; API errors, empty diffs, and >=3000 files fail closed).
+- **Enforced by `.github/workflows/stitch-loop-path-guard.yml`** (`pull_request_target`, `main`'s copy always runs; applies to **all** PRs including `@oilgaterealty`; inspects both `filename` and `previous_filename`; fails, marks `needs-lavante-yes` and leaves open any PR touching protected paths unless human `@oilgaterealty` directly adds `owner-approved-protected-path` with `performed_via_github_app === null`; API errors, empty diffs, and >=3000 files fail closed).
 - **Protected paths in this repo:**
   - **Booking, checkout, pricing & payments:** `direct/*` (`direct/checkout.html`, `direct/index.html`), `/checkout/*`, `/booking/*`, `payments/*`, `lodgify-widget.html`, `lodgify-widget.js`, `v5-preview/assets/pepper-booking.js`, `data/prices.json`, `tests/money-hardening.test.mjs`, `tests/universal-payments.test.mjs`
   - **Guest accounts & identity:** `account.html`, `assets/account.*`, `v5-preview/assets/og-account.*`
