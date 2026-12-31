@@ -23,7 +23,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r8b';
+} from './payments-core.js?v=20261227r8c';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -259,6 +259,37 @@ function renderMethodButtons(wallets) {
     .join('');
 }
 
+// A link we send a guest carries one sealed code after the #, which browsers never put in a request
+// or a server log. The guest-link function answers with the stay and that guest's own details.
+export async function openGuestLink(hash, endpoint, fetchImpl = fetch) {
+  const token = new URLSearchParams(String(hash || '').replace(/^#/, '')).get('g');
+  if (!token) return null;
+  const data = await fetchImpl(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token })
+  }).then(r => r.json()).catch(() => null);
+  if (!data?.ok) {
+    return {
+      ok: false,
+      retryable: !data || Boolean(data.retryable),
+      error: data?.error || 'We couldn\u2019t load your booking. Please try again.'
+    };
+  }
+  return {
+    ok: true,
+    guest: data.guest || {},
+    search: '?' + new URLSearchParams({
+      mode: data.kind === 'deposit' ? 'security_deposit_only' : 'stay_with_deposit',
+      stay: data.stay.propertyId,
+      checkin: data.stay.checkin,
+      checkout: data.stay.checkout,
+      ...(data.stay.guests >= 1 && data.stay.guests <= 6 ? { guests: String(data.stay.guests) } : {}),
+      ...(data.reservation ? { reservation: data.reservation, channel: data.channel } : {})
+    })
+  };
+}
+
 function checkoutReturnUrl(page, state) {
   const url = new URL(page, typeof window === 'undefined' ? undefined : window.location.href);
   url.hash = '';
@@ -297,8 +328,25 @@ export async function mountUniversalCheckout({
       .catch(() => null));
 
   const validation = validatePaymentsConfig(resolvedConfig);
-  const urlParams = new URLSearchParams(window.location.search);
-  const urlMode = parseCheckoutUrlMode(window.location.search);
+  // Another link in the same tab changes only the part after the #, which would not reload the page.
+  window.addEventListener?.('hashchange', () => {
+    if (/[#&]g=/.test(window.location.hash)) window.location.reload();
+  });
+  const guestLink = await openGuestLink(window.location.hash, resolvedConfig.guestLinkEndpoint);
+  if (guestLink && !guestLink.ok) {
+    root.innerHTML = `
+      <div class="up-panel up-link-problem" role="alert">
+        <p>${escapeHtml(guestLink.error)}</p>
+        ${guestLink.retryable
+          ? '<button type="button" class="btn-reserve">Try again</button>'
+          : '<a class="btn-reserve" href="mailto:oilgaterealty@gmail.com">Email us</a>'}
+      </div>`;
+    root.querySelector('button')?.addEventListener('click', () => window.location.reload());
+    return { error: guestLink.error };
+  }
+  const pageSearch = guestLink ? guestLink.search : window.location.search;
+  const urlParams = new URLSearchParams(pageSearch);
+  const urlMode = parseCheckoutUrlMode(pageSearch);
 
   const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
   const isDepositOnly = checkoutMode === 'security_deposit_only';
@@ -352,9 +400,9 @@ export async function mountUniversalCheckout({
       initialSelection?.depositAmountCents ||
       defaultDepositCents,
     autoRefundDelayHours,
-    guestName: '',
-    guestEmail: '',
-    guestPhone: '',
+    guestName: guestLink?.guest.name || '',
+    guestEmail: guestLink?.guest.email || '',
+    guestPhone: guestLink?.guest.phone || '',
     termsAccepted: false,
     saveCard: false,
     referralCode: '',
@@ -759,6 +807,12 @@ export async function mountUniversalCheckout({
   const nameInput = root.querySelector('#up-guest-name');
   const emailInput = root.querySelector('#up-guest-email');
   const phoneInput = root.querySelector('#up-guest-phone');
+  if (guestLink) {
+    nameInput.value = state.guestName;
+    emailInput.value = state.guestEmail;
+    phoneInput.value = state.guestPhone;
+    if (state.guestName && state.guestEmail && state.guestPhone) root.querySelector('[data-up-ogid-bar]').hidden = true;
+  }
   const referralInput = root.querySelector('#up-referral-code');
   const referralHintEl = root.querySelector('[data-up-referral-hint]');
   const rewardsBoxEl = root.querySelector('[data-up-rewards-box]');
