@@ -33,13 +33,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const checkoutSrc = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
 function initialCheckout(search, initialSelection = null) {
-  const init = checkoutSrc.slice(checkoutSrc.indexOf('const urlParams = new URLSearchParams(window.location.search)'),
+  const init = checkoutSrc.slice(checkoutSrc.indexOf('const pageSearch ='),
     checkoutSrc.indexOf('const OVR_REFERRAL_KEY'));
   return Function('window', 'parseCheckoutUrlMode', 'initialSelection', 'resolvedConfig', 'PROPERTIES',
-    'DEFAULT_DEPOSIT_CENTS', 'DEFAULT_AUTO_REFUND_DELAY_HOURS', 'defaultDates', 'addDaysIso',
+    'DEFAULT_DEPOSIT_CENTS', 'DEFAULT_AUTO_REFUND_DELAY_HOURS', 'defaultDates', 'addDaysIso', 'guestLink',
     init + '\nreturn state;')({ location: { search } }, parseCheckoutUrlMode, initialSelection, {}, PROPERTIES,
     DEFAULT_DEPOSIT_CENTS, DEFAULT_AUTO_REFUND_DELAY_HOURS, () => ({ arrival: '2027-01-15', departure: '2027-01-18' }),
-    () => '2027-01-18');
+    () => '2027-01-18', null);
 }
 
 test('R7-A2 documented checkout-only deposit links preserve departure and use the base tier', () => {
