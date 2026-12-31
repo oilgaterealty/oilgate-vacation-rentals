@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleStayQuote } from '../supabase/functions/stay-quote/index.ts';
+import { handleGuestLink } from '../supabase/functions/guest-link/index.ts';
 import {
   CANONICAL_18_STAYS,
   ROOM_TYPE_BY_PROPERTY,
@@ -125,11 +126,26 @@ const fakeFetchImpl = async (url) => {
     if (!stay) return createJsonResponse([], 200);
     return createJsonResponse(buildLodgifyQuotePayload({ ...stay, guests }));
   }
+  if (u.hostname === 'api.lodgify.com' && u.pathname.startsWith('/v2/reservations/bookings/')) {
+    const id = Number(u.pathname.split('/').pop());
+    // Made-up guest. B10000001 is a paid Booking.com stay, B10000002 an open quote request.
+    return createJsonResponse({
+      id,
+      property_id: 603326,
+      arrival: '2027-02-01',
+      departure: '2027-02-04',
+      status: id === 10000002 ? 'Open' : 'Booked',
+      source: id === 10000002 ? 'OH' : 'BookingCom',
+      rooms: [{ people: 2 }],
+      guest: { name: 'preview guest', email: 'preview@example.com', phone: '+1 330-555-0199' }
+    });
+  }
   return createJsonResponse({ error: 'External requests disabled in local preview.' }, 503);
 };
 
 const previewEnv = (key) => {
   if (key === 'LODGIFY_API_KEY') return 'local-preview-fake-key';
+  if (key === 'OVR_LINK_SECRET') return 'local-preview-only';
   return undefined;
 };
 
@@ -173,6 +189,7 @@ const server = http.createServer(async (req, res) => {
         stripePublishableKey: '',
         paymentIntentEndpoint: `${origin}/api/create-payment-intent`,
         stayQuoteEndpoint: `${origin}/api/stay-quote`,
+        guestLinkEndpoint: `${origin}/api/guest-link`,
         paypalCreateOrderEndpoint: `${origin}/api/paypal-create-order`,
         paypalCaptureEndpoint: `${origin}/api/paypal-capture-order`,
         diditSessionEndpoint: `${origin}/api/didit-create-session`,
@@ -218,6 +235,18 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(txt);
       return;
+    }
+
+    // Real guest-link logic backed by one made-up booking
+    if (p === '/api/guest-link') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const webRes = await handleGuestLink(new Request(`http://${HOST}:${PORT}${p}`, {
+        method: req.method || 'POST',
+        headers: { authorization: req.headers.authorization || '' },
+        ...(chunks.length ? { body: Buffer.concat(chunks) } : {})
+      }), { fetchImpl: fakeFetchImpl, env: previewEnv });
+      return sendJson(res, webRes.status, await webRes.json());
     }
 
     // Fake payment/verification endpoints (never charge, never create real objects)
