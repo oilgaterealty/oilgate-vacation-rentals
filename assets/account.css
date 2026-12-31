@@ -21,19 +21,6 @@
   max-width: 1080px;
   margin: 0 auto;
 }
-.acct-preview-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  background: rgba(254, 168, 2, 0.18);
-  border: 1px solid rgba(254, 168, 2, 0.55);
-  color: #ffd778;
-  font-size: 12.5px;
-  font-weight: 600;
-  padding: 5px 12px;
-  border-radius: 999px;
-  margin-bottom: 14px;
-}
 .acct-eyebrow {
   margin: 0 0 6px;
   font-size: 12px;

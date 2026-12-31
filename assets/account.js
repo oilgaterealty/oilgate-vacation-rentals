@@ -255,9 +255,6 @@ function renderDashboard(root, data) {
   const ref = data.referrals || {};
   const isPreview = Boolean(data.preview);
 
-  const previewBanner = document.querySelector('[data-acct-preview-pill]');
-  if (previewBanner) previewBanner.hidden = !isPreview;
-
   const safeAvatarUrl = safeHttpsUrl(p.avatar_url);
   const avatarHtml = safeAvatarUrl
     ? `<img src="${esc(safeAvatarUrl)}" alt="">`

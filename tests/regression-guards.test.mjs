@@ -543,7 +543,7 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
 
   assert.ok(acctHtml.includes('data-acct-root'), 'account.html must render [data-acct-root]');
-  assert.ok(acctHtml.includes('assets/account.js?v=20261231owner2'), 'account.html must load assets/account.js');
+  assert.ok(acctHtml.includes('assets/account.js?v=20261231pill1'), 'account.html must load assets/account.js');
   assert.ok(acctJs.includes('https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account'), 'account.js must call live guest-account Edge Function');
   assert.ok(acctJs.includes("preview_signed_in"), 'account.js must support ?preview_signed_in=1');
   assert.ok(acctJs.includes('100 pts/$1 earned') && acctJs.includes('2,000 pts = $1 redeemed'), 'account.js must display exact loyalty rules');
@@ -711,4 +711,14 @@ test('30. No public file lists a hot tub as an amenity (Pepper denial and intent
   };
   checkAmenities(propList, 'properties');
   assert.deepEqual(badAmenities, [], `data/properties.json still lists hot tub: ${badAmenities.join(', ')}`);
+});
+
+test('Guests never see a preview label, and no page shows a scroll bar track', () => {
+  const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  for (const rel of ['account.html', 'assets/account.js', 'assets/account.css']) {
+    assert.ok(!/preview-pill|Preview Mode/i.test(read(rel)), `${rel} must not carry the preview label`);
+  }
+  const css = read('v5-preview/assets/v5.css');
+  assert.ok(/\*\s*\{\s*scrollbar-width:\s*none;/.test(css), 'v5.css must hide the scroll bar in every scrolling area');
+  assert.ok(/\*::-webkit-scrollbar\s*\{\s*display:\s*none;/.test(css), 'v5.css must hide the scroll bar in Safari and older Chrome');
 });
