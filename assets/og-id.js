@@ -28,7 +28,7 @@ export const OG_ID_APP = 'vacation-rentals';
 /** Existing browser storage key for the guest session. Kept so signed-in guests stay signed in. */
 export const OG_ID_STORAGE_KEY = 'ogid:ovr:session:v1';
 /** Public (publishable) key of the hub project; the same value this site already shipped. */
-const OG_ID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
+const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 /** Supabase's own sign-in library, pinned and served by this site (no third-party script). */
 const AUTH_LIBRARY = './vendor/supabase-auth-2.111.0.js';
 
@@ -80,7 +80,7 @@ export function getOgIdClient() {
     clientPromise = import(AUTH_LIBRARY).then(({ GoTrueClient }) => ({
       auth: new GoTrueClient({
         url: `${OG_ID_SUPABASE_URL}/auth/v1`,
-        headers: { apikey: OG_ID_ANON_KEY, Authorization: `Bearer ${OG_ID_ANON_KEY}` },
+        headers: { apikey: OGID_ANON_KEY, Authorization: `Bearer ${OGID_ANON_KEY}` },
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: false,
@@ -100,7 +100,7 @@ export function getOgIdClient() {
 /** Who a session belongs to, as OG-ID has it, or null. Never touches the saved session. */
 export async function fetchOgIdUser(token, signal) {
   try {
-    const res = await fetch(`${OG_ID_SUPABASE_URL}/auth/v1/user`, { headers: { apikey: OG_ID_ANON_KEY, Authorization: `Bearer ${token}` }, signal });
+    const res = await fetch(`${OG_ID_SUPABASE_URL}/auth/v1/user`, { headers: { apikey: OGID_ANON_KEY, Authorization: `Bearer ${token}` }, signal });
     return res.ok ? await res.json() : null;
   } catch {
     return null;
@@ -133,7 +133,7 @@ export function endOgIdSession() {
   const told = token
     ? fetch(`${OG_ID_SUPABASE_URL}/auth/v1/logout?scope=local`, {
         method: 'POST',
-        headers: { apikey: OG_ID_ANON_KEY, Authorization: `Bearer ${token}` },
+        headers: { apikey: OGID_ANON_KEY, Authorization: `Bearer ${token}` },
         keepalive: true
       }).catch(() => null)
     : Promise.resolve(null);
