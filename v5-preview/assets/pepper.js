@@ -12,7 +12,7 @@ import {
   safeReply,
   sanitizeHistory,
   seedPendingStayWithProperty,
-} from './pepper-core.js?v=20261226price1';
+} from './pepper-core.js?v=20261231phone1';
 
 const HISTORY_KEY = 'ovr-pepper-history-v5';
 const SESSION_KEY = 'ovr-pepper-session-v5';

@@ -202,6 +202,10 @@ function main() {
     process.exit(1);
   }
   fs.mkdirSync(absOut, { recursive: true });
+  if (fs.readdirSync(absOut).length) {
+    console.error('The output folder is not empty. Use a new folder so no old file is uploaded.');
+    process.exit(1);
+  }
   for (const rel of plan.staged) {
     const src = path.join(REPO_ROOT, rel);
     const dst = path.join(absOut, rel);
