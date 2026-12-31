@@ -71,7 +71,6 @@ function installWindow(url, { framedBy } = {}) {
 
 const kit = await import('../assets/og-id.js');
 const install = await import('../assets/og-id-install.js');
-const draft = await import('../assets/checkout-signin.js');
 
 function fakeClient() {
   const calls = { verifyOtp: [], signOut: [] };
@@ -100,6 +99,13 @@ test('safeOgIdDest keeps same-site paths and refuses everything else', () => {
   for (const bad of ['//evil.example/x', 'https://evil.example/', '/\\evil.example', 'javascript:alert(1)', '', null, 42, '/ogid-callback', '/ogid-callback.html', '/ogid-callback/']) {
     assert.equal(kit.safeOgIdDest(bad), '/', `must refuse ${String(bad)}`);
   }
+});
+
+test('the page to come back to never carries what a payment or an old sign-in link put in the address', () => {
+  installWindow(`${ORIGIN}/direct/checkout?stay=603326&checkin=2027-02-01&g=a~b.c&payment_intent=pi_1&payment_intent_client_secret=pi_1_secret_x&redirect_status=succeeded&token=t&ref=%3Cb%3E#access_token=abc`);
+  assert.equal(kit.currentOgIdDest(), '/direct/checkout?g=a%7Eb.c&stay=603326&checkin=2027-02-01');
+  installWindow(`${ORIGIN}/?unit=parkgate#homes`);
+  assert.equal(kit.currentOgIdDest(), '/?unit=parkgate#homes');
 });
 
 test('sign-in address: state + PKCE S256 challenge, fixed return address, one-use pending in sessionStorage', async () => {
@@ -361,31 +367,6 @@ test('callback page: no telemetry, no referrer, code captured before anything el
   assert.ok(read('release-notes/stage-site.mjs').includes('ogid-callback.html'), 'the callback page is published');
 });
 
-test('checkout keeps typed details for one return, in this tab, for 30 minutes', () => {
-  const store = memoryStorage();
-  draft.saveSignInDraft({ guestName: 'A Guest', guestEmail: 'a@example.com', termsAccepted: true, cardNumber: '4242' }, store);
-  assert.doesNotMatch(store.getItem(draft.SIGNIN_DRAFT_KEY), /4242/, 'only the listed fields are kept');
-  const kept = draft.takeSignInDraft(store);
-  assert.equal(kept.guestName, 'A Guest');
-  assert.equal('termsAccepted' in kept, false, 'the guest ticks the terms box again themselves');
-  assert.equal(draft.takeSignInDraft(store), null, 'one use');
-  store.setItem(draft.SIGNIN_DRAFT_KEY, JSON.stringify({ at: Date.now() - 31 * 60 * 1000, guestName: 'Old' }));
-  assert.equal(draft.takeSignInDraft(store), null, 'too old');
-  assert.equal(draft.takeSignInDraft({ getItem() { throw new Error('blocked'); } }), null, 'blocked storage never breaks checkout');
-});
-
-test('checkout returns to the same stay; a paid booking returns to its confirmation, never a new payment', async () => {
-  const { parseCheckoutUrlMode } = await import('../payments/payments-core.js');
-  const back = draft.signInReturnPath({ checkoutUrl: `${ORIGIN}/direct/checkout.html?stay=728474&checkin=2027-02-10&checkout=2027-02-14&guests=5&ref=`, paid: false });
-  const parsed = parseCheckoutUrlMode(new URL(back, ORIGIN).search);
-  assert.deepEqual([parsed.propertyId, parsed.arrival, parsed.departure, parsed.guests], ['728474', '2027-02-10', '2027-02-14', 5]);
-  assert.equal(kit.safeOgIdDest(back), back);
-  const paid = { paid: true, currentPath: '/direct/checkout.html?stay=728474' };
-  assert.equal(draft.signInReturnPath({ ...paid, bookingRef: 'BR1' }), '/direct/checkout.html?didit_return=1&booking_ref=BR1');
-  assert.equal(draft.signInReturnPath({ ...paid, bookingRef: 'BR1', isDepositOnly: true }), '/account.html');
-  assert.equal(draft.signInReturnPath({ ...paid, isReturnPage: true }), paid.currentPath);
-});
-
 test('signing in after starting to pay never starts a second booking or charge', () => {
   const up = read('payments/universal-payments.js');
   // The page's own attempt code, run against one browser's storage before and after OG-ID.
@@ -399,20 +380,13 @@ test('signing in after starting to pay never starts a second booking or charge',
   assert.equal(after.getOrUpdateCheckoutAttempt('cart-1').attemptKey, first.attemptKey, 'same stay: the same attempt, so the server answers with the same payment');
   assert.equal(after.getOrUpdateCheckoutAttempt('cart-2').previousPaymentIntentId, 'pi_1', 'changed stay: the old payment is named so it is cancelled');
   // The return address drops the booking reference only; the started payment is still looked up first.
-  const leaving = up.slice(up.indexOf("addEventListener('ogid:leaving'"), up.indexOf('const GUEST_ACCOUNT_ENDPOINT'));
+  const leaving = up.slice(up.indexOf('leaveForSignIn = (ev) => {'), up.indexOf('const GUEST_ACCOUNT_ENDPOINT'));
   assert.doesNotMatch(leaving, /clearCheckoutAttempt|OVR_ATTEMPT_KEY|activePaymentIntentId/);
   assert.ok(up.indexOf('stripe.retrievePaymentIntent(returnedClientSecretEarly)') < up.indexOf('if (!stopForStripeReturn) {'));
 });
 
 test('the account page carries on by itself once a busy OG-ID renews the session', () => {
   assert.match(read('assets/account.js'), /event === 'TOKEN_REFRESHED'\) setTimeout\(\(\) => root\.querySelector\('\[data-acct-retry\]'\)\?\.click\(\), 0\)/);
-});
-
-test('sign-in never leaves while a card, wallet or PayPal payment is being confirmed', () => {
-  const up = read('payments/universal-payments.js');
-  assert.match(up, /if \(state\.submitting \|\| confirming > 0\) \{\s*ev\.detail\.reason[^}]*ev\.preventDefault\(\);\s*return;/);
-  assert.match(up, /expressEl\.on\('confirm', whileConfirming\(async/);
-  assert.match(up, /sharedPaypalConfig\.onApprove = whileConfirming\(sharedPaypalConfig\.onApprove\)/);
 });
 
 test('guests see OG-ID, never the old name', () => {

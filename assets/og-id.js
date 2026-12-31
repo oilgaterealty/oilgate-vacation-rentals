@@ -219,9 +219,25 @@ function isCallbackPath(pathname) {
   return pathname === OG_ID_CALLBACK_PATH || pathname === `${OG_ID_CALLBACK_PATH}.html` || pathname === `${OG_ID_CALLBACK_PATH}/`;
 }
 
-/** The page the guest is on now, as a safe same-site path. */
+// The only address details that go along to a sign-in: known booking details, never what a payment,
+// a photo ID check or an old sign-in link put there.
+const DEST_DETAILS = [
+  'g', 'mode', 'unit', 'stay', 'property', 'checkin_date', 'checkin', 'arrival', 'checkout_date', 'checkout',
+  'departure', 'guests', 'adults', 'reservation', 'lodgify_reservation_id', 'channel', 'ref', 'referral',
+  'didit_return', 'booking_ref'
+];
+
+/** The page the guest is on now, as a safe same-site path with only its known booking details. */
 export function currentOgIdDest() {
-  return safeOgIdDest(`${window.location.pathname}${window.location.search}${window.location.hash}`);
+  const { pathname, search, hash } = window.location;
+  const kept = new URLSearchParams();
+  const now = new URLSearchParams(search);
+  for (const name of DEST_DETAILS) {
+    const value = now.get(name);
+    if (value && (name === 'g' || /^[\w.-]{1,80}$/.test(value))) kept.set(name, value);
+  }
+  const query = kept.toString();
+  return safeOgIdDest(`${pathname}${query ? `?${query}` : ''}${/^#[\w-]+$/.test(hash) ? hash : ''}`);
 }
 
 function readPending() {
@@ -578,6 +594,11 @@ export function mountOgIdLoginCard(container, { returnPath, inline = false, busy
     }));
   };
   const update = (patch) => { Object.assign(view, patch); render(); };
+  // The guest is still here: the page drops what it kept for the return.
+  const stayed = (notice) => {
+    window.dispatchEvent(new CustomEvent('ogid:stayed'));
+    update({ busy: false, notices: [notice] });
+  };
 
   // Straight from the click, no await first (same rule as the kit).
   function onOgId() {
@@ -591,12 +612,12 @@ export function mountOgIdLoginCard(container, { returnPath, inline = false, busy
     update({ busy: true, notices: [] });
     startOgIdSignIn({ app: OG_ID_APP, returnPath: target }).then((res) => {
       if (res.status === 'redirecting') return;
-      update({ busy: false, notices: [{
+      stayed({
         tone: 'error',
         text: "Sign-in can't open inside this frame.",
         link: { href: `${window.location.origin}${target}`, label: 'Open In A New Tab' }
-      }] });
-    }, () => update({ busy: false, notices: [DID_NOT_FINISH] }));
+      });
+    }, () => stayed(DID_NOT_FINISH));
   }
 
   // Back from OG-ID without signing in: the page can come back exactly as it was left.

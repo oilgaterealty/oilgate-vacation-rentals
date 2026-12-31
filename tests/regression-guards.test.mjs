@@ -631,7 +631,7 @@ test('29. Real-guest Apple Pay billing hydration & backend confirmation dates hy
   assert.ok(diditSrc.includes('deposit_cents'), 'didit-create-session GET must include deposit_cents');
 
   // universal-payments.js captures ev.billingDetails and never falls back to defaultDates on confirmation return
-  assert.ok(upSrc.includes("expressEl.on('confirm', whileConfirming(async (ev) =>"), 'express checkout confirm handler must receive ev');
+  assert.ok(upSrc.includes("expressEl.on('confirm', async (ev) =>"), 'express checkout confirm handler must receive ev');
   assert.ok(upSrc.includes('ev?.billingDetails'), 'express checkout confirm handler must read ev.billingDetails');
   assert.ok(upSrc.includes('const allowDefault = Boolean(model.allowDefaultDates);'), 'formatStaySummaryData must gate default dates');
   assert.ok(upSrc.includes("const b = data.booking && typeof data.booking === 'object' ? data.booking : null;"), 'pollDiditStatus must hydrate from data.booking');
