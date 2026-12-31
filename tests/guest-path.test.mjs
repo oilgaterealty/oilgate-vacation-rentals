@@ -9,11 +9,18 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   calculateStayQuote,
+  getAkronTodayIso,
   PROPERTIES as CORE_PROPERTIES,
   DEFAULT_TAX_RATE,
   resolveNightlyRateCents,
   parseCheckoutUrlMode,
 } from '../payments/payments-core.js';
+import {
+  SAFE as PEPPER_SAFE,
+  answer as pepperAnswer,
+  detectIntent as pepperDetectIntent,
+  safeReply as pepperSafeReply,
+} from '../v5-preview/assets/pepper-core.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -24,6 +31,25 @@ function localIsoOffset(days = 0) {
   const now = new Date();
   const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+function akronIsoOffset(days = 0, now = new Date()) {
+  const todayIso = getAkronTodayIso(now);
+  const [y, m, d] = todayIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+}
+function createFakeDateClass(fixedNow) {
+  const RealDate = Date;
+  const fixedMs = fixedNow instanceof RealDate ? fixedNow.getTime() : new RealDate(fixedNow).getTime();
+  return class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(fixedMs);
+      else super(...args);
+    }
+    static now() {
+      return fixedMs;
+    }
+  };
 }
 
 const FUTURE_U1_IN = localIsoOffset(10);
@@ -129,7 +155,7 @@ function createElement({ id = '', attrs = {}, dataset = {}, value = '', textCont
   return el;
 }
 
-function runV5Runtime({ pathname, search, stayId, withStayPicker = false, pickerOptionIds = ['603326', '603323', '728474'] }) {
+function runV5Runtime({ pathname, search, stayId, withStayPicker = false, pickerOptionIds = ['603326', '603323', '728474'], now = null }) {
   let focusedEl = null;
   const trackFocus = (el) => { focusedEl = el; };
   const stayInput = createElement({ value: stayId, attrs: { name: 'stay', type: 'hidden' } });
@@ -277,13 +303,15 @@ function runV5Runtime({ pathname, search, stayId, withStayPicker = false, picker
     addEventListener: () => {},
   };
 
+  const SandboxDate = now !== null ? createFakeDateClass(now) : Date;
   const sandbox = {
     window: windowObj,
     document,
     location,
     URL,
     URLSearchParams,
-    Date,
+    Date: SandboxDate,
+    Intl,
     Math,
     Number,
     String,
@@ -441,8 +469,8 @@ test('5. Stay picker without a matching option leaves hidden input[name="stay"] 
 });
 
 test('6. Property booking forms declare native checkout fallback without static novalidate, enable form.noValidate at runtime, and initialize outEl.min to tomorrow', () => {
-  const todayIso = localIsoOffset(0);
-  const tomorrowIso = localIsoOffset(1);
+  const todayIso = akronIsoOffset(0);
+  const tomorrowIso = akronIsoOffset(1);
 
   for (const page of PROPERTY_PAGES) {
     const html = fs.readFileSync(path.join(ROOT, page.file), 'utf8');
@@ -476,12 +504,12 @@ test('6. Property booking forms declare native checkout fallback without static 
 });
 
 test('7. Submitting empty, past, reversed, or 91-night dates blocks navigation and sets accessible inline errors across all property pages', () => {
-  const yesterday = localIsoOffset(-1);
-  const today = localIsoOffset(0);
-  const in5 = localIsoOffset(5);
-  const in3 = localIsoOffset(3);
-  const in95 = localIsoOffset(95);
-  const in96 = localIsoOffset(96);
+  const yesterday = akronIsoOffset(-1);
+  const today = akronIsoOffset(0);
+  const in5 = akronIsoOffset(5);
+  const in3 = akronIsoOffset(3);
+  const in95 = akronIsoOffset(95);
+  const in96 = akronIsoOffset(96);
 
   for (const page of PROPERTY_PAGES) {
     const state = runV5Runtime({
@@ -558,18 +586,92 @@ test('7. Submitting empty, past, reversed, or 91-night dates blocks navigation a
 
     // Same-day check-in (today -> tomorrow) is allowed
     state.arrivalInput.value = today;
-    state.departureInput.value = localIsoOffset(1);
+    state.departureInput.value = akronIsoOffset(1);
     res = state.submitForm();
     assert.ok(res.assignedUrl, `${page.file} check-in today should proceed to checkout`);
   }
 });
 
+test('7b. Booking bar min dates, query validation, and submission follow Akron (America/New_York) across West Coast late evening, UTC after midnight, and DST boundaries', () => {
+  // 10:30 PM PT on 2027-02-01 = 1:30 AM ET on 2027-02-02 (Akron today is 2027-02-02)
+  const westCoastLateEvening = '2027-02-02T06:30:00Z';
+  for (const target of [{ pathname: '/index.html', stayId: '603326', withStayPicker: true }, ...PROPERTY_PAGES.map(p => ({ pathname: `/${p.file}`, stayId: p.stayId }))]) {
+    const state = runV5Runtime({ ...target, search: '', now: westCoastLateEvening });
+    assert.equal(state.arrivalInput.min, '2027-02-02', `${target.pathname} must set arrival min to Akron today (2027-02-02) at 10:30 PM PT`);
+    assert.equal(state.departureInput.min, '2027-02-03', `${target.pathname} must set departure min to Akron tomorrow (2027-02-03) at 10:30 PM PT`);
+
+    // Local West Coast date (2027-02-01) is yesterday in Akron and must be blocked before checkout
+    state.arrivalInput.value = '2027-02-01';
+    state.departureInput.value = '2027-02-03';
+    let res = state.submitForm();
+    assert.equal(res.assignedUrl, null, `${target.pathname} must block 2027-02-01 when Akron is already 2027-02-02`);
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), 'true');
+    assert.match(state.msgEl.textContent, /past/i);
+
+    // Editing arrival to Akron today (2027-02-02) clears the error and allows submission
+    state.arrivalInput.value = '2027-02-02';
+    state.arrivalInput.dispatchEvent({ type: 'input', target: state.arrivalInput });
+    assert.equal(state.arrivalInput.getAttribute('aria-invalid'), null, `${target.pathname} must clear error when arrival updated to Akron today`);
+    res = state.submitForm();
+    assert.ok(res.assignedUrl, `${target.pathname} must allow Akron same-day booking (2027-02-02 -> 2027-02-03)`);
+
+    // Query link with 2027-02-01 must be rejected as past in Akron
+    const queryState = runV5Runtime({
+      ...target,
+      search: '?checkin=2027-02-01&checkout=2027-02-03',
+      now: westCoastLateEvening,
+    });
+    assert.equal(queryState.arrivalInput.value, '', `${target.pathname} must reject past Akron query checkin=2027-02-01`);
+    assert.equal(queryState.departureInput.value, '', `${target.pathname} must clear departure for past Akron query checkin`);
+    assert.equal(queryState.departureInput.min, '2027-02-03', `${target.pathname} must keep departure min at Akron tomorrow`);
+    assert.match(queryState.msgEl.textContent, /past/i);
+  }
+
+  // 3:30 AM UTC on 2027-02-02 = 10:30 PM ET on 2027-02-01 (Akron today is still 2027-02-01)
+  const utcAfterMidnight = '2027-02-02T03:30:00Z';
+  for (const target of [{ pathname: '/index.html', stayId: '603326', withStayPicker: true }, ...PROPERTY_PAGES.map(p => ({ pathname: `/${p.file}`, stayId: p.stayId }))]) {
+    const state = runV5Runtime({ ...target, search: '', now: utcAfterMidnight });
+    assert.equal(state.arrivalInput.min, '2027-02-01', `${target.pathname} must set arrival min to Akron today (2027-02-01) at 3:30 AM UTC`);
+    assert.equal(state.departureInput.min, '2027-02-02', `${target.pathname} must set departure min to Akron tomorrow (2027-02-02) at 3:30 AM UTC`);
+
+    // Same-day Akron check-in (2027-02-01 -> 2027-02-02) must succeed
+    state.arrivalInput.value = '2027-02-01';
+    state.departureInput.value = '2027-02-02';
+    const res = state.submitForm();
+    assert.ok(res.assignedUrl, `${target.pathname} must allow same-day Akron booking (2027-02-01 -> 2027-02-02) at 3:30 AM UTC`);
+
+    // Clearing arrival must reset departure min to Akron tomorrow (2027-02-02)
+    state.arrivalInput.value = '';
+    state.arrivalInput.dispatchEvent({ type: 'change', target: state.arrivalInput });
+    assert.equal(state.departureInput.min, '2027-02-02', `${target.pathname} clearing arrival must reset departure min to Akron tomorrow`);
+
+    // Query link for same-day Akron stay must pre-fill validly
+    const queryState = runV5Runtime({
+      ...target,
+      search: '?checkin=2027-02-01&checkout=2027-02-02',
+      now: utcAfterMidnight,
+    });
+    assert.equal(queryState.arrivalInput.value, '2027-02-01', `${target.pathname} must pre-fill same-day Akron checkin from query`);
+    assert.equal(queryState.departureInput.value, '2027-02-02', `${target.pathname} must pre-fill checkout from query`);
+    assert.match(queryState.msgEl.textContent, /pre-filled/i);
+  }
+
+  // DST boundaries (spring-forward 2027-03-14 and fall-back 2027-11-07): +1 day must never skip or repeat
+  const springState = runV5Runtime({ pathname: '/index.html', stayId: '603326', search: '', now: '2027-03-14T12:00:00Z' });
+  assert.equal(springState.arrivalInput.min, '2027-03-14');
+  assert.equal(springState.departureInput.min, '2027-03-15');
+
+  const fallState = runV5Runtime({ pathname: '/index.html', stayId: '603326', search: '', now: '2027-11-07T12:00:00Z' });
+  assert.equal(fallState.arrivalInput.min, '2027-11-07');
+  assert.equal(fallState.departureInput.min, '2027-11-08');
+});
+
 test('8. Invalid URL dates (impossible 2026-02-31, past, reversed, >90 nights) do not roll over and show inline notice', () => {
-  const yesterday = localIsoOffset(-1);
-  const tomorrow = localIsoOffset(1);
-  const in10 = localIsoOffset(10);
-  const in8 = localIsoOffset(8);
-  const in101 = localIsoOffset(101);
+  const yesterday = akronIsoOffset(-1);
+  const tomorrow = akronIsoOffset(1);
+  const in10 = akronIsoOffset(10);
+  const in8 = akronIsoOffset(8);
+  const in101 = akronIsoOffset(101);
 
   for (const page of PROPERTY_PAGES) {
     // Impossible calendar date: 2026-02-31
@@ -2326,14 +2428,32 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
       assert.ok(parkgateReply.text.includes('Parkgate (up to 6 guests)'), `Parkgate reply must state 6-guest max, got: ${parkgateReply.text}`);
       assert.equal(/\(up to [57] guests\)/i.test(parkgateReply.text), false, 'Reply must not contain 5-guest or 7-guest limits');
 
-      // 6. Ask Pepper for 7 guests at Oakdale Unit 2 -> caps guests at 6 and normalizes copy
+      // 6. Ask Pepper for 7 guests at Oakdale Unit 2 -> explains 6-guest limit with no silently clamped CTA; then 6 guests routes to Unit 2
+      const countBeforeSeven = await page.evaluate(`document.querySelectorAll('.pepper-msg--assistant').length`);
       await page.evaluate(`(() => {
         const input = document.querySelector('#pepper-message');
         input.value = 'Book next weekend for 7 guests at Oakdale Unit 2';
         document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       })()`);
+      await page.waitForCondition(`document.querySelectorAll('.pepper-msg--assistant').length > ${countBeforeSeven}`, {
+        description: 'Pepper 6-guest limit notice for 7 guests at Oakdale Unit 2',
+      });
+      const sevenReply = await page.evaluate(`(() => {
+        const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
+        const last = msgs[msgs.length - 1];
+        const cta = last?.querySelector('.pepper-reserve-cta');
+        return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
+      })()`);
+      assert.equal(sevenReply.href, '', `7-guest request must not emit a silently clamped Reserve CTA, got: ${sevenReply.href}`);
+      assert.match(sevenReply.text, /up to 6 guests/i, `7-guest reply must explain 6-guest limit, got: ${sevenReply.text}`);
+
+      await page.evaluate(`(() => {
+        const input = document.querySelector('#pepper-message');
+        input.value = 'Book next weekend for 6 guests at Oakdale Unit 2';
+        document.querySelector('.pepper-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
       await page.waitForCondition(`document.querySelectorAll('.pepper-reserve-cta').length >= 2`, {
-        description: 'Pepper stay reply CTA for Unit 2 guest cap',
+        description: 'Pepper stay reply CTA for Unit 2 with 6 guests',
       });
       const u2Reply = await page.evaluate(`(() => {
         const msgs = [...document.querySelectorAll('.pepper-msg--assistant')];
@@ -2342,8 +2462,8 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
         return { text: last?.querySelector('.pepper-msg-text')?.textContent || '', href: cta?.getAttribute('href') || '' };
       })()`);
       assert.ok(u2Reply.href.includes('unit=unit-2-at-oilgate-at-oakdale'), `Unit 2 CTA must target unit-2, got: ${u2Reply.href}`);
-      assert.ok(u2Reply.href.includes('guests=6'), `Unit 2 CTA must cap guests at 6, got: ${u2Reply.href}`);
-      assert.ok(u2Reply.text.includes('Oakdale Unit 2 (up to 6 guests)'), `Unit 2 reply must normalize to 6 guests, got: ${u2Reply.text}`);
+      assert.ok(u2Reply.href.includes('guests=6'), `Unit 2 CTA must include guests=6, got: ${u2Reply.href}`);
+      assert.ok(u2Reply.text.includes('Oakdale Unit 2 (up to 6 guests)'), `Unit 2 reply must state 6-guest max, got: ${u2Reply.text}`);
 
       // 7. Ask Pepper about security deposits -> returns tiered refundable schedule without SAFE fallback
       const countBeforeDeposit = await page.evaluate(`document.querySelectorAll('.pepper-msg--assistant').length`);
@@ -2418,6 +2538,160 @@ describe('Zero-dependency Chrome CDP guest-path suite', () => {
     }
   });
 
+  test('Pepper and gallery controls meet >= 44px touch targets with zero horizontal overflow at 375x812 and 390x844', async () => {
+    const mobileViewports = [
+      { label: 'phone-375x812', width: 375, height: 812, deviceScaleFactor: 2, mobile: true },
+      { label: 'phone-390x844', width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+    ];
+
+    for (const viewport of mobileViewports) {
+      for (const property of PROPERTIES) {
+        const page = await openIsolatedPage(cdp, localOrigin, viewport, networkAudit);
+        const pageUrl = `${localOrigin}/${property.file}`;
+
+        try {
+          await page.navigate(pageUrl);
+          await page.waitForCondition(`Boolean(document.querySelector('.pepper-fab')) && Boolean(document.querySelector('.tour-pill'))`, {
+            description: `Pepper and gallery controls initialized on ${property.file} (${viewport.label})`,
+          });
+
+          // 1. Measure gallery room pills and kinetic scroll arrows + base horizontal overflow
+          const galleryAudit = await page.evaluate(`(() => {
+            const rectOf = (el) => {
+              const r = el.getBoundingClientRect();
+              return { width: Math.round(r.width), height: Math.round(r.height) };
+            };
+            const pills = [...document.querySelectorAll('.tour-pill')].map((el) => ({
+              text: el.textContent.trim(),
+              ...rectOf(el),
+            }));
+            const kineticBtns = [...document.querySelectorAll('.kinetic-nav .kinetic-btn')].map((el) => ({
+              label: el.getAttribute('aria-label') || el.textContent.trim(),
+              ...rectOf(el),
+            }));
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              innerWidth: window.innerWidth,
+              pills,
+              kineticBtns,
+            };
+          })()`);
+
+          assert.ok(
+            galleryAudit.scrollWidth <= galleryAudit.innerWidth,
+            `${property.file} (${viewport.label}) base page horizontal overflow: ${galleryAudit.scrollWidth} > ${galleryAudit.innerWidth}`
+          );
+          assert.ok(galleryAudit.pills.length > 0, `${property.file} must render .tour-pill controls`);
+          for (const pill of galleryAudit.pills) {
+            assert.ok(pill.width >= 44 && pill.height >= 44, `${property.file} (${viewport.label}) .tour-pill "${pill.text}" measured ${pill.width}x${pill.height}px (< 44px)`);
+          }
+          assert.ok(galleryAudit.kineticBtns.length > 0, `${property.file} must render .kinetic-btn controls`);
+          for (const btn of galleryAudit.kineticBtns) {
+            assert.ok(btn.width >= 44 && btn.height >= 44, `${property.file} (${viewport.label}) .kinetic-btn "${btn.label}" measured ${btn.width}x${btn.height}px (< 44px)`);
+          }
+
+          // 2. Open all-photos modal and measure .modal-close + overflow
+          await page.evaluate(`document.querySelector('[data-open-all-photos]')?.click()`);
+          await page.waitForCondition(`!document.querySelector('#all-photos-modal').hidden`, {
+            description: `All-photos modal opened on ${property.file} (${viewport.label})`,
+          });
+          const allPhotosAudit = await page.evaluate(`(() => {
+            const r = document.querySelector('#all-photos-modal .modal-close').getBoundingClientRect();
+            return {
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              scrollWidth: document.documentElement.scrollWidth,
+              innerWidth: window.innerWidth,
+            };
+          })()`);
+          assert.ok(
+            allPhotosAudit.width >= 44 && allPhotosAudit.height >= 44,
+            `${property.file} (${viewport.label}) #all-photos-modal .modal-close measured ${allPhotosAudit.width}x${allPhotosAudit.height}px (< 44px)`
+          );
+          assert.ok(
+            allPhotosAudit.scrollWidth <= allPhotosAudit.innerWidth,
+            `${property.file} (${viewport.label}) all-photos modal overflow: ${allPhotosAudit.scrollWidth} > ${allPhotosAudit.innerWidth}`
+          );
+          await page.evaluate(`document.querySelector('#all-photos-modal .modal-close').click()`);
+
+          // 3. Open lightbox modal and measure .modal-close, prev/next .kinetic-btn, and zero overflow
+          await page.evaluate(`document.querySelector('.kinetic-card button')?.click()`);
+          await page.waitForCondition(`!document.querySelector('#lightbox-modal').hidden`, {
+            description: `Lightbox modal opened on ${property.file} (${viewport.label})`,
+          });
+          const lightboxAudit = await page.evaluate(`(() => {
+            const rectOf = (sel) => {
+              const r = document.querySelector(sel).getBoundingClientRect();
+              return { width: Math.round(r.width), height: Math.round(r.height) };
+            };
+            const stage = document.querySelector('#lightbox-modal .lightbox-stage');
+            const lbModal = document.querySelector('#lightbox-modal');
+            return {
+              close: rectOf('#lightbox-modal .modal-close'),
+              prev: rectOf('#lightbox-modal [data-lb-prev]'),
+              next: rectOf('#lightbox-modal [data-lb-next]'),
+              docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+              stageOverflow: stage ? stage.scrollWidth > stage.clientWidth + 1 : false,
+              modalOverflow: lbModal ? lbModal.scrollWidth > lbModal.clientWidth + 1 : false,
+            };
+          })()`);
+          for (const [name, rect] of Object.entries({
+            'lightbox .modal-close': lightboxAudit.close,
+            'lightbox [data-lb-prev]': lightboxAudit.prev,
+            'lightbox [data-lb-next]': lightboxAudit.next,
+          })) {
+            assert.ok(rect.width >= 44 && rect.height >= 44, `${property.file} (${viewport.label}) ${name} measured ${rect.width}x${rect.height}px (< 44px)`);
+          }
+          assert.equal(lightboxAudit.docOverflow, false, `${property.file} (${viewport.label}) lightbox caused document horizontal overflow`);
+          assert.equal(lightboxAudit.stageOverflow, false, `${property.file} (${viewport.label}) lightbox stage overflowed horizontally`);
+          assert.equal(lightboxAudit.modalOverflow, false, `${property.file} (${viewport.label}) lightbox modal overflowed horizontally`);
+          await page.evaluate(`document.querySelector('#lightbox-modal .modal-close').click()`);
+
+          // 4. Open Pepper drawer and measure .pepper-clear, .pepper-mic, .pepper-send-btn, .pepper-host-close + zero overflow
+          await page.evaluate(`document.querySelector('.pepper-fab').click()`);
+          await page.waitForCondition(`!document.querySelector('#pepper-drawer').hidden`, {
+            description: `Pepper drawer opened on ${property.file} (${viewport.label})`,
+          });
+          const pepperAudit = await page.evaluate(`(() => {
+            const rectOf = (sel) => {
+              const r = document.querySelector(sel).getBoundingClientRect();
+              return { width: Math.round(r.width), height: Math.round(r.height) };
+            };
+            const drawer = document.querySelector('#pepper-drawer');
+            const clear = rectOf('.pepper-clear');
+            const mic = rectOf('.pepper-mic');
+            const sendBtn = rectOf('.pepper-send-btn');
+            const hostPanel = document.querySelector('#pepper-host-panel');
+            const wasHidden = hostPanel.hidden;
+            hostPanel.hidden = false;
+            const hostClose = rectOf('.pepper-host-close');
+            hostPanel.hidden = wasHidden;
+            return {
+              clear,
+              mic,
+              sendBtn,
+              hostClose,
+              docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+              drawerOverflow: drawer.scrollWidth > drawer.clientWidth + 1,
+            };
+          })()`);
+          for (const [name, rect] of Object.entries({
+            '.pepper-clear': pepperAudit.clear,
+            '.pepper-mic': pepperAudit.mic,
+            '.pepper-send-btn': pepperAudit.sendBtn,
+            '.pepper-host-close': pepperAudit.hostClose,
+          })) {
+            assert.ok(rect.width >= 44 && rect.height >= 44, `${property.file} (${viewport.label}) ${name} measured ${rect.width}x${rect.height}px (< 44px)`);
+          }
+          assert.equal(pepperAudit.docOverflow, false, `${property.file} (${viewport.label}) Pepper drawer caused document horizontal overflow`);
+          assert.equal(pepperAudit.drawerOverflow, false, `${property.file} (${viewport.label}) Pepper drawer overflowed horizontally`);
+        } finally {
+          await page.close();
+        }
+      }
+    }
+  });
+
   test('CDP Fetch blocker prevented all external network requests and zero local 404 responses occurred', () => {
     assert.deepEqual(
       networkAudit.externalResponsesBypassed,
@@ -2463,25 +2737,30 @@ test('6. Mobile header scales below 768px and 480px to clear og-account margin w
   assert.match(block480, /\.top-location\s*\{[^}]*letter-spacing:\s*0\.08em/, '480px block must tighten .top-location letter-spacing for phones');
 });
 
-test('7. Modal close and lightbox navigation buttons preserve full widths without flex compression', () => {
+test('7. Modal close, tour pills, and lightbox navigation buttons enforce 44px touch targets without flex compression', () => {
   const v5css = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/v5.css'), 'utf8');
 
+  const tourPill = v5css.match(/\.tour-pill\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(tourPill.includes('min-width: 44px') && tourPill.includes('min-height: 44px'), '.tour-pill must enforce 44x44px minimum touch target');
+
   const kineticBtn = v5css.match(/\.kinetic-btn\s*\{[^}]+\}/)?.[0] || '';
-  assert.ok(kineticBtn.includes('width: 36px') && kineticBtn.includes('height: 36px'), '.kinetic-btn must keep 36x36px size');
+  assert.ok(kineticBtn.includes('width: 44px') && kineticBtn.includes('height: 44px'), '.kinetic-btn must keep 44x44px size');
+  assert.ok(kineticBtn.includes('min-width: 44px') && kineticBtn.includes('min-height: 44px'), '.kinetic-btn must enforce 44x44px minimums');
   assert.ok(kineticBtn.includes('flex-shrink: 0'), '.kinetic-btn must include flex-shrink: 0');
 
   const modalBarH2 = v5css.match(/\.modal-bar h2\s*\{[^}]+\}/)?.[0] || '';
   assert.ok(modalBarH2.includes('min-width: 0'), '.modal-bar h2 must include min-width: 0 so titles wrap beside close button');
 
   const modalClose = v5css.match(/\.modal-close\s*\{[^}]+\}/)?.[0] || '';
-  assert.ok(modalClose.includes('width: 40px') && modalClose.includes('height: 40px'), '.modal-close must keep 40x40px size');
+  assert.ok(modalClose.includes('width: 44px') && modalClose.includes('height: 44px'), '.modal-close must keep 44x44px size');
+  assert.ok(modalClose.includes('min-width: 44px') && modalClose.includes('min-height: 44px'), '.modal-close must enforce 44x44px minimums');
   assert.ok(modalClose.includes('flex-shrink: 0'), '.modal-close must include flex-shrink: 0');
 
   const media768Idx = v5css.indexOf('@media (max-width: 768px)');
   const media480Idx = v5css.indexOf('@media (max-width: 480px)');
   const block768 = v5css.slice(media768Idx, media480Idx);
   assert.match(block768, /\.lightbox-stage\s*\{[^}]*gap:\s*8px/, '768px block must tighten .lightbox-stage gap');
-  assert.match(block768, /\.lightbox-stage img\s*\{[^}]*max-width:\s*calc\(100vw\s*-\s*124px\)/, '768px block must leave room for both 36px lightbox arrows and modal padding');
+  assert.match(block768, /\.lightbox-stage img\s*\{[^}]*max-width:\s*calc\(100vw\s*-\s*140px\)/, '768px block must leave room for both 44px lightbox arrows, gaps, and modal padding');
 });
 
 test('8. Booking inputs prevent iOS auto-zoom (16px), labels are 12px, and .price-domain wraps cleanly at dots', () => {
@@ -3318,7 +3597,7 @@ test('11. Pepper policies, 6-guest availability fallback, 720px resize clamp, an
   assert.ok(pjs.includes('class="pepper-book" href="/#availability"'), 'pepper.js must preserve .pepper-book href="/#availability"');
 
   // pepper.css enforces >= 44px touch targets
-  for (const sel of ['.pepper-close', '.pepper-book', '.pepper-safety-btn', '.pepper-safety-close']) {
+  for (const sel of ['.pepper-clear', '.pepper-close', '.pepper-send-btn', '.pepper-mic', '.pepper-host-close', '.pepper-book', '.pepper-safety-btn', '.pepper-safety-close']) {
     const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-width:\\s*44px[^}]*min-height:\\s*44px`, 's');
     assert.match(pcss, re, `${sel} must declare min-width: 44px and min-height: 44px in pepper.css`);
   }
@@ -3689,5 +3968,214 @@ describe('Offline checkout fix verification contract (formerly defect diagnostic
     assert.equal(titleLine, '<title>Oilgate Vacation Rentals | Redirecting&hellip;</title>');
     assert.equal(bodyLine, '<p>Redirecting to <a href="/#availability">Oilgate Vacation Rentals</a>&hellip;</p>');
     assert.equal(DIRECT_INDEX_HTML.includes('Redirecting?'), false, 'direct/index.html must contain zero mojibake Redirecting?');
+  });
+});
+
+describe('Pepper December 2026 facts and safeReply deposit refund guard', () => {
+  const PEPPER_KNOWLEDGE = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-knowledge.json'), 'utf8')
+  );
+
+  test('1. Pepper answers Unit 2 beds, piano, parking, cameras, lockbox check-in, and shared laundry accurately', () => {
+    const beds = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('What beds are in Unit 2?'), { text: 'What beds are in Unit 2?' });
+    assert.notEqual(beds, PEPPER_SAFE);
+    assert.match(beds, /2\s+queen/i);
+    assert.match(beds, /Penthouse Suite/i);
+    assert.match(beds, /Angel Room/i);
+    assert.match(beds, /1\s+double/i);
+
+    const piano = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Does Unit 2 have a piano?'), { text: 'Does Unit 2 have a piano?' });
+    assert.notEqual(piano, PEPPER_SAFE);
+    assert.match(piano, /does not have a piano|no piano|only Unit 1/i);
+
+    const parking = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Where do I park at Unit 2?'), { text: 'Where do I park at Unit 2?' });
+    assert.notEqual(parking, PEPPER_SAFE);
+    assert.match(parking, /Oakdale Unit 2 guests have free driveway parking/i);
+    assert.doesNotMatch(parking, /Unit 2[^.]*street parking/i);
+
+    const cameras = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Are there security cameras?'), { text: 'Are there security cameras?' });
+    assert.notEqual(cameras, PEPPER_SAFE);
+    assert.match(cameras, /outdoor security camera/i);
+    assert.doesNotMatch(cameras, /doesn['’]t mention/i);
+
+    const checkin = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('How do I check in?'), { text: 'How do I check in?' });
+    assert.notEqual(checkin, PEPPER_SAFE);
+    assert.match(checkin, /lockbox/i);
+    assert.doesNotMatch(checkin, /Entry is keyless at every home/i);
+
+    const laundry = pepperAnswer(PEPPER_KNOWLEDGE, '603323', pepperDetectIntent('Is there a washer and dryer?'), { text: 'Is there a washer and dryer?' });
+    assert.notEqual(laundry, PEPPER_SAFE);
+    assert.match(laundry, /basement laundry room[\s\S]*shared with Unit 1/i);
+  });
+
+  test('2. Pepper answers Unit 1 cameras/piano and Parkgate ramp/wheelchair limitation accurately', () => {
+    const u1Cameras = pepperAnswer(PEPPER_KNOWLEDGE, '603326', pepperDetectIntent('Does Unit 1 have outdoor cameras?'), { text: 'Does Unit 1 have outdoor cameras?' });
+    assert.notEqual(u1Cameras, PEPPER_SAFE);
+    assert.match(u1Cameras, /outdoor security camera/i);
+
+    const u1Piano = pepperAnswer(PEPPER_KNOWLEDGE, '603326', pepperDetectIntent('Does Unit 1 have a piano?'), { text: 'Does Unit 1 have a piano?' });
+    assert.notEqual(u1Piano, PEPPER_SAFE);
+    assert.match(u1Piano, /piano/i);
+
+    const pgAccess = pepperAnswer(PEPPER_KNOWLEDGE, '728474', pepperDetectIntent('Is Parkgate wheelchair accessible?'), { text: 'Is Parkgate wheelchair accessible?' });
+    assert.notEqual(pgAccess, PEPPER_SAFE);
+    assert.match(pgAccess, /ramp/i);
+    assert.match(pgAccess, /one bedroom[\s\S]{0,40}wheelchair/i);
+    assert.doesNotMatch(pgAccess, /\bwheelchair accessible\b/i);
+  });
+
+  test('3. Pepper deposit answer passes safeReply with 7-10 days refunded-charge copy while safeReply still blocks general booking refund promises', () => {
+    const depositReply = pepperAnswer(
+      PEPPER_KNOWLEDGE,
+      'all',
+      pepperDetectIntent('How does the security deposit work?'),
+      { text: 'How does the security deposit work?' }
+    );
+    assert.notEqual(depositReply, PEPPER_SAFE, 'Verified security deposit reply must NOT fall back to SAFE');
+    assert.match(depositReply, /\$100[\s\S]*\$500[\s\S]*\$1,000/);
+    assert.match(depositReply, /7\s+to\s+10\s+days/i);
+    assert.match(depositReply, /card\s+or\s+bank/i);
+    assert.match(depositReply, /charge\s+that\s+gets\s+refunded,\s*not\s+a\s+hold/i);
+
+    // Verified deposit wording passes safeReply directly
+    assert.equal(pepperSafeReply(PEPPER_KNOWLEDGE.common.deposit), PEPPER_KNOWLEDGE.common.deposit);
+
+    // General booking cancellation refund promise MUST still be blocked
+    assert.equal(
+      pepperSafeReply('We will give you a full refund if you cancel your booking.'),
+      PEPPER_SAFE
+    );
+
+    // Mixing "security deposit" with a general cancellation refund promise MUST still be blocked
+    assert.equal(
+      pepperSafeReply('Your security deposit is a charge that gets refunded, not a hold, and we will also refund your entire booking if you cancel.'),
+      PEPPER_SAFE
+    );
+
+    // Other existing safety guards remain intact
+    assert.equal(pepperSafeReply('Call us at 330-555-0199 for help.'), PEPPER_SAFE);
+    assert.equal(pepperSafeReply('We can offer you a 20% discount today.'), PEPPER_SAFE);
+    assert.equal(pepperSafeReply('We guarantee early check-in.'), PEPPER_SAFE);
+    assert.equal(pepperSafeReply('Total is $999 for the stay.'), PEPPER_SAFE);
+  });
+});
+
+describe('Pepper stay guardrails and module import alignment', () => {
+  const PEPPER_CORE_SRC = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper-core.js'), 'utf8');
+  const PEPPER_JS_SRC = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+
+  test('1. pepper-core.js uses one aligned pepper-booking.js query string on both import and re-export', () => {
+    const matches = [...PEPPER_CORE_SRC.matchAll(/['"](\.\/pepper-booking\.js[^'"]*)['"]/g)].map((m) => m[1]);
+    assert.equal(matches.length, 2, `Expected 2 pepper-booking.js specifiers in pepper-core.js, found ${matches.length}`);
+    assert.equal(matches[0], './pepper-booking.js?v=20261226price1', 'Top import in pepper-core.js must use ?v=20261226price1');
+    assert.equal(matches[1], './pepper-booking.js?v=20261226price1', 'Bottom re-export in pepper-core.js must use ?v=20261226price1');
+    assert.equal(new Set(matches).size, 1, 'All pepper-booking.js specifiers in pepper-core.js must be identical');
+  });
+
+  test('2. Pepper stay guardrails reject past dates (Akron local time), impossible dates, reversed ranges, and 7+ guests', async () => {
+    const pepperMod = await import('../v5-preview/assets/pepper.js');
+    const core = await import('../v5-preview/assets/pepper-core.js');
+
+    assert.equal(typeof pepperMod.getAkronTodayIso, 'function', 'pepper.js must export getAkronTodayIso');
+    assert.equal(typeof pepperMod.validateStayGuardrails, 'function', 'pepper.js must export validateStayGuardrails');
+    assert.equal(typeof pepperMod.normalizeStayState, 'function', 'pepper.js must export normalizeStayState');
+
+    // Akron local time check: 2026-12-26 20:30 EST is 2026-12-27 01:30 UTC
+    const akronEvening = new Date('2026-12-26T20:30:00-05:00');
+    assert.equal(pepperMod.getAkronTodayIso(akronEvening), '2026-12-26');
+
+    const refNow = new Date('2026-12-28T15:00:00Z'); // 2026-12-28 10:00 EST in Akron
+
+    // Past date: Book 2020-01-01 to 2020-01-04 at Unit 1
+    const pastMsg = 'Book 2020-01-01 to 2020-01-04 at Unit 1';
+    const pastParsed = core.parseStayIntent(pastMsg, null, refNow);
+    const pastCheck = pepperMod.validateStayGuardrails(pastMsg, pastParsed.stay, refNow);
+    assert.equal(pastCheck.ok, false, 'Past date stay must be rejected');
+    assert.equal(pastCheck.reason, 'past_date');
+    assert.equal(pastCheck.cta, null, 'Past date rejection must not emit a Reserve CTA');
+    assert.match(pastCheck.text, /past|future/i);
+    assert.equal(core.safeReply(pastCheck.text, []), pastCheck.text, 'Past date reply must pass safeReply');
+
+    // Impossible calendar date: Book 2027-02-31 to 2027-03-02 at Unit 1
+    const impossibleMsg = 'Book 2027-02-31 to 2027-03-02 at Unit 1';
+    const impossibleParsed = core.parseStayIntent(impossibleMsg, null, refNow);
+    const impossibleCheck = pepperMod.validateStayGuardrails(impossibleMsg, impossibleParsed.stay, refNow);
+    assert.equal(impossibleCheck.ok, false, 'Impossible date 2027-02-31 must be rejected');
+    assert.equal(impossibleCheck.reason, 'invalid_date');
+    assert.equal(impossibleCheck.cta, null, 'Impossible date rejection must not emit a Reserve CTA');
+    assert.match(impossibleCheck.text, /valid|calendar/i);
+    assert.equal(core.safeReply(impossibleCheck.text, []), impossibleCheck.text, 'Impossible date reply must pass safeReply');
+
+    // Impossible slash date: Book 2/31/2027 to 3/2/2027 at Unit 1
+    const slashBadMsg = 'Book 2/31/2027 to 3/2/2027 at Unit 1';
+    const slashBadParsed = core.parseStayIntent(slashBadMsg, null, refNow);
+    const slashBadCheck = pepperMod.validateStayGuardrails(slashBadMsg, slashBadParsed.stay, refNow);
+    assert.equal(slashBadCheck.ok, false, 'Impossible slash date 2/31/2027 must be rejected');
+    assert.equal(slashBadCheck.reason, 'invalid_date');
+    assert.equal(slashBadCheck.cta, null);
+
+    // Reversed explicit date range: Book 2027-05-10 to 2027-05-08 at Unit 1
+    const reversedMsg = 'Book 2027-05-10 to 2027-05-08 at Unit 1';
+    const reversedParsed = core.parseStayIntent(reversedMsg, null, refNow);
+    const reversedCheck = pepperMod.validateStayGuardrails(reversedMsg, reversedParsed.stay, refNow);
+    assert.equal(reversedCheck.ok, false, 'Reversed date range must be rejected');
+    assert.equal(reversedCheck.reason, 'reversed_dates');
+    assert.equal(reversedCheck.cta, null, 'Reversed date rejection must not emit a Reserve CTA');
+    assert.match(reversedCheck.text, /check-out.*after.*check-in|after check-in/i);
+    assert.equal(core.safeReply(reversedCheck.text, []), reversedCheck.text, 'Reversed date reply must pass safeReply');
+
+    // 7+ guests: Book May 10 to May 13 for 7 guests at Unit 1
+    const sevenMsg = 'Book May 10 to May 13 for 7 guests at Unit 1';
+    const sevenParsed = core.parseStayIntent(sevenMsg, null, refNow);
+    const sevenCheck = pepperMod.validateStayGuardrails(sevenMsg, sevenParsed.stay, refNow);
+    assert.equal(sevenCheck.ok, false, '7 guests request must be rejected with explicit notice');
+    assert.equal(sevenCheck.reason, 'guest_limit');
+    assert.equal(sevenCheck.cta, null, '7 guests rejection must not emit a silently altered Reserve CTA');
+    assert.match(sevenCheck.text, /up to 6 guests/i);
+    assert.equal(core.safeReply(sevenCheck.text, []), sevenCheck.text, 'Guest limit reply must pass safeReply');
+
+    // Higher guest counts and word numbers (e.g. 15 guests, eight people)
+    for (const overMsg of [
+      'Book May 10 to May 13 for 15 guests at Unit 1',
+      'Book May 10 to May 13 for eight guests at Unit 1',
+      'Book May 10 to May 13 for party of 9 at Parkgate',
+    ]) {
+      const parsed = core.parseStayIntent(overMsg, null, refNow);
+      const check = pepperMod.validateStayGuardrails(overMsg, parsed.stay, refNow);
+      assert.equal(check.ok, false, `Expected guest limit rejection for: ${overMsg}`);
+      assert.equal(check.reason, 'guest_limit');
+      assert.equal(check.cta, null);
+    }
+
+    // normalizeStayState must NOT silently clamp guests > 6 to 6
+    const normalizedOver = pepperMod.normalizeStayState({ checkin: '2027-05-10', checkout: '2027-05-13', guests: 7, unitId: '603326' });
+    assert.notEqual(normalizedOver.guests, 6, 'normalizeStayState must not silently clamp 7 guests down to 6');
+    assert.equal(normalizedOver.guestLimitExceeded, true, 'normalizeStayState must flag guestLimitExceeded for > 6 guests');
+
+    // Valid future stay for 1-6 guests still passes and builds expected Reserve CTA
+    const validMsg = 'Book May 10 to May 13 for 4 guests at Unit 1';
+    const validParsed = core.parseStayIntent(validMsg, null, refNow);
+    assert.equal(validParsed.matched, true);
+    const validCheck = pepperMod.validateStayGuardrails(validMsg, validParsed.stay, refNow);
+    assert.equal(validCheck.ok, true, 'Valid future stay for 4 guests must pass guardrails');
+    const validReply = core.buildStayReply(pepperMod.normalizeStayState(validParsed.stay), null, { basePath: '/' });
+    assert.ok(validReply.cta?.href?.includes('guests=4'), 'Valid stay must still emit Reserve CTA with guests=4');
+    assert.match(validReply.text, /exact price shows at Reserve/i);
+    assert.match(validReply.text, /no cleaning fees, ever/i);
+
+    // Ensure pepper.js invokes validateStayGuardrails before saving pendingStay or calling buildStayReply
+    assert.match(PEPPER_JS_SRC, /validateStayGuardrails\(/, 'pepper.js must call validateStayGuardrails in stay handler');
+  });
+
+  test('3. Changed files for Pepper stay guardrails remain strictly within editable path-guard boundaries', async () => {
+    const { evaluateChangedFiles } = await import('../.github/scripts/stitch-loop-path-guard.mjs');
+    const changed = [
+      'v5-preview/assets/pepper.js',
+      'v5-preview/assets/pepper-core.js',
+      'tests/guest-path.test.mjs',
+    ].map((filename) => ({ filename }));
+    const res = evaluateChangedFiles(changed);
+    assert.equal(res.blocked, false, `Expected editable files only, got blocked: ${JSON.stringify(res.matches)}`);
+    assert.equal(res.matches.length, 0);
   });
 });

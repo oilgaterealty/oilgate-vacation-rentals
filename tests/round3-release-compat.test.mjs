@@ -45,7 +45,7 @@ test('Finding 22a: stage-site.mjs --dry-run excludes all .md, dotfiles, tests, s
   assert.match(dryOut, /DRY RUN ONLY/);
   assert.match(dryOut, /Staged public files:/);
   assert.match(dryOut, /Checkout asset version: 20261227r8/);
-  assert.match(dryOut, /Functions changed \(8\)/);
+  assert.match(dryOut, /Functions changed \(9\): .*guest-link/);
   assert.match(dryOut, /Stage plan \(base 373e5f2\)/);
   assert.doesNotMatch(dryOut, /Separate workflow change: .*ovr-auto-refund-deposits\.yml/);
 });
@@ -56,6 +56,7 @@ test('Finding 22b: RELEASE.md and UNDO.md document safe order, all affected func
 
   const fns = [
     'didit-create-session',
+    'guest-link',
     'create-payment-intent',
     'stripe-webhook',
     'paypal-create-order',

@@ -6,6 +6,7 @@
   "stripePublishableKey": "pk_live_51PGB8gGJpRJ7m2nPxKYDLiwOobudJAsYoVbXuN9Q74MAoirEfg2MCoGJqcNtq9u88dH68yh0p61xU4Vai9Vk1ggf00KHIAVCjx",
   "paymentIntentEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/create-payment-intent",
   "stayQuoteEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/stay-quote",
+  "guestLinkEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-link",
   "paypalCreateOrderEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-create-order",
   "paypalCaptureEndpoint": "https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/paypal-capture-order",
   "returnUrl": "https://vacationrentals.oilgaterealty.com/direct/checkout.html",

@@ -15,6 +15,8 @@ function makeMockApi(overrides = {}) {
     fetchPrEvents: 0,
     fetchCompareFiles: 0,
     closePr: [],
+    addLabel: [],
+    removeLabel: [],
     commentPr: [],
   };
 
@@ -43,6 +45,13 @@ function makeMockApi(overrides = {}) {
       calls.closePr.push({ repo, pr });
       if (overrides.closePr) return overrides.closePr(repo, pr);
     },
+    async addLabel(repo, pr, label) {
+      calls.addLabel.push({ repo, pr, label });
+      if (overrides.addLabel) return overrides.addLabel(repo, pr, label);
+    },
+    async removeLabel(repo, pr, label) {
+      calls.removeLabel.push({ repo, pr, label });
+    },
     async commentPr(repo, pr, body) {
       calls.commentPr.push({ repo, pr, body });
       if (overrides.commentPr) return overrides.commentPr(repo, pr, body);
@@ -52,7 +61,7 @@ function makeMockApi(overrides = {}) {
   return { api, calls };
 }
 
-test("1. Owner-authored PR touching protected path without label is blocked and closed", async () => {
+test("1. Owner-authored PR touching protected path without label fails, is marked and stays open", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [{ filename: "src/routes/oilgate-admin.login.tsx" }],
@@ -72,12 +81,15 @@ test("1. Owner-authored PR touching protected path without label is blocked and 
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
   assert.equal(calls.commentPr.length, 1);
 });
 
-test("2. Owner-authored PR touching only allowed file passes without closing", async () => {
+test("2. Owner-authored PR touching only allowed file passes without a mark", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [{ filename: "README.md" }],
@@ -102,7 +114,7 @@ test("2. Owner-authored PR touching only allowed file passes without closing", a
   assert.equal(calls.commentPr.length, 0);
 });
 
-test("3. Bot-authored PR touching protected path is blocked and closed", async () => {
+test("3. Bot-authored PR touching protected path fails, is marked and stays open", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [{ filename: "payments/payments-core.js" }],
@@ -122,11 +134,14 @@ test("3. Bot-authored PR touching protected path is blocked and closed", async (
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
 });
 
-test("4. Override label added by bot is rejected and PR is closed", async () => {
+test("4. Override label added by bot is rejected and the PR is marked, not closed", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [{ filename: "payments/payments-core.js" }],
@@ -157,11 +172,14 @@ test("4. Override label added by bot is rejected and PR is closed", async () => 
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
 });
 
-test("5. Override label added by oilgaterealty via a GitHub App is rejected and PR is closed", async () => {
+test("5. Override label added by oilgaterealty via a GitHub App is rejected and the PR is marked, not closed", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [{ filename: "supabase/migrations/20261224_test.sql" }],
@@ -192,8 +210,11 @@ test("5. Override label added by oilgaterealty via a GitHub App is rejected and 
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
 });
 
 test("6. Label added by human owner, unlabeled, then re-added by bot is rejected", async () => {
@@ -285,7 +306,7 @@ test("8. Label added directly by human oilgaterealty (User, performed_via_github
   assert.equal(calls.closePr.length, 0);
 });
 
-test("9. API error on fetchPrFiles fails closed and closes PR", async () => {
+test("9. API error on fetchPrFiles fails closed and marks the PR", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => {
       throw new Error("HTTP 502 Bad Gateway");
@@ -304,11 +325,14 @@ test("9. API error on fetchPrFiles fails closed and closes PR", async () => {
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
 });
 
-test("10. API error on fetchPrEvents when label present fails closed and closes PR", async () => {
+test("10. API error on fetchPrEvents when label present fails closed and marks the PR", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [{ filename: "package.json" }],
@@ -332,8 +356,11 @@ test("10. API error on fetchPrEvents when label present fails closed and closes 
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
 });
 
 test("11. API error on fetchCompareFiles in workflow_dispatch fails closed without closing anything", async () => {
@@ -402,12 +429,15 @@ test("12. Over 3000 files (count=3000, truncated=true, reported=3001) fails clos
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
-  assert.equal(calls.fetchPrLabels, 0);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
+  assert.equal(calls.fetchPrLabels, 1); // read only to see if it is already marked
 });
 
-test("13. Empty file list fails closed and closes PR", async () => {
+test("13. Empty file list fails closed and marks the PR", async () => {
   const { api, calls } = makeMockApi({
     fetchPrFiles: async () => ({
       files: [],
@@ -427,8 +457,11 @@ test("13. Empty file list fails closed and closes PR", async () => {
 
   assert.equal(res.allowed, false);
   assert.equal(res.exitCode, 1);
-  assert.equal(res.closedPr, true);
-  assert.equal(calls.closePr.length, 1);
+  assert.equal(res.closedPr, false);
+  assert.equal(res.markedPr, true);
+  assert.equal(calls.closePr.length, 0);
+  assert.equal(calls.addLabel.length, 1);
+  assert.equal(calls.addLabel[0].label, "needs-lavante-yes");
 });
 
 test("14. Renaming protected file out of its folder is blocked via previous_filename in both modes", async () => {
@@ -453,7 +486,8 @@ test("14. Renaming protected file out of its folder is blocked via previous_file
     api: prMock.api,
   });
   assert.equal(prRes.allowed, false);
-  assert.equal(prRes.closedPr, true);
+  assert.equal(prRes.closedPr, false);
+  assert.equal(prRes.markedPr, true);
   assert.equal(prRes.matches[0].field, "previous_filename");
   assert.equal(prRes.matches[0].path, "payments/payments-core.js");
 
@@ -561,4 +595,29 @@ test("16. Path pattern regression matrix blocks sensitive paths and allows benig
       `Expected path to be ALLOWED: ${p}`,
     );
   }
+});
+
+test("17. A PR that is already marked gets no second comment", async () => {
+  const src = await import("./stitch-loop-path-guard.mjs");
+  const calls = { add: 0, remove: 0, comment: 0 };
+  const api = (labels, events) => ({
+    fetchPrFiles: async () => ({ files: [{ filename: "src/lib/auth.ts" }], truncated: false }),
+    fetchPrLabels: async () => labels,
+    fetchPrEvents: async () => events,
+    addLabel: async () => { calls.add += 1; },
+    removeLabel: async () => { calls.remove += 1; },
+    commentPr: async () => { calls.comment += 1; },
+    closePr: async () => { throw new Error("must never close"); },
+  });
+  const run = (a) => src.evaluateGuard({ mode: "pull_request_target", repoFull: "oilgaterealty/x", prNumber: 1, prAuthor: "a", prState: "open", api: a });
+  const marked = await run(api([{ name: src.NEEDS_YES_LABEL }], []));
+  assert.equal(marked.exitCode, 1);
+  assert.equal(marked.markedPr, true);
+  assert.deepEqual(calls, { add: 0, remove: 0, comment: 0 });
+  const ok = await run(api(
+    [{ name: src.NEEDS_YES_LABEL }, { name: src.OVERRIDE_LABEL }],
+    [{ event: "labeled", label: { name: src.OVERRIDE_LABEL }, created_at: "2026-12-27T00:00:00Z", actor: { login: "oilgaterealty", type: "User" }, performed_via_github_app: null }],
+  ));
+  assert.equal(ok.exitCode, 0);
+  assert.equal(calls.remove, 1);
 });
