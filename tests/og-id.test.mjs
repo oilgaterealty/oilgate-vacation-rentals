@@ -124,6 +124,14 @@ test('sign-in address: state + PKCE S256 challenge, fixed return address, one-us
   assert.equal(win.localStorage._map.size, 0, 'nothing of the sign-in goes to localStorage');
 });
 
+test('a sealed guest link stays in this tab: it is in no address that leaves the site', async () => {
+  installWindow(`${ORIGIN}/direct/checkout.html?g=sealed.secret`);
+  const url = await kit.ogIdSignInUrl({ app: 'vacation-rentals', returnPath: '/direct/checkout.html?g=sealed.secret' });
+  assert.doesNotMatch(decodeURIComponent(url), /sealed|[?&]g=/);
+  assert.deepEqual([...new URL(url).searchParams.keys()].sort(), ['app', 'challenge', 'return_to', 'state']);
+  assert.match(window.sessionStorage.getItem('ogid:pending'), /sealed\.secret/);
+});
+
 test('top level: same window redirect; inside another site frame: no popup, "framed"', async () => {
   const top = installWindow(`${ORIGIN}/account.html`);
   assert.deepEqual(await kit.startOgIdSignIn({ app: kit.OG_ID_APP }), { status: 'redirecting' });
