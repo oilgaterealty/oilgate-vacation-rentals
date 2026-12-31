@@ -28,7 +28,7 @@ test('1. Canonical OG-ID PKCE guard: zero implicit OAuth, zero #access_token has
   assert.ok(ogJs.includes("https://id.oilgateai.com"), 'og-account.js must delegate sign-in & account settings to canonical https://id.oilgateai.com');
   assert.ok(ogJs.includes("https://qapbcjvcslablonfpuyd.supabase.co/functions/v1/oilgate-id"), 'og-account.js must redeem PKCE tickets via canonical oilgate-id function');
   assert.ok(ogJs.includes('/sso/start') && ogJs.includes('/ticket/redeem'), 'og-account.js must implement PKCE /sso/start and /ticket/redeem flow');
-  assert.ok(ogJs.includes("href=\"/account.html\"") && ogJs.includes('My Account &amp; Stays'), 'og-account.js menu must preserve /account.html link');
+  assert.ok(ogJs.includes("href=\"/account.html\"") && ogJs.includes('Account Settings'), 'og-account.js menu must preserve /account.html link');
   assert.ok(ogJs.includes('ogIdAccountUrl'), 'og-account.js menu must link to canonical OG-ID Account Settings');
 
   for (const rel of MAIN_PAGES) {
@@ -38,7 +38,7 @@ test('1. Canonical OG-ID PKCE guard: zero implicit OAuth, zero #access_token has
   }
 
   const cbHtml = fs.readFileSync(path.join(ROOT, 'ogid-callback/index.html'), 'utf8');
-  assert.ok(cbHtml.includes('/v5-preview/assets/og-account.js?v=20261231owner2'), 'ogid-callback/index.html must load canonical og-account.js');
+  assert.ok(cbHtml.includes('/v5-preview/assets/og-account.js?v=20261231acct3'), 'ogid-callback/index.html must load canonical og-account.js');
 });
 
 test('2. Canonical OG-ID PKCE flow: start -> callback capture -> state validation -> ticket redeem -> tab session (no localStorage)', async () => {

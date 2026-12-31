@@ -163,8 +163,7 @@ async function openPage({ stored = null, callback = null, path = '/', reply, dur
     const extra = during ? await during(win.OilgateAccount, sessionStore) : null;
     await new Promise((r) => setTimeout(r, 30));
     let menu = '';
-    const [backdrop, wrap] = made;
-    void backdrop;
+    const wrap = made.find((el) => el.className === 'og-acct-wrap');
     if (wrap && sessionStore.has('ogid:ovr:tab-session:v2')) {
       wrap.querySelector('[data-og-acct-menu]').hidden = true;
       wrap.querySelector('[data-og-acct-btn]').handlers.click();

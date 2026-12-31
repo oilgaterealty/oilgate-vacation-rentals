@@ -1,5 +1,5 @@
-// Oilgate ID — Canonical OG-ID PKCE Adapter & 27px Account Circle
-// Delegates authentication and account settings to canonical Oilgate ID
+// OG-ID — Canonical OG-ID PKCE Adapter & 27px Account Circle
+// Delegates authentication and account settings to canonical OG-ID
 // (https://id.oilgateai.com, maintained in oilgate-ai) via PKCE authorization code flow,
 // and loads guest profile / saved cards / stays from Oilgate Realty Supabase.
 
@@ -17,12 +17,6 @@ const SESSION_KEY = 'ogid:ovr:tab-session:v2';
 const PENDING_MAX_AGE_MS = 15 * 60 * 1000;
 const BUSY_RETRIES = 14;
 const BUSY_WAIT_MS = 2500;
-
-const PROP_NAMES = {
-  '603326': 'Oakdale / Unit 1',
-  '603323': 'Oakdale / Unit 2',
-  '728474': 'Oilgate at Parkgate'
-};
 
 const BLANK_AVATAR_SVG =
   '<svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -386,6 +380,22 @@ function loadGuestProfile() {
   return check.promise;
 }
 
+// A sign-in can hand over a session without created_at. The join date and email come from OG-ID.
+async function loadUser(token, number) {
+  if (state.session?.user?.created_at) return;
+  try {
+    const res = await fetch(`${OGID_URL}/auth/v1/user`, {
+      headers: { 'apikey': OGID_ANON_KEY, 'Authorization': `Bearer ${token}` },
+      signal: AbortSignal.timeout?.(8000)
+    });
+    if (!res.ok) return;
+    const user = await res.json().catch(() => null);
+    if (number !== sessionNumber || !user?.id) return;
+    state.session = { ...state.session, user };
+    writeTabSession(state.session);
+  } catch { /* the page works without it */ }
+}
+
 async function askForProfile(check) {
   const number = sessionNumber;
   const token = await getValidToken();
@@ -396,10 +406,10 @@ async function askForProfile(check) {
     return null;
   }
   try {
-    const res = await fetch(GUEST_PROFILE_URL, {
-      headers: { 'Authorization': `Bearer ${token}` },
-      signal: AbortSignal.timeout?.(8000)
-    });
+    const [res] = await Promise.all([
+      fetch(GUEST_PROFILE_URL, { headers: { 'Authorization': `Bearer ${token}` }, signal: AbortSignal.timeout?.(8000) }),
+      loadUser(token, number)
+    ]);
     const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
     if (number !== sessionNumber) return null;
     if (res.ok) {
@@ -476,16 +486,6 @@ function openAuthModal(mode = 'signin') {
 
 function mountAccountUi() {
   const topInner = document.querySelector('header.top .top-inner');
-  const backdrop = document.createElement('div');
-  backdrop.className = 'og-auth-backdrop';
-  backdrop.hidden = true;
-  backdrop.setAttribute('role', 'dialog');
-  backdrop.setAttribute('aria-modal', 'true');
-  backdrop.innerHTML = '<div class="og-auth-modal" data-og-modal-body></div>';
-  document.body.appendChild(backdrop);
-
-  const modalBody = backdrop.querySelector('[data-og-modal-body]');
-  const closeModal = () => { backdrop.hidden = true; };
 
   let btn = null;
   let menu = null;
@@ -500,10 +500,10 @@ function mountAccountUi() {
     wrap = document.createElement('div');
     wrap.className = 'og-acct-wrap';
     wrap.innerHTML = `
-      <button type="button" class="og-acct-btn og-account-btn" data-og-acct-btn aria-label="Sign in with Oilgate ID" aria-haspopup="menu" aria-expanded="false" title="Oilgate ID">
+      <button type="button" class="og-acct-btn og-account-btn" data-og-acct-btn aria-label="Sign in with OG-ID" aria-haspopup="menu" aria-expanded="false" title="OG-ID">
         ${BLANK_AVATAR_SVG}
       </button>
-      <div class="og-acct-menu" data-og-acct-menu role="menu" aria-label="Oilgate ID menu" hidden></div>
+      <div class="og-acct-menu" data-og-acct-menu role="menu" aria-label="OG-ID menu" hidden></div>
     `;
     if (nav && nav.parentElement === topInner) {
       const group = document.createElement('div');
@@ -526,13 +526,13 @@ function mountAccountUi() {
     if (signedIn) {
       btn.style.background = p?.avatarUrl ? '#ffffff' : (p?.avatarColor || '#0f2537');
       btn.style.color = '#ffffff';
-      btn.setAttribute('aria-label', `Oilgate ID: ${p?.fullName || p?.email || 'Account'}`);
-      btn.title = p?.fullName || p?.email || 'Oilgate ID';
+      btn.setAttribute('aria-label', `OG-ID: ${p?.fullName || p?.email || 'Account'}`);
+      btn.title = p?.fullName || p?.email || 'OG-ID';
     } else {
       btn.style.background = '#ffffff';
       btn.style.color = '#000000';
-      btn.setAttribute('aria-label', 'Sign in with Oilgate ID');
-      btn.title = 'Oilgate ID';
+      btn.setAttribute('aria-label', 'Sign in with OG-ID');
+      btn.title = 'OG-ID';
     }
   };
 
@@ -550,11 +550,8 @@ function mountAccountUi() {
     const items = isOwner()
       ? (home ? `<a class="og-acct-item og-acct-item--primary" role="menuitem" href="${esc(home)}"><span>Open Back End</span><span aria-hidden="true">&rarr;</span></a>` : '')
       : `
-      <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>My Account &amp; Stays</span><span aria-hidden="true">&rarr;</span></a>
-      <a class="og-acct-item" role="menuitem" href="${accountSettingsHref}"><span>Account Settings (OG-ID)</span></a>
-      <button type="button" class="og-acct-item" role="menuitem" data-og-action="profile"><span>Profile &amp; Phone</span></button>
-      <button type="button" class="og-acct-item" role="menuitem" data-og-action="cards"><span>Saved Cards</span><span>${state.savedCards.length || ''}</span></button>
-      <button type="button" class="og-acct-item" role="menuitem" data-og-action="stays"><span>My Stays</span><span>${state.stays.length || ''}</span></button>`;
+      <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>Account Settings</span><span aria-hidden="true">&rarr;</span></a>
+      <a class="og-acct-item" role="menuitem" href="${accountSettingsHref}"><span>Manage OG-ID</span></a>`;
     menu.innerHTML = `
       <div class="og-acct-menu-head">
         ${avatarLg}
@@ -566,83 +563,6 @@ function mountAccountUi() {
       ${items}
       <button type="button" class="og-acct-item og-acct-item--danger" role="menuitem" data-og-action="signout"><span>Sign Out</span></button>
     `;
-  };
-  const openPanelModal = (panel) => {
-    closeMenu();
-    const p = state.profile || {};
-    if (panel === 'profile') {
-      modalBody.innerHTML = `
-        <div class="og-auth-head"><h2 class="og-auth-title">Profile &amp; Phone</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div>
-        <p class="og-auth-sub">Saved to your Oilgate ID and auto-filled at direct checkout.</p>
-        <form data-og-profile-form>
-          <div class="og-auth-field"><label for="og-p-name">Full name</label><input id="og-p-name" name="fullName" type="text" value="${esc(p.fullName || '')}" required></div>
-          <div class="og-auth-field"><label for="og-p-email">Email</label><input id="og-p-email" type="email" value="${esc(p.email || '')}" disabled></div>
-          <div class="og-auth-field"><label for="og-p-phone">Mobile phone</label><input id="og-p-phone" name="phone" type="tel" value="${esc(p.phone || '')}" placeholder="(330) 555-0142"></div>
-          <button type="submit" class="og-auth-submit">Save Profile</button>
-        </form>
-        <div class="og-auth-msg" data-og-prof-msg role="status" aria-live="polite"></div>
-      `;
-      modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
-      const pForm = modalBody.querySelector('[data-og-profile-form]');
-      const pMsg = modalBody.querySelector('[data-og-prof-msg]');
-      pForm?.addEventListener('submit', async e => {
-        e.preventDefault();
-        const token = await getToken();
-        if (!token) return openAuthModal('signin');
-        const fd = new FormData(pForm);
-        pMsg.className = 'og-auth-msg';
-        pMsg.textContent = 'Saving...';
-        try {
-          const res = await fetch(GUEST_PROFILE_URL, {
-            method: 'PATCH',
-            headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ fullName: fd.get('fullName'), phone: fd.get('phone') })
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Unable to save profile.');
-          state.profile = data.profile;
-          notify();
-          pMsg.className = 'og-auth-msg is-success';
-          pMsg.textContent = 'Profile saved.';
-        } catch (err) {
-          pMsg.className = 'og-auth-msg is-error';
-          pMsg.textContent = err?.message || 'Unable to save profile.';
-        }
-      });
-    } else if (panel === 'cards') {
-      const renderCards = () => {
-        const listHtml = state.savedCards.length
-          ? state.savedCards.map(c => `<div class="og-acct-card-row"><div><strong>${esc(c.brand.toUpperCase())}</strong> &bull;&bull;&bull;&bull; ${esc(c.last4)} <span style="color:#535c67">(${String(c.expMonth).padStart(2, '0')}/${esc(c.expYear)})</span></div><button type="button" class="og-acct-remove-btn" data-remove-pm="${esc(c.id)}">Remove</button></div>`).join('')
-          : '<p class="og-auth-sub">No saved cards yet. Check "Save card for future stays (Oilgate ID)" during checkout to save a card securely with Stripe.</p>';
-        modalBody.innerHTML = `<div class="og-auth-head"><h2 class="og-auth-title">Saved Cards</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div><div class="og-acct-list">${listHtml}</div>`;
-        modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
-        modalBody.querySelectorAll('[data-remove-pm]').forEach(rBtn => {
-          rBtn.addEventListener('click', async () => {
-            const token = await getToken();
-            if (!token) return;
-            rBtn.disabled = true;
-            const res = await fetch(`${GUEST_PROFILE_URL}?paymentMethodId=${encodeURIComponent(rBtn.getAttribute('data-remove-pm'))}`, {
-              method: 'DELETE',
-              headers: { 'Authorization': `Bearer ${token}` }
-            });
-            if (res.ok) {
-              const d = await res.json();
-              state.savedCards = d.savedCards || [];
-              notify();
-              renderCards();
-            }
-          });
-        });
-      };
-      renderCards();
-    } else if (panel === 'stays') {
-      const listHtml = state.stays.length
-        ? state.stays.map(s => `<div class="og-acct-card-row"><div><strong>${esc(PROP_NAMES[s.property_id] || s.property_id)}</strong><br><span style="color:#535c67">${esc(s.arrival)} to ${esc(s.departure)} &middot; ${esc(s.guests)} guests</span></div><span style="font-size:12px;font-weight:700;color:#012342">${esc(String(s.payment_status || '').replace(/_/g, ' '))}</span></div>`).join('')
-        : '<p class="og-auth-sub">No direct reservations found for this Oilgate ID email yet.</p>';
-      modalBody.innerHTML = `<div class="og-auth-head"><h2 class="og-auth-title">My Stays</h2><button type="button" class="og-auth-close" data-og-close aria-label="Close">&times;</button></div><div class="og-acct-list">${listHtml}</div>`;
-      modalBody.querySelector('[data-og-close]')?.addEventListener('click', closeModal);
-    }
-    backdrop.hidden = false;
   };
 
   btn?.addEventListener('click', () => {
@@ -656,18 +576,14 @@ function mountAccountUi() {
   menu?.addEventListener('click', e => {
     const item = e.target.closest('[data-og-action]');
     if (!item) return;
-    const action = item.getAttribute('data-og-action');
-    if (action === 'signout') {
+    if (item.getAttribute('data-og-action') === 'signout') {
       closeMenu();
       signOut();
-      return;
     }
-    openPanelModal(action);
   });
 
   document.addEventListener('click', e => { if (menu && !menu.hidden && wrap && !wrap.contains(e.target)) closeMenu(); });
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) closeModal(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeMenu(); closeModal(); } });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
 
   listeners.add(() => { renderButton(); if (menu && !menu.hidden) renderMenu(); });
   const uiSignOut = () => {
