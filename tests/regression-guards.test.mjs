@@ -355,8 +355,8 @@ test('17. Unified Card button + wallet selectors (Card, Apple Pay, Google Pay, P
   'account.html',
   ]) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.ok(html.includes('og-account.css?v=20261231acct3'), `${rel} must cache-bust og-account.css?v=20261231acct3`);
-    assert.ok(html.includes('og-account.js?v=20261231link1'), `${rel} must cache-bust og-account.js?v=20261231link1`);
+    assert.ok(html.includes('og-account.css?v=20261231ogid2'), `${rel} must cache-bust og-account.css?v=20261231ogid2`);
+    assert.ok(html.includes('og-account.js?v=20261231ogid2'), `${rel} must cache-bust og-account.js?v=20261231ogid2`);
   }
 });
 
@@ -503,7 +503,7 @@ test('24. Didit post-payment photo ID verification (pre-payment disclosure, SMS 
   assert.ok(up.includes('ID verification &amp; door code texts'), 'mobile phone label must disclose ID verification & door code texts');
   assert.ok(up.includes('data-up-didit-card'), 'post-payment Didit card container must exist');
   assert.ok(up.includes('1 quick step before check-in: Verify your photo ID (30 sec)'), 'post-payment Didit title must exist');
-  assert.ok(up.includes('Photo ID already verified on your Oilgate ID'), 'repeat Oilgate ID verified badge must exist');
+  assert.ok(up.includes('Photo ID already verified on your OG-ID'), 'repeat Oilgate ID verified badge must exist');
   assert.ok(up.includes('Verify Photo ID Now'), 'Didit CTA button must exist');
   assert.ok(up.includes("didit_return"), 'didit_return=1 polling flow must exist');
   assert.ok(css.includes('.up-didit-card'), 'universal-payments.css must style .up-didit-card');
@@ -543,7 +543,7 @@ test('26. DB-backed Guest Account page, Loyalty & Affiliate schema + Edge Functi
   const upJs = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
 
   assert.ok(acctHtml.includes('data-acct-root'), 'account.html must render [data-acct-root]');
-  assert.ok(acctHtml.includes('assets/account.js?v=20261231acct3'), 'account.html must load assets/account.js');
+  assert.ok(acctHtml.includes('assets/account.js?v=20261231ogid2'), 'account.html must load assets/account.js');
   assert.ok(acctJs.includes('https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account'), 'account.js must call live guest-account Edge Function');
   assert.ok(!/preview_signed_in|Jordan Taylor|example\.com/.test(acctJs), 'account.js must carry no sample guest');
   assert.ok(acctJs.includes('100 pts/$1 earned') && acctJs.includes('2,000 pts = $1 redeemed'), 'account.js must display exact loyalty rules');
@@ -583,7 +583,7 @@ test('27. Real Oilgate ID Rewards redemption, referral link capture, verified-on
   const sw = fs.readFileSync(path.join(ROOT, 'supabase/functions/stripe-webhook/index.ts'), 'utf8'); const lr = fs.readFileSync(path.join(ROOT, 'supabase/functions/_shared/loyalty-redemption.ts'), 'utf8'); assert.ok(cpi.includes('ovr_loyalty_accounts') && cpi.includes('reservePoints') && sw.includes('finalizePointsRedemption') && lr.includes('ovr_loyalty_ledger') && sw.includes('ovr_referrals'), 'create-payment-intent reserves balance and stripe-webhook finalizes redemption/referral atomically');
   assert.equal(acctJs.includes('Tier:'), false, 'account.js must not show unapproved Tier: Member pill');
   assert.equal(acctJs.includes('depositCents || 10000'), false, 'account.js must not hardcode $100 deposit fallback');
-  assert.ok(acctJs.includes('OG-ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify OG-ID Rewards branding and real referral stat labels');
+  assert.ok(acctJs.includes('OG-ID Rewards') && acctJs.includes('Friends Booked') && acctJs.includes('Completed &amp; Awarded'), 'account.js must unify Oilgate ID Rewards branding and real referral stat labels');
 });
 
 test('28. Canonical 3-tier security deposit matrix ($100 / $500 / $1,000) backed by ovr_deposit_policy_tiers wired end-to-end', () => {

@@ -1,9 +1,13 @@
 // Oilgate Vacation Rentals - Guest Account, Stays, Loyalty & Affiliate Portal
+// Signed out: the shared OG-ID card (./og-id.js). What an account may see is decided by the
+// guest-account function from the session token, never by this page.
+import { getOgIdClient, mountOgIdLoginCard } from './og-id.js?v=20261231ogid2';
 
 const GUEST_ACCOUNT_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account';
 const DIDIT_SESSION_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/didit-create-session';
 
 const GUEST_PROFILE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-profile';
+const ACCOUNT_WAIT_MS = 15000;
 
 const HOMES = [
   { label: 'Book Oakdale Unit 1', href: '/unit-1-at-oilgate-at-oakdale.html#availability', photo: '/assets/home-oakdale-1.webp', alt: 'Oakdale house from the front' },
@@ -145,24 +149,19 @@ async function profileApi(method, { body, query = '' } = {}) {
   return data;
 }
 
+let view = 0; // goes up with every new screen, so a late answer never draws over it
+
 function renderSignedOut(root) {
-  root.innerHTML = `
-    <section class="acct-gate" data-acct-signed-out>
-      <h2>Sign in with OG-ID</h2>
-      <p>View your upcoming Akron stays, smart-lock door code status, refundable security deposit tracker, OG-ID Rewards points, and personal referral link in one place.</p>
-      <div class="acct-gate-perks">
-        <div class="acct-perk"><strong>Stays &amp; Door Codes</strong><span>Photo ID badge, live refundable deposit status, and 2:45 PM smart-lock activation.</span></div>
-        <div class="acct-perk"><strong>OG-ID Rewards</strong><span>Included automatically with OG-ID &mdash; 100 pts/$1 earned, 2,000 pts = $1 redeemed, plus $25 Welcome Bonus.</span></div>
-        <div class="acct-perk"><strong>Refer &amp; Earn</strong><span>Share your personal link and earn 50,000 pts ($25) per completed stay.</span></div>
-      </div>
-      <div class="acct-gate-actions">
-        <button type="button" class="acct-btn acct-btn--primary" data-acct-signin>Sign in with OG-ID</button>
-        <button type="button" class="acct-btn acct-btn--outline" data-acct-signup>Create OG-ID</button>
-      </div>
-    </section>
-  `;
-  root.querySelector('[data-acct-signin]')?.addEventListener('click', () => window.OilgateAccount?.openAuthModal?.('signin'));
-  root.querySelector('[data-acct-signup]')?.addEventListener('click', () => window.OilgateAccount?.openAuthModal?.('signup'));
+  view += 1;
+  document.body.classList.add('acct-signin-view');
+  root.innerHTML = '<div class="acct-signin" data-acct-signed-out></div>';
+  mountOgIdLoginCard(root.querySelector('[data-acct-signed-out]'), { returnPath: '/account.html', inline: true });
+}
+
+/** A check that did not answer: offer Try Again. Never shown as signed out, never shows data. */
+function renderCheckFailed(root, retry = () => loadAndRender(root)) {
+  root.innerHTML = '<section class="acct-gate"><h2>Couldn&#39;t load your account</h2><div class="acct-gate-actions"><button type="button" class="acct-btn acct-btn--primary" data-acct-retry>Try Again</button></div></section>';
+  root.querySelector('[data-acct-retry]')?.addEventListener('click', retry);
 }
 
 function renderDashboard(root, data) {
@@ -316,8 +315,7 @@ function renderDashboard(root, data) {
   });
 
   root.querySelector('[data-acct-signout]')?.addEventListener('click', () => {
-    window.OilgateAccount?.signOut?.();
-    renderSignedOut(root);
+    window.OilgateAccount?.signOut?.(); // the change event below draws the signed-out screen
   });
 
   const verifyBtn = root.querySelector('[data-acct-verify-id]');
@@ -439,21 +437,28 @@ function leaveToBackEnd(root, home) {
 async function fetchAccount() {
   const token = await window.OilgateAccount?.getToken?.();
   if (!token) return null;
-  const res = await fetch(GUEST_ACCOUNT_URL, { headers: { 'Authorization': `Bearer ${token}` } });
-  if (res.status === 401) return null;
+  const res = await fetch(GUEST_ACCOUNT_URL, { headers: { 'Authorization': `Bearer ${token}` }, signal: AbortSignal.timeout?.(ACCOUNT_WAIT_MS) });
   const data = await res.json().catch(() => ({}));
-  const now = window.OilgateAccount.getState();
-  if (!now.signedIn && !now.owner) return null; // signed out while this was loading
   if (res.status === 403 && data.error === 'owner_account') return { owner: true, ownerHome: data.ownerHome };
-  if (!res.ok) throw new Error('Unable to load your account right now.');
+  if (!res.ok) throw new Error('account unavailable');
   return data;
 }
 
 async function loadAndRender(root) {
+  const mine = ++view;
+  document.body.classList.remove('acct-signin-view');
   root.innerHTML = skeletonHtml();
   try {
     const data = await fetchAccount();
-    if (!data) { renderSignedOut(root); return; }
+    if (mine !== view) return;
+    if (!data) {
+      // A saved session whose check did not answer is "try again", not "signed out".
+      const account = window.OilgateAccount?.getState?.();
+      if (account?.owner) return; // the account menu's next answer moves the owner on
+      if (account?.signedIn) renderCheckFailed(root);
+      else renderSignedOut(root);
+      return;
+    }
     if (data.owner) { leaveToBackEnd(root, data.ownerHome); return; }
     renderDashboard(root, data);
     // Links such as /account.html#cards: the section exists only now.
@@ -461,30 +466,40 @@ async function loadAndRender(root) {
     if (target) target.scrollIntoView();
     followPhotoId(root);
   } catch {
-    root.innerHTML = '<section class="acct-gate"><h2>Couldn&#39;t load your account</h2><div class="acct-gate-actions"><button type="button" class="acct-btn acct-btn--primary" data-acct-reload>Try Again</button></div></section>';
-    root.querySelector('[data-acct-reload]')?.addEventListener('click', () => window.location.reload());
+    if (mine === view) renderCheckFailed(root);
   }
 }
 
 function initAccountPage() {
   const root = document.querySelector('[data-acct-root]');
   if (!root) return;
-  let loadedForSignedIn = null;
+  let shownFor = null;
   const sync = () => {
     const account = window.OilgateAccount?.getState?.();
     if (account?.owner) {
+      // Only the server's answer on this load moves the owner; an old mark alone does not.
+      view += 1;
+      shownFor = null;
       if (account.ownerChecked) leaveToBackEnd(root, account.ownerHome);
+      else if (account.ownerAsked) renderCheckFailed(root, () => window.OilgateAccount.refreshProfile());
       return;
     }
     const since = root.querySelector('[data-acct-since]');
     if (since) since.textContent = memberSinceText();
-    const isSignedIn = Boolean(account?.signedIn);
-    if (loadedForSignedIn === isSignedIn) return;
-    loadedForSignedIn = isSignedIn;
-    loadAndRender(root);
+    const next = account?.signedIn ? `in:${account.user?.id || ''}` : 'out';
+    const named = shownFor === 'in:' && account?.signedIn; // same person, now with an id
+    const same = shownFor === next || named;
+    shownFor = next;
+    if (same) return;
+    if (account?.signedIn) loadAndRender(root);
+    else renderSignedOut(root);
   };
   window.addEventListener('og-account:changed', sync);
-  setTimeout(sync, 120);
+  sync();
+  // OG-ID was busy and has now renewed the session: carry on without another press.
+  getOgIdClient().then((client) => client.auth.onAuthStateChange((event) => {
+    if (event === 'TOKEN_REFRESHED') setTimeout(() => root.querySelector('[data-acct-retry]')?.click(), 0);
+  })).catch(() => { /* Try Again is still there */ });
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initAccountPage);

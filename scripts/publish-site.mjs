@@ -34,7 +34,7 @@ const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 export const isPaymentPage = (file) =>
   /^(payments|direct)\//.test(file) ||
   /^(deposit|account)\.(html|js|css)$/.test(file) ||
-  /(^|\/)(og-)?account\.js$/.test(file);
+  /(^|\/)(og-)?(account|id)\.js$/.test(file);
 
 // Decides what a publish should do. Pure, so the tests can cover every case.
 //   publicChanges    public files that differ between the live site and this commit
