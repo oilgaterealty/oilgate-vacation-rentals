@@ -67,7 +67,9 @@ test('publish: only a page we really saw go wrong counts as wrong', () => {
   assert.equal(judgeResponse({ status: 200, body, expected: Buffer.from('b') }), 'wrong');
   assert.equal(judgeResponse({ status: 404, body, expected: null }), 'wrong');
   assert.equal(judgeResponse({ status: 503, body, expected: null }), 'wrong');
-  assert.equal(judgeResponse({ status: 403, body, expected: null }), 'unknown');
+  assert.equal(judgeResponse({ status: 403, body, expected: null }), 'wrong');
+  assert.equal(judgeResponse({ status: 403, mitigated: 'challenge', body, expected: null }), 'unknown');
+  assert.equal(judgeResponse({ status: 429, body, expected: null }), 'unknown');
   assert.equal(judgeResponse({ status: 503, mitigated: 'challenge', body, expected: null }), 'unknown');
 });
 

@@ -53,13 +53,13 @@ try {
     Invoke-Checked 'Tests failed. Nothing was published.' { node --test @tests | Select-Object -Last 9 }
   }
 
-  $run = switch ($PSCmdlet.ParameterSetName) {
+  $publisherArgs = switch ($PSCmdlet.ParameterSetName) {
     'Check' { , @('status') }
     'Undo' { , @('undo', $Undo) }
     'Publish' { if ($Resume) { , @('publish', '--resume') } else { , @('publish') } }
   }
   $env:CLOUDFLARE_API_TOKEN = Get-OilgateSecret 'cloudflare-realty-pages-token'
-  Invoke-Checked 'It did not finish. Read the message above.' { node scripts/publish-site.mjs @run }
+  Invoke-Checked 'It did not finish. Read the message above.' { node scripts/publish-site.mjs @publisherArgs }
 } finally {
   Remove-Item Env:CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
   Set-Location $start

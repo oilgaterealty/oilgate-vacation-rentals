@@ -94,7 +94,7 @@ export function findDeployment(deployments, id) {
 // Compares one fetched file with the staged copy.
 // 'ok' | 'wrong' (bad or old content) | 'unknown' (blocked before we could see it)
 export function judgeResponse({ status, mitigated, body, expected }) {
-  if (mitigated || status === 403 || status === 429) return 'unknown';
+  if (mitigated || status === 429) return 'unknown';
   if (status !== 200) return 'wrong';
   if (expected && sha256(body) !== sha256(expected)) return 'wrong';
   return 'ok';
@@ -202,7 +202,7 @@ async function checkSite(deployment, staged, changed) {
       ]);
       if (own === 'wrong' || live === 'wrong') bad.push(file);
       // A page on the live address only proves it loads, so its own address has to match too.
-      else if (own !== 'ok' && (isPage || live !== 'ok')) unsure.push(file);
+      else if (live !== 'ok' || (isPage && own !== 'ok')) unsure.push(file);
     }));
   }
   return { bad, unsure, checked: files.length };
@@ -361,7 +361,7 @@ async function undo(id) {
     if ((await liveDeployment()).id !== target.id) await makeLive(target.id);
   }
   const seen = await look(`${LIVE_URL}/?undo=${target.short_id}`);
-  if (seen === 'wrong') throw new Error(`${target.short_id} is live, but the home page does not load.`);
+  if (seen !== 'ok') throw new Error(`${target.short_id} is live, but the home page ${seen === 'wrong' ? 'does not load' : 'could not be checked'}. Look at ${LIVE_URL}.`);
   say(`Undone. ${target.short_id} (${commitOf(target).slice(0, 7)}) is live again. It was ${now.short_id}. Reverting the bad change in main publishes by itself. After any other fix, run "Publish site" with undo left empty.`);
 }
 
