@@ -16,7 +16,12 @@ Oilgate Vacation Rentals runs **Option A with zero manual refunds on clean stays
    - Only when actual damage occurs does a host click **Pause Auto-Refund (Damage Claim)** (`action: "pause_claim_hold"`), setting `claim_hold = true` on `ovr_security_deposits` and blocking the automatic refund sweep.
    - Once `claim_hold = true`, the host can release/resume auto-refund (`release_claim_hold`), issue a partial/full claim refund (`resolve_partial_refund`), or retain the deposit with documented notes (`retain`).
    - Plain manual refunds on clean stays (`claim_hold = false`) are explicitly refused (HTTP `409`).
-5. **Standalone deposit links for Lodgify / OTA reservations:**
+5. **Links we send a guest: always make them with `scripts/guest-link.mjs`.**
+   - `node scripts/guest-link.mjs deposit B12345678` or `node scripts/guest-link.mjs quote B12345678`. For a quote to someone who is not in Lodgify yet, pass `--stay --checkin --checkout --guests --name --email --phone`.
+   - The link opens checkout with the home, dates, guest count, booking number, name, email and phone filled in, so the guest only accepts the terms and pays. The script lists anything we do not have. It needs `OVR_LINK_SECRET`, which can only make and open these links.
+   - The address holds one sealed code (`?g=...`). It shows no guest detail and stops working if changed. Name, email and phone come from Lodgify through the `guest-link` function when the guest opens it. A deposit link ends with the check-out day and a quote link with the check-in day. If a stay is extended, send a new one. No link is made for a deposit that is already paid or a quote whose dates are taken.
+   - Anyone holding the link can see that guest's name, email and phone, so send it only to the guest.
+6. **Older plain deposit links (still work, guest types their details):**
    - Send guests booked via Airbnb, Vrbo, Booking.com, or Lodgify to:
      `https://vacationrentals.oilgaterealty.com/direct/checkout.html?mode=deposit&reservation=<RESERVATION_ID>&stay=<603326|603323|728474>&channel=<airbnb|vrbo|booking_com|lodgify>&checkout=YYYY-MM-DD`
    - Optional query params: `&amount=100` (USD) or `&amountCents=10000`, `&checkin=YYYY-MM-DD` (or `arrival` / `departure`). A valid checkout date is required so `auto_refund_at` is scheduled automatically.

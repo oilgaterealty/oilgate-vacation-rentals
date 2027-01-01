@@ -7,6 +7,9 @@
  */
 
 import {
+  clearSignInDraft, createSignInHolds, isDefinitePaymentError, saveSignInDraft, signInReturnPath, takeSignInDraft
+} from '../assets/checkout-signin.js?v=20261231help1';
+import {
   PROPERTIES,
   formatUsd,
   DEFAULT_DEPOSIT_CENTS,
@@ -23,7 +26,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r8b';
+} from './payments-core.js?v=20261227r8d';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -259,6 +262,37 @@ function renderMethodButtons(wallets) {
     .join('');
 }
 
+// A link we send a guest carries one sealed code that says nothing by itself. The guest-link
+// function answers it with the stay and that guest's own details.
+export async function openGuestLink(search, endpoint, fetchImpl = fetch) {
+  const token = new URLSearchParams(search || '').get('g');
+  if (!token) return null;
+  const data = await fetchImpl(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token })
+  }).then(r => r.json()).catch(() => null);
+  if (!data?.ok) {
+    return {
+      ok: false,
+      retryable: !data || Boolean(data.retryable),
+      error: data?.error || 'We couldn\u2019t load your booking. Please try again.'
+    };
+  }
+  return {
+    ok: true,
+    guest: data.guest || {},
+    search: '?' + new URLSearchParams({
+      mode: data.kind === 'deposit' ? 'security_deposit_only' : 'stay_with_deposit',
+      stay: data.stay.propertyId,
+      checkin: data.stay.checkin,
+      checkout: data.stay.checkout,
+      ...(data.stay.guests >= 1 && data.stay.guests <= 6 ? { guests: String(data.stay.guests) } : {}),
+      ...(data.reservation ? { reservation: data.reservation, channel: data.channel } : {})
+    })
+  };
+}
+
 function checkoutReturnUrl(page, state) {
   const url = new URL(page, typeof window === 'undefined' ? undefined : window.location.href);
   url.hash = '';
@@ -281,6 +315,18 @@ export async function mountUniversalCheckout({
 } = {}) {
   if (!root) throw new Error('Checkout container element is required.');
 
+  // Signing in leaves this page. It is held from before the first await until the page has settled
+  // where the guest stands, and again from the first payment step until its definite answer.
+  const signInHolds = createSignInHolds();
+  const holdForPayment = (part) => signInHolds.hold(part, 'Your payment is being confirmed. Please wait a moment.');
+  let leaveForSignIn = () => {};
+  signInHolds.hold('loading', 'Checkout is still loading. Try again in a moment.');
+  window.addEventListener('ogid:leaving', (ev) => {
+    ev.detail.reason = signInHolds.reason();
+    if (ev.detail.reason) ev.preventDefault();
+    else leaveForSignIn(ev);
+  });
+
   const configUrl = root.getAttribute('data-config-url') || '../payments/payments-config.json';
   const pricesUrl = root.getAttribute('data-prices-url') || '../data/prices.json';
 
@@ -297,8 +343,23 @@ export async function mountUniversalCheckout({
       .catch(() => null));
 
   const validation = validatePaymentsConfig(resolvedConfig);
-  const urlParams = new URLSearchParams(window.location.search);
-  const urlMode = parseCheckoutUrlMode(window.location.search);
+  const guestLink = await openGuestLink(window.location.search, resolvedConfig.guestLinkEndpoint);
+  if (guestLink && !guestLink.ok) {
+    signInHolds.release('loading');
+    clearSignInDraft();
+    root.innerHTML = `
+      <div class="up-panel up-link-problem" role="alert">
+        <p>${escapeHtml(guestLink.error)}</p>
+        ${guestLink.retryable
+          ? '<button type="button" class="btn-reserve">Try again</button>'
+          : '<a class="btn-reserve" href="mailto:oilgaterealty@gmail.com">Email us</a>'}
+      </div>`;
+    root.querySelector('button')?.addEventListener('click', () => window.location.reload());
+    return { error: guestLink.error };
+  }
+  const pageSearch = guestLink ? guestLink.search : window.location.search;
+  const urlParams = new URLSearchParams(pageSearch);
+  const urlMode = parseCheckoutUrlMode(pageSearch);
 
   const checkoutMode = initialSelection?.checkoutMode || urlMode.checkoutMode || 'stay_with_deposit';
   const isDepositOnly = checkoutMode === 'security_deposit_only';
@@ -352,9 +413,9 @@ export async function mountUniversalCheckout({
       initialSelection?.depositAmountCents ||
       defaultDepositCents,
     autoRefundDelayHours,
-    guestName: '',
-    guestEmail: '',
-    guestPhone: '',
+    guestName: guestLink?.guest.name || '',
+    guestEmail: guestLink?.guest.email || '',
+    guestPhone: guestLink?.guest.phone || '',
     termsAccepted: false,
     saveCard: false,
     referralCode: '',
@@ -447,6 +508,7 @@ export async function mountUniversalCheckout({
     state.checkoutMode || 'stay_with_deposit', state.propertyId || '', state.arrival || '',
     state.departure || '', Number(state.guests || 2), state.lodgifyReservationId || ''
   ].join('|');
+  const guestLinkStay = guestLink ? checkoutSignature() : '';
   const savedAttempt = (() => {
     try {
       const tab = JSON.parse(window.sessionStorage?.getItem(OVR_ATTEMPT_KEY) || 'null');
@@ -599,7 +661,7 @@ export async function mountUniversalCheckout({
               <div data-up-fees-row hidden><dt data-up-fees-label>Property &amp; booking fees</dt><dd data-up-fees>$0.00</dd></div>
               <div data-up-tax-row ${isDepositOnly ? 'hidden' : ''}><dt>Estimated lodging &amp; local taxes</dt><dd data-up-tax>$0.00</dd></div>
               <div data-up-points-row hidden>
-                <dt data-up-points-label>Oilgate ID Rewards</dt>
+                <dt data-up-points-label>OG-ID Rewards</dt>
                 <dd class="up-free" data-up-points-discount>-$0.00</dd>
               </div>
               <div data-up-deposit-row ${includeDeposit || isDepositOnly ? '' : 'hidden'}>
@@ -612,7 +674,7 @@ export async function mountUniversalCheckout({
             <ul class="up-policy-bullets" data-up-policy-bullets>
               <li data-up-deposit-card ${includeDeposit || isDepositOnly ? '' : 'hidden'}>${DEPOSIT_POLICY_FALLBACK_NOTE}</li>
               <li>Check-in 3:00 PM &middot; Check-out 11:00 AM &middot; Door code sent at 2:45 PM.</li>
-              <li>Quick photo ID + selfie check required after booking before your door code activates (one-time for Oilgate ID guests).</li>
+              <li>Quick photo ID + selfie check required after booking before your door code activates (one-time for OG-ID guests).</li>
             </ul>
           </div>
         </aside>
@@ -631,8 +693,8 @@ export async function mountUniversalCheckout({
             <div class="up-section" data-up-guest-section>
               <h3 class="up-section-title">1. Guest details</h3>
               <div class="up-ogid-bar" data-up-ogid-bar>
-                <span data-up-ogid-status>Have an Oilgate ID? Sign in to pre-fill details &amp; save your card.</span>
-                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign in with Oilgate ID</button>
+                <span data-up-ogid-status>Have an OG-ID?</span>
+                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign In</button>
               </div>
               ${
                 isDepositOnly
@@ -677,7 +739,7 @@ export async function mountUniversalCheckout({
                 <label class="up-checkbox up-rewards-toggle">
                   <input type="checkbox" id="up-redeem-rewards" name="redeemRewards">
                   <span>
-                    <strong>Redeem Oilgate ID Rewards</strong>
+                    <strong>Redeem OG-ID Rewards</strong>
                     <span class="up-rewards-sub" data-up-rewards-sub>2,000 pts = $1 &middot; up to 100% of stay subtotal (refundable deposit stays separate).</span>
                   </span>
                 </label>
@@ -703,7 +765,7 @@ export async function mountUniversalCheckout({
                 <div class="up-save-card-row" data-up-save-card-wrap hidden>
                   <label class="up-checkbox">
                     <input type="checkbox" id="up-save-card" name="saveCard" checked>
-                    <span>Save card for future stays (Oilgate ID)</span>
+                    <span>Save card for future stays (OG-ID)</span>
                   </label>
                 </div>
               </div>
@@ -759,6 +821,12 @@ export async function mountUniversalCheckout({
   const nameInput = root.querySelector('#up-guest-name');
   const emailInput = root.querySelector('#up-guest-email');
   const phoneInput = root.querySelector('#up-guest-phone');
+  if (guestLink) {
+    nameInput.value = state.guestName;
+    emailInput.value = state.guestEmail;
+    phoneInput.value = state.guestPhone;
+    if (state.guestName && state.guestEmail && state.guestPhone) root.querySelector('[data-up-ogid-bar]').hidden = true;
+  }
   const referralInput = root.querySelector('#up-referral-code');
   const referralHintEl = root.querySelector('[data-up-referral-hint]');
   const rewardsBoxEl = root.querySelector('[data-up-rewards-box]');
@@ -766,6 +834,19 @@ export async function mountUniversalCheckout({
   const rewardsSubEl = root.querySelector('[data-up-rewards-sub]');
   const termsInput = root.querySelector('#up-terms');
   const msgEl = root.querySelector('[data-up-msg]');
+  // Back from a finished OG-ID sign-in for this same stay: put back what the guest had typed.
+  const signInDraft = takeSignInDraft(checkoutSignature());
+  if (signInDraft) {
+    for (const [key, input] of [
+      ['guestName', nameInput], ['guestEmail', emailInput], ['guestPhone', phoneInput],
+      ['referralCode', referralInput]
+    ]) {
+      if (!input || !signInDraft[key]) continue;
+      input.value = signInDraft[key];
+      state[key] = signInDraft[key];
+    }
+    if (signInDraft.selectedMethod) state.selectedMethod = signInDraft.selectedMethod;
+  }
   const returnStatusEl = root.querySelector('[data-up-return-status]');
   const diditCardEl = root.querySelector('[data-up-didit-card]');
   const OVR_LAST_BOOKING_KEY = 'ovr_last_booking';
@@ -928,8 +1009,15 @@ export async function mountUniversalCheckout({
       '<li><strong>Included:</strong> Free parking &amp; Wi-Fi</li></ul></div>';
   }
 
+  let paid = false; // the guest must not be sent back to a payment form
+  let paidBookingRef = '';
   function renderDiditCard(model = {}) {
     if (!diditCardEl) return;
+    paid = true;
+    paidBookingRef = String(model.bookingRef || '').trim().replace(/^pi_.*/, ''); // Stripe's own id stays here
+    // Only this page can ask again for a link that has not arrived.
+    if (model.preparing || model.retryLink) signInHolds.hold('photo-id', 'Your photo ID link is on its way. Please wait a moment.');
+    else signInHolds.release('photo-id');
     const status = String(model.status || 'pending').toLowerCase();
     const alreadyVerified = Boolean(model.alreadyVerified);
     const isVerified = alreadyVerified || status === 'approved';
@@ -947,7 +1035,7 @@ export async function mountUniversalCheckout({
 
     if (isVerified) {
       const subCopy = alreadyVerified
-        ? 'Photo ID already verified on your Oilgate ID &mdash; no extra check needed. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.'
+        ? 'Photo ID already verified on your OG-ID &mdash; no extra check needed. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.'
         : 'Your photo ID is verified and your stay is ready. Your smart-lock door code will activate automatically at 2:45 PM on check-in day.';
       diditCardEl.innerHTML =
         '<div class="up-didit-head"><span class="up-didit-confirmed is-verified">&#10003; Booking confirmed &middot; Photo ID Verified</span>' + refHtml + '</div>' +
@@ -1058,6 +1146,7 @@ export async function mountUniversalCheckout({
   }
 
   function showDatesUnderReview() {
+    paid = true;
     if (form) form.hidden = true;
     if (diditCardEl) diditCardEl.hidden = true;
     if (summaryAsideEl) summaryAsideEl.hidden = true;
@@ -1424,7 +1513,7 @@ export async function mountUniversalCheckout({
     state.effectiveTotalCents = effectiveTotalCents;
     state.redeemPoints = appliedPoints;
     if (pointsRow) pointsRow.hidden = appliedDiscountCents <= 0;
-    if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `Oilgate ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
+    if (pointsLabel && appliedPoints > 0) pointsLabel.textContent = `OG-ID Rewards (${appliedPoints.toLocaleString('en-US')} pts)`;
     if (pointsDiscountEl) pointsDiscountEl.textContent = `-${formatUsd(appliedDiscountCents)}`;
 
     const effectiveTotalStr = formatUsd(effectiveTotalCents);
@@ -1981,12 +2070,15 @@ export async function mountUniversalCheckout({
           }
           msgEl.textContent = '';
           msgEl.className = 'up-form-msg';
+          holdForPayment('wallet');
           event?.resolve?.({
             emailRequired: true,
             phoneNumberRequired: true
           });
         });
+        expressEl.on('cancel', () => signInHolds.release('wallet'));
         expressEl.on('confirm', async (ev) => {
+          holdForPayment('wallet');
           const bd = ev?.billingDetails || {};
           const evName = String(bd.name || '').trim();
           const evEmail = String(bd.email || '').trim();
@@ -1997,6 +2089,7 @@ export async function mountUniversalCheckout({
           if (!validateGuestInputs()) {
             msgEl.className = 'up-form-msg is-error';
             msgEl.textContent = 'Enter your full name, email, mobile phone, and accept the 18+ terms before confirming.';
+            signInHolds.release('wallet');
             return;
           }
           const prepRes = await runPreConfirmCheck(renderQuote(), {
@@ -2007,6 +2100,7 @@ export async function mountUniversalCheckout({
           if (!prepRes.ok) {
             msgEl.className = 'up-form-msg is-error';
             msgEl.textContent = prepRes.error;
+            signInHolds.release('wallet');
             return;
           }
           savePendingBookingContext(state.activeBookingRef || state.activeDepositRef);
@@ -2024,6 +2118,7 @@ export async function mountUniversalCheckout({
             }
           });
           if (error) {
+            if (isDefinitePaymentError(error)) signInHolds.release('wallet');
             if (isStripeCanceledError(error)) {
               clearCheckoutAttempt();
               state.activePaymentIntentId = null;
@@ -2101,6 +2196,8 @@ export async function mountUniversalCheckout({
     }
   };
 
+  let paypalUnsettled = false; // a capture was sent and PayPal has not given its final answer
+  let paypalRestarted = false; // declined, and PayPal's window is open again for the same order
   const mountPaypalVenmoButtons = async (quote) => {
     if (state.paypalMounted) return;
     const slot = root.querySelector('#up-paypal-venmo-slot');
@@ -2198,6 +2295,7 @@ export async function mountUniversalCheckout({
           } catch (_) {}
 
           const hideAllPaymentMethodsForPending = (message) => {
+            paypalUnsettled = true;
             const safeMsg = message || 'We are confirming your payment with PayPal. Please do not pay again.';
             returnStatusEl.hidden = false;
             returnStatusEl.className = 'up-status-banner is-info';
@@ -2254,6 +2352,7 @@ export async function mountUniversalCheckout({
               });
               captureData = await captureRes.json().catch(() => null);
               if (captureRes.status === 409 && captureData?.code === 'paypal_order_closed') {
+                paypalUnsettled = false;
                 if (methodGrid) methodGrid.hidden = false;
                 selectPaymentMethod('card');
                 scheduleStripeRefresh(0);
@@ -2264,6 +2363,7 @@ export async function mountUniversalCheckout({
                 captureRes.status === 422 &&
                 (captureData?.code === 'instrument_declined' || captureData?.restart === true)
               ) {
+                paypalUnsettled = false;
                 const declinedMsg = captureData?.error || 'Your payment method was declined. Nothing was charged. Please choose another funding source.';
                 returnStatusEl.hidden = false;
                 returnStatusEl.className = 'up-status-banner is-error';
@@ -2271,6 +2371,7 @@ export async function mountUniversalCheckout({
                 msgEl.className = 'up-form-msg is-error';
                 msgEl.textContent = declinedMsg;
                 if (typeof actions?.restart === 'function') {
+                  paypalRestarted = true;
                   return actions.restart();
                 }
                 return;
@@ -2298,6 +2399,7 @@ export async function mountUniversalCheckout({
                 break;
               }
               captureOk = true;
+              paypalUnsettled = false;
               break;
             } catch (_syncErr) {
               pendingAfterCapture = true;
@@ -2320,6 +2422,8 @@ export async function mountUniversalCheckout({
             return;
           }
 
+          paid = true;
+          for (const part of ['card', 'wallet']) signInHolds.release(part);
           const finalOrderId = captureData?.orderId || orderId || 'confirmed';
           const bookingRef = captureData?.bookingRef || finalOrderId;
           returnStatusEl.hidden = false;
@@ -2352,6 +2456,25 @@ export async function mountUniversalCheckout({
         }
       };
 
+      // Sign-in waits from the order on, until PayPal's definite answer or the guest closes its window.
+      const { createOrder, onApprove, onError } = sharedPaypalConfig;
+      let capturing = false;
+      const endPaypal = () => { if (!capturing) signInHolds.release('paypal'); };
+      sharedPaypalConfig.createOrder = async (...args) => {
+        holdForPayment('paypal');
+        try { return await createOrder(...args); } catch (err) { endPaypal(); throw err; }
+      };
+      sharedPaypalConfig.onApprove = async (...args) => {
+        capturing = true;
+        holdForPayment('paypal');
+        paypalUnsettled = paypalRestarted = false;
+        const answer = await onApprove(...args);
+        capturing = paypalUnsettled;
+        if (!paypalRestarted) endPaypal();
+        return answer;
+      };
+      sharedPaypalConfig.onCancel = endPaypal;
+      sharedPaypalConfig.onError = (err) => { endPaypal(); return onError(err); };
       const paypalButtons = paypal.FUNDING?.PAYPAL
         ? paypal.Buttons({ ...sharedPaypalConfig, fundingSource: paypal.FUNDING.PAYPAL })
         : paypal.Buttons(sharedPaypalConfig);
@@ -2381,7 +2504,7 @@ export async function mountUniversalCheckout({
     }
   };
 
-  // Oilgate ID sign-in & pre-fill wiring
+  // OG-ID sign-in & pre-fill wiring
   const ogidStatusEl = root.querySelector('[data-up-ogid-status]');
   const ogidSigninBtn = root.querySelector('[data-up-ogid-signin]');
   const saveCardWrap = root.querySelector('[data-up-save-card-wrap]');
@@ -2389,9 +2512,46 @@ export async function mountUniversalCheckout({
 
   if (ogidSigninBtn) {
     ogidSigninBtn.addEventListener('click', () => {
-      window.OilgateAccount?.openAuthModal?.('signin');
+      if (lastOgSignedIn) window.OilgateAccount?.refreshProfile?.();
+      else window.OilgateAccount?.openAuthModal?.('signin');
     });
   }
+
+  // Signing in happens on OG-ID, in this same tab. Right before leaving (from the button above or
+  // the account circle), keep what the guest typed and come back to this stay as it is now.
+  let leftForSignIn = false;
+  leaveForSignIn = (ev) => {
+    const stay = checkoutSignature();
+    const returnPath = signInReturnPath({
+      checkoutUrl: checkoutReturnUrl(window.location.href, { ...state, activeBookingRef: '', activeDepositRef: '' }),
+      pathname: window.location.pathname,
+      paid,
+      bookingRef: paidBookingRef,
+      isDepositOnly,
+      guestLink: guestLink && stay === guestLinkStay ? new URLSearchParams(window.location.search).get('g') : ''
+    });
+    ev.detail.returnPath = returnPath;
+    if (paid) return;
+    leftForSignIn = true;
+    saveSignInDraft({
+      guestName: nameInput.value,
+      guestEmail: emailInput.value,
+      guestPhone: phoneInput.value,
+      referralCode: referralInput?.value,
+      selectedMethod: state.selectedMethod
+    }, { stay, returnPath });
+    // The Back button on OG-ID finds the same stay too.
+    try { window.history.replaceState(window.history.state, '', returnPath); } catch { /* keep the address */ }
+  };
+  // The guest never left, or came back without signing in and the browser shows this page as it was.
+  window.addEventListener('ogid:stayed', () => clearSignInDraft());
+  window.addEventListener('pageshow', (ev) => {
+    if (!ev.persisted || !leftForSignIn) return;
+    leftForSignIn = false;
+    clearSignInDraft();
+    termsInput.checked = false;
+    state.termsAccepted = false;
+  });
 
   const GUEST_ACCOUNT_ENDPOINT = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account';
   const syncRewardsBox = () => {
@@ -2409,6 +2569,8 @@ export async function mountUniversalCheckout({
     }
   };
   let lastOgSignedIn = false;
+  const accountFilled = {}; // fields filled from the account, to clear again at Sign Out
+  let filledFor = ''; // whose account they came from
   let rewardsGeneration = 0;
   const fetchGuestRewardsBalance = async (generation) => {
     const current = () => lastOgSignedIn && generation === rewardsGeneration;
@@ -2439,16 +2601,29 @@ export async function mountUniversalCheckout({
 
   const applyOilgateAccountState = (acct, allowReinit = false) => {
     const signedIn = Boolean(acct?.signedIn);
+    const who = signedIn ? String(acct.user?.id || '') : '';
+    if (who !== filledFor) {
+      // Someone else, or nobody: what the last account filled in goes away.
+      for (const [key, input] of [['guestName', nameInput], ['guestEmail', emailInput], ['guestPhone', phoneInput]]) {
+        if (accountFilled[key] && input.value === accountFilled[key]) { input.value = ''; state[key] = ''; }
+        delete accountFilled[key];
+      }
+      filledFor = who;
+    }
     const changedAuth = signedIn !== lastOgSignedIn;
     lastOgSignedIn = signedIn;
     const generation = ++rewardsGeneration;
     const prof = acct?.profile;
     if (signedIn) {
       if (ogidStatusEl) {
-        const who = prof?.fullName || prof?.email || 'Oilgate ID';
-        ogidStatusEl.textContent = `Signed in with Oilgate ID (${who}) \u2014 details pre-filled.`;
+        // No name or email until the account check has succeeded.
+        if (prof) ogidStatusEl.textContent = `Signed in as ${prof.fullName || prof.email || 'your OG-ID'}`;
+        else ogidStatusEl.textContent = acct.checkFailed ? 'Couldn\u2019t load your OG-ID' : 'Loading your OG-ID';
       }
-      if (ogidSigninBtn) ogidSigninBtn.hidden = true;
+      if (ogidSigninBtn) {
+        ogidSigninBtn.hidden = Boolean(prof) || !acct.checkFailed;
+        ogidSigninBtn.textContent = 'Try Again';
+      }
       if (saveCardWrap) saveCardWrap.hidden = (state.selectedMethod || 'card') !== 'card';
       if (saveCardInput && changedAuth) {
         saveCardInput.checked = true;
@@ -2457,19 +2632,22 @@ export async function mountUniversalCheckout({
       if (prof?.fullName && !nameInput.value.trim()) {
         nameInput.value = prof.fullName;
         state.guestName = prof.fullName;
+        accountFilled.guestName = prof.fullName;
       }
       if (prof?.email && !emailInput.value.trim()) {
         emailInput.value = prof.email;
         state.guestEmail = prof.email;
+        accountFilled.guestEmail = prof.email;
       }
       if (prof?.phone && !phoneInput.value.trim()) {
         phoneInput.value = prof.phone;
         state.guestPhone = prof.phone;
+        accountFilled.guestPhone = prof.phone;
       }
       if (!isDepositOnly) fetchGuestRewardsBalance(generation);
     } else {
-      if (ogidStatusEl) ogidStatusEl.textContent = 'Have an Oilgate ID? Sign in to pre-fill details & save your card.';
-      if (ogidSigninBtn) ogidSigninBtn.hidden = false;
+      if (ogidStatusEl) ogidStatusEl.textContent = 'Have an OG-ID?';
+      if (ogidSigninBtn) { ogidSigninBtn.hidden = false; ogidSigninBtn.textContent = 'Sign In'; }
       if (saveCardWrap) saveCardWrap.hidden = true;
       state.saveCard = false;
       state.pointsBalance = 0;
@@ -2647,8 +2825,10 @@ export async function mountUniversalCheckout({
 
     msgEl.className = 'up-form-msg';
     msgEl.textContent = 'Checking availability\u2026';
+    holdForPayment('card');
     const prepRes = await runPreConfirmCheck(quote);
     if (!prepRes.ok) {
+      signInHolds.release('card');
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = prepRes.error;
       payBtn.disabled = false;
@@ -2676,6 +2856,7 @@ export async function mountUniversalCheckout({
         }
       });
       if (error) {
+        if (isDefinitePaymentError(error)) signInHolds.release('card');
         if (isStripeCanceledError(error)) {
           clearCheckoutAttempt();
           state.activePaymentIntentId = null;
@@ -2706,6 +2887,7 @@ export async function mountUniversalCheckout({
 
   const returnedClientSecretEarly = stripeReturnSecret || savedAttempt?.clientSecret;
   const isDiditReturn = urlParams.get('didit_return') === '1';
+  signInHolds.release('loading');
   if (!returnedClientSecretEarly) {
     renderQuote();
   }
@@ -2740,11 +2922,14 @@ export async function mountUniversalCheckout({
     const returnRef = urlParams.get('booking_ref') || urlParams.get('bookingRef') || loadPendingBookingContext()?.bookingRef || '';
     const returnSessionId = urlParams.get('verificationSessionId') || urlParams.get('sessionId') || '';
     const returnStatus = urlParams.get('status') || '';
-    pollDiditStatus(returnRef, { autoPoll: true, sessionId: returnSessionId, urlStatus: returnStatus });
+    signInHolds.hold('return', 'Your photo ID is being checked. Please wait a moment.');
+    pollDiditStatus(returnRef, { autoPoll: true, sessionId: returnSessionId, urlStatus: returnStatus })
+      .finally(() => signInHolds.release('return'));
   } else {
     // Item 2: check Stripe return payment_intent_client_secret FIRST before any quote or new payment.
     let stopForStripeReturn = false;
     if (returnedClientSecretEarly && resolvedConfig.stripePublishableKey) {
+      holdForPayment('return'); // let go only when Stripe has answered
       try {
         const StripeCtor = await loadExternalScript('https://js.stripe.com/v3/', 'stripe');
         const stripe = StripeCtor(resolvedConfig.stripePublishableKey);
@@ -2763,6 +2948,7 @@ export async function mountUniversalCheckout({
             if (previewBox) previewBox.hidden = true;
           };
           if (paymentIntent.status === 'succeeded') {
+            paid = true;
             returnStatusEl.hidden = false;
             returnStatusEl.className = 'up-status-banner is-success';
             returnStatusEl.textContent = isDepositOnly
@@ -2778,6 +2964,7 @@ export async function mountUniversalCheckout({
             } else {
               await triggerDiditVerification({ bookingRef, paymentIntentId: paymentIntent.id, totalCents: paymentIntent.amount_received || paymentIntent.amount });
             }
+            signInHolds.release('return');
             stopForStripeReturn = true;
           } else if (paymentIntent.status === 'processing') {
             returnStatusEl.hidden = false;
@@ -2787,6 +2974,8 @@ export async function mountUniversalCheckout({
             hideReturnControls();
             stopForStripeReturn = true;
           } else {
+            // Only a payment that surely failed lets the guest leave; any other answer keeps the hold.
+            if (['requires_payment_method', 'canceled'].includes(paymentIntent.status)) signInHolds.release('return');
             if (savedAttempt?.paymentIntentId === paymentIntent.id && savedAttempt.pointsRedeemed > 0) {
               stashPreviousPaymentIntent(paymentIntent.id);
             }

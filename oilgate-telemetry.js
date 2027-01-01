@@ -314,6 +314,7 @@
   }
 
   function mountFeedbackWidget() {
+    if (FEEDBACK_OFF) return; // Get Help in the account menu replaced it
     if (!document.body || shouldHideFeedback() || document.getElementById('og-vision-fb-btn')) return;
     var style = document.createElement('style');
     style.textContent = [
