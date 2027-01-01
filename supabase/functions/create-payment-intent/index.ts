@@ -684,13 +684,17 @@ export async function handleCreatePaymentIntent(
         prepDepositCents = calculateSecurityDepositCents(valid.nights, prepTiers.tiers, prepTiers.source).depositAmountCents;
       }
       let prepPtsDisc = 0;
+      let prepPtsRedeemed = 0;
       const bkPtsRes = await fetchImpl(
         `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&select=points_discount_cents,points_redeemed&limit=1`,
         { headers: prepDbHdrs }
       ).catch(() => null);
       if (bkPtsRes?.ok) {
         const bkPtsRows = (await bkPtsRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-        if (bkPtsRows[0]) prepPtsDisc = Math.max(0, Math.floor(Number(bkPtsRows[0].points_discount_cents || 0)));
+        if (bkPtsRows[0]) {
+          prepPtsDisc = Math.max(0, Math.floor(Number(bkPtsRows[0].points_discount_cents || 0)));
+          prepPtsRedeemed = Math.max(0, Math.floor(Number(bkPtsRows[0].points_redeemed || 0)));
+        }
       }
       prepTotalCents = Math.max(50, prepStayTotalCents - prepPtsDisc + prepDepositCents);
       prepQuote = {
@@ -698,7 +702,7 @@ export async function handleCreatePaymentIntent(
         currency: 'USD', roomRateCents: stayPrice.roomRateCents, nightlyRateCents: stayPrice.effectiveNightlyCents,
         discountCents: stayPrice.discountCents, discountName: stayPrice.discountName, feesCents: stayPrice.feesCents,
         lodgingSubtotalCents: stayPrice.lodgingSubtotalCents, taxCents: stayPrice.taxCents, estimatedTaxCents: stayPrice.taxCents,
-        stayTotalCents: prepStayTotalCents, pointsDiscountCents: prepPtsDisc, depositAmountCents: prepDepositCents, totalCents: prepTotalCents
+        stayTotalCents: prepStayTotalCents, pointsDiscountCents: prepPtsDisc, pointsRedeemed: prepPtsRedeemed, depositAmountCents: prepDepositCents, totalCents: prepTotalCents
       };
     }
 

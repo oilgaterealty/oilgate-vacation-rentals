@@ -792,3 +792,300 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(depOverride.depositAmountCents, 25000);
   assert.equal(depOverride.depositRule.tier, 'override');
 });
+
+test('prepare_confirm 409 price_changed includes integer pointsRedeemed in prepQuote and renderQuote preserves server points deduction', async () => {
+  const { handleCreatePaymentIntent } = await import('../supabase/functions/create-payment-intent/index.ts');
+
+  const SUPABASE_URL = 'https://fake-supabase.local';
+  const makeEnv = () => {
+    const vars = {
+      SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: 'fake-service-role-key',
+      STRIPE_SECRET_KEY: 'sk_test_fake_prep_quote',
+      STRIPE_MODE: 'test',
+      LODGIFY_API_KEY: 'ldg_fake_prep_quote'
+    };
+    return (k) => vars[k];
+  };
+
+  const runPrepareConfirm = async ({ pointsDiscountCents, pointsRedeemed, expectedTotalCents }) => {
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://api.stripe.com/v1/payment_intents/pi_test_old_123')) {
+        return new Response(JSON.stringify({
+          id: 'pi_test_old_123',
+          status: 'requires_payment_method',
+          amount: expectedTotalCents
+        }), { status: 200 });
+      }
+      if (u.includes('/v2/availability/')) {
+        const parsed = new URL(u);
+        return new Response(JSON.stringify([{
+          property_id: 603326,
+          periods: [{ start: parsed.searchParams.get('start'), end: parsed.searchParams.get('end'), available: 1 }]
+        }]), { status: 200 });
+      }
+      if (u.includes('/v2/quote/603326')) {
+        // Updated Lodgify rate: $420 room + $51.45 tax = $471.45 (47145 cents)
+        return new Response(JSON.stringify([{
+          property_id: 603326,
+          date_arrival: '2027-03-10',
+          date_departure: '2027-03-13',
+          currency_code: 'USD',
+          amount_gross: 471.45,
+          room_types: [{
+            room_type_id: 670117,
+            people: 2,
+            price_types: [
+              { type: 0, subtotal: 420, prices: [{ amount: 420 }] },
+              { type: 4, subtotal: 51.45, prices: [{ amount: 51.45 }] }
+            ]
+          }]
+        }]), { status: 200 });
+      }
+      if (u.startsWith(`${SUPABASE_URL}/rest/v1/ovr_bookings`) && u.includes('select=points_discount_cents,points_redeemed')) {
+        return new Response(JSON.stringify([{
+          points_discount_cents: pointsDiscountCents,
+          points_redeemed: pointsRedeemed
+        }]), { status: 200 });
+      }
+      // Deposit tiers, local overlap, peer checks -> empty arrays
+      return new Response('[]', { status: 200 });
+    };
+
+    const req = new Request('https://example.test/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'prepare_confirm',
+        paymentIntentId: 'pi_test_old_123',
+        checkoutMode: 'stay_with_deposit',
+        propertyId: '603326',
+        arrival: '2027-03-10',
+        departure: '2027-03-13',
+        guests: 2,
+        guestName: 'Test Guest',
+        guestEmail: 'guest@example.invalid',
+        expectedTotalCents,
+        attemptKey: 'att-prep-quote-test'
+      })
+    });
+    return handleCreatePaymentIntent(req, {
+      env: makeEnv(),
+      fetchImpl,
+      now: () => new Date('2027-02-01T12:00:00Z')
+    });
+  };
+
+  // Case 1: booking with redeemed loyalty points (10,000 pts = $5.00 discount)
+  const resWithPoints = await runPrepareConfirm({
+    pointsDiscountCents: 500,
+    pointsRedeemed: 10000,
+    expectedTotalCents: 50000
+  });
+  const bodyWithPoints = await resWithPoints.json();
+  assert.equal(resWithPoints.status, 409, JSON.stringify(bodyWithPoints));
+  assert.equal(bodyWithPoints.code, 'price_changed');
+  assert.equal(bodyWithPoints.quote.pointsDiscountCents, 500);
+  assert.equal(bodyWithPoints.quote.pointsRedeemed, 10000);
+  assert.equal(Number.isInteger(bodyWithPoints.quote.pointsRedeemed), true);
+  // 47145 stay - 500 points + 10000 deposit = 56645
+  assert.equal(bodyWithPoints.quote.totalCents, 56645);
+
+  // Verify renderQuote honors prepQuote points instead of falling back to local state.pointsBalance
+  const renderQuoteSrc = checkoutSrc.slice(
+    checkoutSrc.indexOf('const renderQuote = () => {'),
+    checkoutSrc.indexOf('const validateGuestInputs = () => {')
+  );
+  const runRenderQuote = (stateObj) => {
+    const els = new Map();
+    const getEl = (sel) => {
+      if (!els.has(sel)) els.set(sel, { textContent: '', hidden: false, className: '' });
+      return els.get(sel);
+    };
+    const root = { querySelector: getEl };
+    const computeQuote = () => calculateStayQuote({
+      propertyId: '603326',
+      arrival: '2027-03-10',
+      departure: '2027-03-13',
+      guests: 2,
+      includeDeposit: true,
+      serverQuote: stateObj.serverQuote,
+      now: new Date('2027-02-01T12:00:00Z')
+    });
+    const fn = Function(
+      'PROPERTIES', 'syncFallbackLinks', 'formatStayNightsLabel',
+      'state', 'root', 'isDepositOnly', 'computeQuote', 'formatUsd', 'formatWholeOrUsd',
+      'formatDepositRowLabel', 'formatDepositPolicyNote', 'heroLeadEl', 'btnTotal', 'msgEl',
+      'setPaymentControlsDisabled', 'PRICE_UNAVAILABLE_MESSAGE',
+      renderQuoteSrc + '\nreturn renderQuote();'
+    );
+    const quoteOut = fn(
+      PROPERTIES, () => {}, (q) => `${q.nights} nights`,
+      stateObj, root, false, computeQuote,
+      (c) => '$' + (Number(c || 0) / 100).toFixed(2),
+      (c) => '$' + (Number(c || 0) / 100).toFixed(2),
+      () => 'Refundable Security Deposit',
+      () => '',
+      null, null, { textContent: '', className: '', classList: { contains: () => false } },
+      () => {},
+      'Price unavailable'
+    );
+    return { quoteOut, els };
+  };
+
+  // Local pointsBalance is 20,000 ($10) which differs from server's 10,000 ($5); renderQuote must keep server's 10,000 / $5
+  const stateWithPoints = {
+    serverQuote: bodyWithPoints.quote,
+    redeemRewards: true,
+    pointsBalance: 20000,
+    quoteStatus: 'ready',
+    quoteError: ''
+  };
+  const renderedWithPoints = runRenderQuote(stateWithPoints);
+  assert.equal(renderedWithPoints.quoteOut.pointsDiscountCents, 500);
+  assert.equal(renderedWithPoints.quoteOut.pointsRedeemed, 10000);
+  assert.equal(renderedWithPoints.quoteOut.totalCents, 56645);
+  assert.equal(stateWithPoints.pointsDiscountCents, 500);
+  assert.equal(stateWithPoints.redeemPoints, 10000);
+  assert.equal(stateWithPoints.effectiveTotalCents, 56645);
+
+  // Case 2: edge case with zero loyalty points
+  const resZeroPoints = await runPrepareConfirm({
+    pointsDiscountCents: 0,
+    pointsRedeemed: 0,
+    expectedTotalCents: 50000
+  });
+  assert.equal(resZeroPoints.status, 409);
+  const bodyZeroPoints = await resZeroPoints.json();
+  assert.equal(bodyZeroPoints.quote.pointsDiscountCents, 0);
+  assert.equal(bodyZeroPoints.quote.pointsRedeemed, 0);
+  assert.equal(bodyZeroPoints.quote.totalCents, 57145);
+
+  const stateZeroPoints = {
+    serverQuote: bodyZeroPoints.quote,
+    redeemRewards: true,
+    pointsBalance: 0,
+    quoteStatus: 'ready',
+    quoteError: ''
+  };
+  const renderedZero = runRenderQuote(stateZeroPoints);
+  assert.equal(renderedZero.quoteOut.pointsDiscountCents, 0);
+  assert.equal(renderedZero.quoteOut.pointsRedeemed, 0);
+  assert.equal(renderedZero.quoteOut.totalCents, 57145);
+});
+
+test('runPreConfirmCheck 409 price_changed stashes superseded PaymentIntent and clears activePaymentIntentId before renderQuote', async () => {
+  const attemptHelpersSrc = checkoutSrc.slice(
+    checkoutSrc.indexOf("const OVR_ATTEMPT_KEY = 'ovr_checkout_attempt_v1';"),
+    checkoutSrc.indexOf('const clearCheckoutAttempt = () => {')
+  );
+  const preConfirmSrc = checkoutSrc.slice(
+    checkoutSrc.indexOf('const runPreConfirmCheck = async (quoteObj, overrides = {}) => {'),
+    checkoutSrc.indexOf('const initializeStripeElements = async () => {')
+  );
+
+  const makeHarness = ({ initialPiId, initialAttempt }) => {
+    const storage = new Map();
+    if (initialAttempt) {
+      storage.set('ovr_checkout_attempt_v1', JSON.stringify(initialAttempt));
+    }
+    const fakeWindow = {
+      localStorage: {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: (k) => storage.delete(k)
+      },
+      OilgateAccount: { getToken: async () => null }
+    };
+    const state = {
+      activePaymentIntentId: initialPiId,
+      checkoutMode: 'stay_with_deposit',
+      propertyId: '603326',
+      arrival: '2027-03-10',
+      departure: '2027-03-13',
+      guests: 2,
+      guestName: 'Test Guest',
+      guestEmail: 'guest@example.invalid',
+      guestPhone: '3305550101',
+      referralCode: '',
+      saveCard: false,
+      serverQuote: null,
+      quoteStatus: 'idle',
+      quoteError: '',
+      priceChangeNotice: '',
+      pendingPriceConfirmation: false
+    };
+    const events = [];
+    const fakeFetch = async () => new Response(JSON.stringify({
+      ok: false,
+      code: 'price_changed',
+      error: 'Your stay price just updated. Please review the new total and confirm again.',
+      quote: {
+        stayTotalCents: 47145,
+        pointsDiscountCents: 500,
+        pointsRedeemed: 10000,
+        depositAmountCents: 10000,
+        totalCents: 56645
+      }
+    }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+
+    const fn = Function(
+      'window', 'fetch', 'state', 'resolvedConfig', 'isDepositOnly', 'normalizeGuestName',
+      'renderQuote', 'clearCheckoutAttempt', 'initializeStripeElements',
+      attemptHelpersSrc + '\n' + preConfirmSrc + '\nreturn { runPreConfirmCheck, readCheckoutAttempt, getOrUpdateCheckoutAttempt, stashPreviousPaymentIntent };'
+    );
+
+    const api = fn(
+      fakeWindow,
+      fakeFetch,
+      state,
+      { paymentIntentEndpoint: 'https://fake.local/create-payment-intent' },
+      false,
+      (v) => String(v || '').trim(),
+      () => {
+        events.push({
+          event: 'renderQuote',
+          activePaymentIntentId: state.activePaymentIntentId,
+          stashedPrevious: JSON.parse(storage.get('ovr_checkout_attempt_v1') || 'null')?.previousPaymentIntentId || ''
+        });
+      },
+      () => {},
+      async () => {}
+    );
+    return { ...api, state, storage, events };
+  };
+
+  const cartSig = 'stay_with_deposit|603326|2027-03-10|2027-03-13|2|';
+  const h = makeHarness({
+    initialPiId: 'pi_test_superseded_001',
+    initialAttempt: {
+      cartSig,
+      attemptKey: 'att-price-change-1',
+      paymentIntentId: 'pi_test_superseded_001',
+      previousPaymentIntentId: ''
+    }
+  });
+
+  const out = await h.runPreConfirmCheck({ totalCents: 50000, depositAmountCents: 10000 });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, 'price_changed');
+  assert.equal(h.state.activePaymentIntentId, null);
+  assert.equal(h.state.pendingPriceConfirmation, true);
+  assert.equal(h.state.serverQuote.pointsRedeemed, 10000);
+  assert.equal(h.events.length, 1);
+  // Active PI must already be stashed and cleared before renderQuote() runs
+  assert.equal(h.events[0].activePaymentIntentId, null);
+  assert.equal(h.events[0].stashedPrevious, 'pi_test_superseded_001');
+
+  // Next retry via initializeStripeElements reads previousPaymentIntentId from getOrUpdateCheckoutAttempt
+  const nextAttempt = h.getOrUpdateCheckoutAttempt(cartSig);
+  assert.equal(nextAttempt.attemptKey, 'att-price-change-1');
+  assert.equal(nextAttempt.previousPaymentIntentId, 'pi_test_superseded_001');
+
+  // Edge case: stashPreviousPaymentIntent with empty/null PI does not corrupt attempt storage
+  h.stashPreviousPaymentIntent(null);
+  h.stashPreviousPaymentIntent('');
+  assert.equal(h.readCheckoutAttempt().previousPaymentIntentId, 'pi_test_superseded_001');
+});
+
