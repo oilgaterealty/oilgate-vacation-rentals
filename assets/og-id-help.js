@@ -2,7 +2,7 @@
 // Ported from oilgate-ai/src/components/og-id/og-id-help.tsx (change it there first). Reports go to
 // the OG-ID hub's support list. The page address is sent without its query, codes or guest links.
 
-import { OGID_PUBLIC_KEY, OG_ID_SUPABASE_URL } from './og-id.js?v=20261231help1';
+import { OGID_PUBLIC_KEY, OG_ID_SUPABASE_URL } from './og-id.js?v=20261231phones1';
 
 export const OG_ID_HELP_LABEL = 'Get Help / Report Issue';
 const MAX_MESSAGE = 2000;

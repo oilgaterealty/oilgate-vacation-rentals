@@ -45,7 +45,7 @@ test('Finding 22a: stage-site.mjs --dry-run excludes all .md, dotfiles, tests, s
   assert.match(dryOut, /DRY RUN ONLY/);
   assert.match(dryOut, /Staged public files:/);
   assert.match(dryOut, /Checkout asset version: 20261227r8/);
-  assert.match(dryOut, /Functions changed \(9\): .*guest-link/);
+  assert.match(dryOut, /Functions changed \(10\): .*guest-link.*stay-quote.*stripe-webhook/);
   assert.match(dryOut, /Stage plan \(base 373e5f2\)/);
   assert.doesNotMatch(dryOut, /Separate workflow change: .*ovr-auto-refund-deposits\.yml/);
 });

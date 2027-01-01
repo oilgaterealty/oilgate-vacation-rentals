@@ -479,3 +479,10 @@ test('one manifest named Oilgate Vacation Rentals, real icon sizes, linked from 
     assert.equal((read(rel).match(/rel="manifest"/g) || []).length, 1, rel);
   }
 });
+
+test('Install App is for phones and tablets, never a computer, whatever the window width', () => {
+  const on = (userAgent, maxTouchPoints = 0, turns = false) => [360, 1440].map((innerWidth) => install.isPhoneOrTablet({ innerWidth, navigator: { userAgent, maxTouchPoints }, matchMedia: (q) => ({ matches: maxTouchPoints > 1 && q === '(pointer: coarse)' }), ...(turns ? { orientation: 0 } : {}) }));
+  const linux = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+  for (const [ua, touch, turns] of [['Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 5], ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari', 5], ['Mozilla/5.0 (Linux; Android 10; K) Chrome/131.0.0.0 Safari/537.36', 10], [linux, 10, true]]) assert.deepEqual(on(ua, touch, turns), [true, true], ua);
+  for (const [ua, touch, turns] of [['Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0], ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 10], ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0], ['Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) Chrome/131.0.0.0', 10], [linux, 10, false]]) assert.deepEqual(on(ua, touch, turns), [false, false], ua);
+});
