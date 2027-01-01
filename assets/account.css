@@ -643,3 +643,36 @@
   }
 }
 .acct-stay-addr{margin:3px 0 4px;font-size:13.5px;color:#012342;line-height:1.4}
+
+/* Signed out: only the header and the shared OG-ID card, all on one screen. */
+.acct-signin-view {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.acct-signin-view > header.top {
+  position: relative;
+  background: #012342;
+}
+
+.acct-signin-view > .acct-main {
+  flex: 1;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.acct-signin-view > .acct-main > [data-acct-root] {
+  width: 400px;
+  max-width: 100%;
+}
+
+.acct-signin-view > .acct-banner,
+.acct-signin-view > footer {
+  display: none;
+}

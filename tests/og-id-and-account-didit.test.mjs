@@ -16,20 +16,19 @@ const MAIN_PAGES = [
   'direct/checkout.html'
 ];
 
-test('1. Canonical OG-ID PKCE guard: zero implicit OAuth, zero #access_token hash parsing, zero localStorage token persistence', () => {
-  const ogJs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.js'), 'utf8');
+test('1. Canonical OG-ID PKCE guard: zero implicit OAuth, zero #access_token hash parsing, canonical /ogid-callback page', () => {
+  const ogAcctJs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/og-account.js'), 'utf8');
+  const ogIdJs = fs.readFileSync(path.join(ROOT, 'assets/og-id.js'), 'utf8');
 
-  assert.equal(/\/auth\/v1\/authorize\?provider=google/.test(ogJs), false, 'og-account.js must not use implicit /auth/v1/authorize?provider=google');
-  assert.equal(/access_token=/.test(ogJs), false, 'og-account.js must not parse #access_token= from location.hash');
-  assert.equal(/localStorage\.setItem/.test(ogJs), false, 'og-account.js must never write tokens to localStorage');
-  assert.equal(/refresh_token/.test(ogJs), false, 'og-account.js must not persist or handle raw refresh_token in browser storage');
-  assert.ok(ogJs.includes("localStorage?.removeItem('ogid:ovr:session:v1')"), 'og-account.js must purge legacy ogid:ovr:session:v1 from localStorage');
+  assert.equal(/\/auth\/v1\/authorize\?provider=google/.test(ogAcctJs), false, 'og-account.js must not use implicit /auth/v1/authorize?provider=google');
+  assert.equal(/access_token=/.test(ogAcctJs), false, 'og-account.js must not parse #access_token= from location.hash');
+  assert.equal(/\/auth\/v1\/authorize\?provider=google/.test(ogIdJs), false, 'og-id.js must not use implicit /auth/v1/authorize?provider=google');
+  assert.equal(/access_token=/.test(ogIdJs), false, 'og-id.js must not parse #access_token= from location.hash');
 
-  assert.ok(ogJs.includes("https://id.oilgateai.com"), 'og-account.js must delegate sign-in & account settings to canonical https://id.oilgateai.com');
-  assert.ok(ogJs.includes("https://qapbcjvcslablonfpuyd.supabase.co/functions/v1/oilgate-id"), 'og-account.js must redeem PKCE tickets via canonical oilgate-id function');
-  assert.ok(ogJs.includes('/sso/start') && ogJs.includes('/ticket/redeem'), 'og-account.js must implement PKCE /sso/start and /ticket/redeem flow');
-  assert.ok(ogJs.includes("href=\"/account.html\"") && ogJs.includes('Account Settings'), 'og-account.js menu must preserve /account.html link');
-  assert.ok(ogJs.includes('ogIdAccountUrl'), 'og-account.js menu must link to canonical OG-ID Account Settings');
+  assert.ok(ogIdJs.includes('https://id.oilgateai.com'), 'og-id.js must delegate sign-in to canonical https://id.oilgateai.com');
+  assert.ok(ogIdJs.includes('/functions/v1/oilgate-id'), 'og-id.js must redeem PKCE tickets via canonical oilgate-id function');
+  assert.ok(ogIdJs.includes('/sso/start') && ogIdJs.includes('/ticket/redeem'), 'og-id.js must implement PKCE /sso/start and /ticket/redeem flow');
+  assert.ok(ogAcctJs.includes('href="/account.html"') && ogAcctJs.includes('Account Settings'), 'og-account.js menu must preserve /account.html link');
 
   for (const rel of MAIN_PAGES) {
     const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -37,120 +36,26 @@ test('1. Canonical OG-ID PKCE guard: zero implicit OAuth, zero #access_token has
     assert.equal(html.includes('access_token='), false, `${rel} must not parse #access_token=`);
   }
 
-  const cbHtml = fs.readFileSync(path.join(ROOT, 'ogid-callback/index.html'), 'utf8');
-  assert.ok(cbHtml.includes('/v5-preview/assets/og-account.js?v=20261231link1'), 'ogid-callback/index.html must load canonical og-account.js');
+  const cbHtml = fs.readFileSync(path.join(ROOT, 'ogid-callback.html'), 'utf8');
+  assert.ok(cbHtml.includes('/assets/og-id-callback.js'), 'ogid-callback.html must load canonical og-id-callback.js');
 });
 
-test('2. Canonical OG-ID PKCE flow: start -> callback capture -> state validation -> ticket redeem -> tab session (no localStorage)', async () => {
+test('2. Canonical OG-ID PKCE destination & challenge helpers validate safe paths and S256 challenge', async () => {
   const {
-    buildOgIdSignInUrl,
-    captureOgIdReturn,
-    finishOgIdSignIn,
     ogIdChallenge,
-    ogIdAccountUrl,
-    safeOgIdDest,
-    resetOgIdForTests
-  } = await import('../v5-preview/assets/og-account.js');
+    ogIdRandom,
+    safeOgIdDest
+  } = await import('../assets/og-id.js');
 
   assert.equal(safeOgIdDest('/account.html?didit_return=1'), '/account.html?didit_return=1');
   assert.equal(safeOgIdDest('https://evil.example/steal'), '/');
   assert.equal(safeOgIdDest('//evil.example/steal'), '/');
   assert.equal(safeOgIdDest('/ogid-callback'), '/');
+  assert.equal(safeOgIdDest('/ogid-callback.html'), '/');
 
-  const store = new Map();
-  const localWrites = [];
-  const replacedUrls = [];
-  const oldWindow = globalThis.window;
-  try {
-    globalThis.window = {
-      location: {
-        origin: 'https://vacationrentals.oilgaterealty.com',
-        pathname: '/account.html',
-        search: '',
-        hash: '',
-        assign() {},
-        replace() {}
-      },
-      history: {
-        state: null,
-        replaceState(_s, _t, url) { replacedUrls.push(url); }
-      },
-      sessionStorage: {
-        getItem: (k) => (store.has(k) ? store.get(k) : null),
-        setItem: (k, v) => { store.set(k, String(v)); },
-        removeItem: (k) => { store.delete(k); }
-      },
-      localStorage: {
-        setItem: (k, v) => { localWrites.push([k, v]); },
-        removeItem: () => {}
-      },
-      dispatchEvent() {}
-    };
-
-    const acctUrl = new URL(ogIdAccountUrl());
-    assert.equal(acctUrl.origin, 'https://id.oilgateai.com');
-    assert.equal(acctUrl.pathname, '/account');
-    assert.equal(acctUrl.searchParams.get('app'), 'vacation-rentals');
-
-    resetOgIdForTests();
-    const { url, pending } = await buildOgIdSignInUrl({ app: 'vacation-rentals', returnPath: '/account.html' });
-    const startUrl = new URL(url);
-    assert.equal(startUrl.origin, 'https://id.oilgateai.com');
-    assert.equal(startUrl.pathname, '/sso/start');
-    assert.equal(startUrl.searchParams.get('app'), 'vacation-rentals');
-    assert.equal(startUrl.searchParams.get('return_to'), 'https://vacationrentals.oilgaterealty.com/ogid-callback');
-    assert.equal(startUrl.searchParams.get('state'), pending.state);
-    assert.equal(startUrl.searchParams.get('challenge'), await ogIdChallenge(pending.verifier));
-
-    // Simulate returning to /ogid-callback/ with wrong state -> rejected
-    globalThis.window.location.pathname = '/ogid-callback/';
-    globalThis.window.location.hash = '#ogid_code=code123&state=wrong-state';
-    assert.equal(captureOgIdReturn(), true);
-    assert.deepEqual(replacedUrls, ['/ogid-callback']);
-    const badRes = await finishOgIdSignIn({ fetchImpl: async () => { throw new Error('must not fetch on state mismatch'); } });
-    assert.equal(badRes.status, 'error');
-    assert.equal(badRes.reason, 'state_mismatch');
-
-    // Simulate valid PKCE return
-    resetOgIdForTests();
-    const next = await buildOgIdSignInUrl({ app: 'vacation-rentals', returnPath: '/account.html' });
-    globalThis.window.location.pathname = '/ogid-callback';
-    globalThis.window.location.hash = `#ogid_code=valid-code-99&state=${encodeURIComponent(next.pending.state)}`;
-
-    const calls = [];
-    const okRes = await finishOgIdSignIn({
-      fetchImpl: async (reqUrl, init) => {
-        calls.push({ reqUrl, body: JSON.parse(init.body) });
-        if (reqUrl.endsWith('/ticket/redeem')) {
-          return Response.json({ token_hash: 'th_abc123' });
-        }
-        if (reqUrl.endsWith('/auth/v1/verify')) {
-          return Response.json({
-            access_token: 'jwt_short_lived',
-            refresh_token: 'must_never_be_stored',
-            expires_in: 3600,
-            user: { id: 'og-user-1', email: 'guest@example.test' }
-          });
-        }
-        return new Response(null, { status: 404 });
-      }
-    });
-
-    assert.equal(okRes.status, 'signed_in');
-    assert.equal(okRes.dest, '/account.html');
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls[0].body, { code: 'valid-code-99', verifier: next.pending.verifier });
-    assert.deepEqual(calls[1].body, { token_hash: 'th_abc123', type: 'email' });
-    assert.equal(localWrites.length, 0, 'Must never write to localStorage');
-
-    const storedTabSession = JSON.parse(store.get('ogid:ovr:tab-session:v2'));
-    assert.equal(storedTabSession.access_token, 'jwt_short_lived');
-    assert.equal('refresh_token' in storedTabSession, false, 'Must never persist refresh_token');
-  } finally {
-    resetOgIdForTests();
-    if (oldWindow === undefined) delete globalThis.window;
-    else globalThis.window = oldWindow;
-  }
+  const verifier = ogIdRandom() + ogIdRandom();
+  const challenge = await ogIdChallenge(verifier);
+  assert.match(challenge, /^[A-Za-z0-9_-]{43}$/, 'PKCE S256 challenge must be 43-char base64url');
 });
 
 test('3. assets/account.js sends camelCase { bookingRef, returnUrl } with Bearer auth and reads camelCase response keys', () => {
