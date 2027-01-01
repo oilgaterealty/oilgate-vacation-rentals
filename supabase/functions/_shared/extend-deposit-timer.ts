@@ -3,6 +3,7 @@
 // Non-blocking: never fails payment confirmation or Lodgify sync.
 import { cleanGuestPhone, isValidGuestEmail, normalizeGuestEmail, normalizeGuestName } from './lodgify.ts';
 import { safeLog } from './safe-error.ts';
+import { resolveServerAutoRefundDelayHours } from './stay-price.ts';
 
 export interface ExtendDepositTimerBooking {
   property_id?: unknown;
@@ -36,9 +37,17 @@ function isIsoDate(raw: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === raw;
 }
 
-export function computeAutoRefundAtIso(checkoutDate: string): string {
+export function computeAutoRefundAtIso(
+  checkoutDate: string,
+  delayHours?: number,
+  env?: (key: string) => string | undefined
+): string {
+  const getEnv = env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
+  const resolvedHours = typeof delayHours === 'number' && Number.isInteger(delayHours) && delayHours >= 1
+    ? delayHours
+    : resolveServerAutoRefundDelayHours(getEnv('OVR_AUTO_REFUND_DELAY_HOURS'));
   const baseMs = Date.parse(`${checkoutDate}T16:00:00.000Z`);
-  return new Date(baseMs + 48 * 3_600_000).toISOString();
+  return new Date(baseMs + resolvedHours * 3_600_000).toISOString();
 }
 
 function lastTenDigits(raw: unknown): string {
@@ -65,9 +74,11 @@ export function depositGuestMatchesBooking(
 ): boolean {
   const depEmail = normEmail(deposit.guest_email);
   const bkgEmail = normEmail(booking.guest_email);
-  if (depEmail && bkgEmail && depEmail === bkgEmail) return true;
   const depPhone = lastTenDigits(deposit.guest_phone);
   const bkgPhone = lastTenDigits(booking.guest_phone);
+  if (depEmail && bkgEmail && depEmail !== bkgEmail) return false;
+  if (depPhone && bkgPhone && depPhone !== bkgPhone) return false;
+  if (depEmail && bkgEmail && depEmail === bkgEmail) return true;
   if (depPhone && bkgPhone && depPhone === bkgPhone) return true;
   const depName = normName(deposit.guest_name);
   const bkgName = normName(booking.guest_name);
@@ -82,8 +93,10 @@ export async function extendDepositTimerIfExtension(params: {
   booking: ExtendDepositTimerBooking;
   fetchImpl?: typeof fetch;
   nowIso?: string;
+  autoRefundDelayHours?: number;
+  env?: (key: string) => string | undefined;
 }): Promise<ExtendDepositTimerResult> {
-  const { supabaseUrl, dbHeaders, checkoutMode, booking, fetchImpl = fetch, nowIso = new Date().toISOString() } = params;
+  const { supabaseUrl, dbHeaders, checkoutMode, booking, fetchImpl = fetch, nowIso = new Date().toISOString(), autoRefundDelayHours, env } = params;
   try {
     if (String(checkoutMode || '').trim() !== 'stay_only') return { action: 'skipped_not_stay_only' };
     const propertyId = String(booking.property_id ?? '').trim();
@@ -120,7 +133,7 @@ export async function extendDepositTimerIfExtension(params: {
     if (departure <= currentCheckout) {
       return { action: 'already_extended', depositId: targetId, depositRef: targetRef, previousCheckoutDate: currentCheckout, newCheckoutDate: currentCheckout };
     }
-    const newAutoRefundAt = computeAutoRefundAtIso(departure);
+    const newAutoRefundAt = computeAutoRefundAtIso(departure, autoRefundDelayHours, env);
     const patchRes = await fetchImpl(
       `${supabaseUrl}/rest/v1/ovr_security_deposits?id=eq.${encodeURIComponent(targetId)}&deposit_status=eq.collected&checkout_date=eq.${encodeURIComponent(currentCheckout)}`,
       {

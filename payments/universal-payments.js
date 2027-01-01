@@ -26,7 +26,7 @@ import {
   buildLodgifyFallbackUrl,
   getAkronTodayIso,
   formatStayNightsLabel
-} from './payments-core.js?v=20261227r8d';
+} from './payments-core.js?v=20261227r8e';
 
 let stripeScriptPromise = null;
 let paypalScriptPromise = null;
@@ -703,8 +703,8 @@ export async function mountUniversalCheckout({
             <div class="up-section" data-up-guest-section>
               <h3 class="up-section-title">1. Guest details</h3>
               <div class="up-ogid-bar" data-up-ogid-bar>
-                <span data-up-ogid-status>Have an OG-ID?</span>
-                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign In</button>
+                <span data-up-ogid-status>Save this stay &amp; earn loyalty points</span>
+                <button type="button" class="up-ogid-link" data-up-ogid-signin>Sign in or create an OG-ID</button>
               </div>
               ${
                 isDepositOnly
@@ -803,7 +803,7 @@ export async function mountUniversalCheckout({
             <div class="up-terms-row">
               <label class="up-checkbox">
                 <input type="checkbox" id="up-terms" name="termsAccepted" required>
-                <span>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM &ndash; 10 AM), refundable security deposit terms, and post-booking photo ID check.</span>
+                <span data-up-terms-copy>I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM &ndash; 10 AM), refundable security deposit terms, and post-booking photo ID check.</span>
               </label>
               <p class="up-field-error" id="up-err-terms" hidden></p>
             </div>
@@ -835,7 +835,7 @@ export async function mountUniversalCheckout({
     nameInput.value = state.guestName;
     emailInput.value = state.guestEmail;
     phoneInput.value = state.guestPhone;
-    if (state.guestName && state.guestEmail && state.guestPhone) root.querySelector('[data-up-ogid-bar]').hidden = true;
+    // Keep OG-ID bar visible on prefilled /p/ links when signed out so guests can save their stay & earn points.
   }
   const referralInput = root.querySelector('#up-referral-code');
   const referralHintEl = root.querySelector('[data-up-referral-hint]');
@@ -1479,6 +1479,12 @@ export async function mountUniversalCheckout({
     if (depositCard) depositCard.hidden = !showDeposit;
     if (depositLabel) depositLabel.textContent = formatDepositRowLabel(quote.depositRule);
     root.querySelector('[data-up-deposit]').textContent = quote.formatted.securityDeposit || '$0.00';
+    const termsCopyEl = root.querySelector('[data-up-terms-copy]');
+    if (termsCopyEl) {
+      termsCopyEl.textContent = showDeposit
+        ? 'I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM \u2013 10 AM), refundable security deposit terms, and post-booking photo ID check.'
+        : 'I am at least 18 years old and agree to the Akron house rules (smoke-free, pet-free, quiet hours 10 PM \u2013 10 AM) and post-booking photo ID check.';
+    }
     if (depositCard && showDeposit) {
       depositCard.textContent = formatDepositPolicyNote(quote.depositAmountCents, quote.depositRule);
     }
@@ -2662,8 +2668,8 @@ export async function mountUniversalCheckout({
       }
       if (!isDepositOnly) fetchGuestRewardsBalance(generation);
     } else {
-      if (ogidStatusEl) ogidStatusEl.textContent = 'Have an OG-ID?';
-      if (ogidSigninBtn) { ogidSigninBtn.hidden = false; ogidSigninBtn.textContent = 'Sign In'; }
+      if (ogidStatusEl) ogidStatusEl.textContent = 'Save this stay & earn loyalty points';
+      if (ogidSigninBtn) { ogidSigninBtn.hidden = false; ogidSigninBtn.textContent = 'Sign in or create an OG-ID'; }
       if (saveCardWrap) saveCardWrap.hidden = true;
       state.saveCard = false;
       state.pointsBalance = 0;

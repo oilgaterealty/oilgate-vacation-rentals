@@ -392,3 +392,51 @@ test('Cash App Pay is enabled for stay_only custom quotes and stripe-webhook syn
   assert.match(whSrc, /modeMeta === 'stay_with_deposit' \|\| modeMeta === 'stay_only'/);
   assert.match(whSrc, /syncPaidBookingToLodgify\(/);
 });
+
+test('unauthenticated stay_only or includeDeposit=false cannot waive deposit without sealed token', async () => {
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/v2/availability/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326,
+        periods: [{ start: '2027-02-10', end: '2027-02-12', available: 1 }]
+      }]), { status: 200 });
+    }
+    if (u.includes('/v2/quote/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326, date_arrival: '2027-02-10', date_departure: '2027-02-12',
+        currency_code: 'USD', amount_gross: 330,
+        room_types: [{
+          room_type_id: LODGIFY_ROOM_TYPES['603326'].roomTypeId, people: 2,
+          price_types: [
+            { type: 0, subtotal: 250 },
+            { type: 2, subtotal: 50 },
+            { type: 4, subtotal: 30 }
+          ]
+        }]
+      }]), { status: 200 });
+    }
+    if (u.includes('ovr_deposit_tiers')) return new Response('[]', { status: 200 });
+    throw new Error('Unexpected fetch: ' + u);
+  };
+  const qs = new URLSearchParams({
+    propertyId: '603326', arrival: '2027-02-10', departure: '2027-02-12', guests: '2',
+    mode: 'stay_only', includeDeposit: 'false'
+  });
+  const res = await handleStayQuote(new Request(`http://localhost/stay-quote?${qs}`), {
+    fetchImpl: mockFetch, env: (k) => ENV[k], now: () => NOW, bypassRateLimit: true
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.checkoutMode, 'stay_with_deposit');
+  assert.equal(body.waiveDeposit, false);
+  assert.ok(body.depositAmountCents > 0);
+  assert.equal(body.totalCents, body.stayTotalCents + body.depositAmountCents);
+
+  const cpiSrc = fs.readFileSync(new URL('../supabase/functions/create-payment-intent/index.ts', import.meta.url), 'utf8');
+  assert.match(cpiSrc, /prepModeRaw === 'stay_only' \? 'stay_with_deposit' : prepModeRaw/);
+  assert.match(cpiSrc, /requestedMode === 'stay_only' \? 'stay_with_deposit' : requestedMode/);
+  assert.match(cpiSrc, /hasCustomQuote \? 'custom_quote' : 'lodgify'/);
+  const pcoSrc = fs.readFileSync(new URL('../supabase/functions/paypal-create-order/index.ts', import.meta.url), 'utf8');
+  assert.match(pcoSrc, /if \(checkoutMode === 'stay_only'\) checkoutMode = 'stay_with_deposit'/);
+});

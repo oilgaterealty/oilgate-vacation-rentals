@@ -183,6 +183,8 @@ export async function handlePaypalCreateOrder(
   const guestLinkToken = String(body.guestLinkToken || body.guestLink || '').trim();
   let checkoutMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
   if (!VALID_MODES.has(checkoutMode)) return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
+  // Gate stay_only behind a verified sealed waiveDeposit token (fall back to stay_with_deposit).
+  if (checkoutMode === 'stay_only') checkoutMode = 'stay_with_deposit';
 
   const propertyId = String(body.propertyId || '').trim();
   const propMap = LODGIFY_ROOM_TYPES[propertyId];

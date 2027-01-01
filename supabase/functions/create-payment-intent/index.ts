@@ -572,7 +572,8 @@ export async function handleCreatePaymentIntent(
     if (!VALID_MODES.has(prepModeRaw)) {
       return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
     }
-    let prepMode = prepModeRaw as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+    // Gate stay_only behind a verified sealed waiveDeposit token (fall back to stay_with_deposit).
+    let prepMode = (prepModeRaw === 'stay_only' ? 'stay_with_deposit' : prepModeRaw) as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
     const prepGuestLinkToken = String(body.guestLinkToken || body.guestLink || '').trim();
     const prepPropId = String(body.propertyId || '').trim();
     if (!PROPERTIES[prepPropId]) {
@@ -822,7 +823,8 @@ export async function handleCreatePaymentIntent(
   if (!VALID_MODES.has(requestedMode)) {
     return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
   }
-  let checkoutMode = requestedMode as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+  // Gate stay_only behind a verified sealed waiveDeposit token (fall back to stay_with_deposit).
+  let checkoutMode = (requestedMode === 'stay_only' ? 'stay_with_deposit' : requestedMode) as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
   const guestLinkToken = String(body.guestLinkToken || body.guestLink || '').trim();
   if (checkoutMode === 'security_deposit_only') fetchImpl = boundedDepositFetch(fetchImpl);
 
@@ -873,6 +875,7 @@ export async function handleCreatePaymentIntent(
   let depositAttemptSuffix = '';
   let depositRule: DepositRule | null = null;
   let totalCents = 0;
+  let hasCustomQuote = false;
 
   if (checkoutMode === 'security_deposit_only') {
     const depDates = validateDepositOnlyDates({ arrival, departure, now });
@@ -966,7 +969,8 @@ export async function handleCreatePaymentIntent(
         );
       }
     }
-    const stayPrice = sealedOverride?.ok && sealedOverride.hasCustomPricing
+    hasCustomQuote = Boolean(sealedOverride?.ok && sealedOverride.hasCustomPricing);
+    const stayPrice = hasCustomQuote
       ? computeCustomStayPrice(sealedOverride.claims, { propertyId, roomTypeId: LODGIFY_ROOM_TYPES[propertyId].roomTypeId, arrival, departure, nights, guests }, lodgifyPrice && lodgifyPrice.ok ? lodgifyPrice : null)
       : lodgifyPrice!;
 
@@ -1060,7 +1064,7 @@ export async function handleCreatePaymentIntent(
   }
 
   const authoritativeQuote = {
-    source: checkoutMode === 'security_deposit_only' ? 'deposit_tiers' : 'lodgify',
+    source: checkoutMode === 'security_deposit_only' ? 'deposit_tiers' : (hasCustomQuote ? 'custom_quote' : 'lodgify'),
     propertyId,
     arrival: arrival || null,
     departure: departure || null,

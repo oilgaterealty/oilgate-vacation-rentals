@@ -143,6 +143,17 @@ test('deposit timer extension matches guest, bumps +48h@16:00Z, ignores non-matc
 test('webhook wiring, _redirects, and stage-site allow-list', () => {
   assert.ok(fs.readFileSync(new URL('../supabase/functions/stripe-webhook/index.ts', import.meta.url), 'utf8').includes('extendDepositTimerIfExtension'));
   assert.ok(fs.readFileSync(new URL('../supabase/functions/_shared/paypal-capture.ts', import.meta.url), 'utf8').includes('extendDepositTimerIfExtension'));
-  assert.ok(fs.readFileSync(new URL('../_redirects', import.meta.url), 'utf8').includes('/p/* /direct/checkout.html?g=:splat 302'));
+  assert.ok(fs.readFileSync(new URL('../_redirects', import.meta.url), 'utf8').includes('/p/* /p-go 200'));
   assert.equal(isAllowListedPublicFile('_redirects'), true);
+});
+
+test('depositGuestMatchesBooking rejects conflicting email or phone even when name matches', () => {
+  const dep = { guest_email: 'Jimar@Test.com', guest_phone: '+1 (330) 555-0199', guest_name: 'Jimar Johnson' };
+  assert.equal(depositGuestMatchesBooking(dep, { guest_email: 'other@test.com', guest_name: 'Jimar Johnson' }), false);
+  assert.equal(depositGuestMatchesBooking(dep, { guest_phone: '3305559999', guest_name: 'Jimar Johnson' }), false);
+  assert.equal(depositGuestMatchesBooking(dep, { guest_email: 'jimar@test.com', guest_phone: '3305559999', guest_name: 'Jimar Johnson' }), false);
+  assert.equal(depositGuestMatchesBooking(dep, { guest_email: 'other@test.com', guest_phone: '3305550199', guest_name: 'Jimar Johnson' }), false);
+  assert.equal(depositGuestMatchesBooking(dep, { guest_email: 'jimar@test.com', guest_phone: '3305550199', guest_name: 'Jimar Johnson' }), true);
+  assert.equal(computeAutoRefundAtIso('2027-01-02', undefined, (k) => (k === 'OVR_AUTO_REFUND_DELAY_HOURS' ? '72' : undefined)), '2027-01-05T16:00:00.000Z');
+  assert.equal(computeAutoRefundAtIso('2027-01-02', 24), '2027-01-03T16:00:00.000Z');
 });

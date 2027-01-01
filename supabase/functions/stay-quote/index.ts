@@ -182,7 +182,8 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
   const modeParam = (url.searchParams.get('checkoutMode') || url.searchParams.get('mode') || 'stay_with_deposit').trim().toLowerCase();
   const isDepositOnly = modeParam === 'security_deposit_only';
   const guestLinkToken = (url.searchParams.get('guestLinkToken') || url.searchParams.get('g') || '').trim();
-  let includeDeposit = modeParam !== 'stay_only' && url.searchParams.get('includeDeposit') !== 'false';
+  // Only a verified sealed waiveDeposit guest link may waive the security deposit.
+  let includeDeposit = true;
 
   if (isDepositOnly) {
     const cleanProp = String(propertyId || '').trim();
