@@ -655,7 +655,8 @@ export async function handleCreatePaymentIntent(
         prepSealed = await resolveSealedQuoteOverride({
           token: prepGuestLinkToken,
           linkSecret: getEnv('OVR_LINK_SECRET') || '',
-          propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: valid.guests, now
+          propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: valid.guests, now,
+          supabaseUrl: requiredDbUrl, serviceRoleKey: requiredDbKey, fetchImpl
         });
         if (!prepSealed.ok) {
           return jsonResponse({ ok: false, code: prepSealed.code, error: prepSealed.error }, prepSealed.status, origin);
@@ -919,7 +920,8 @@ export async function handleCreatePaymentIntent(
       sealedOverride = await resolveSealedQuoteOverride({
         token: guestLinkToken,
         linkSecret: getEnv('OVR_LINK_SECRET') || '',
-        propertyId, arrival, departure, guests, now
+        propertyId, arrival, departure, guests, now,
+        supabaseUrl: getEnv('SUPABASE_URL') || '', serviceRoleKey: getEnv('SUPABASE_SERVICE_ROLE_KEY') || '', fetchImpl
       });
       if (!sealedOverride.ok) {
         return jsonResponse({ ok: false, code: sealedOverride.code, error: sealedOverride.error }, sealedOverride.status, origin);

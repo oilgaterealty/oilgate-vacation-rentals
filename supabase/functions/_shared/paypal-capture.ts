@@ -23,6 +23,7 @@ import {
 } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { computeCustomStayPrice, needsLodgifyQuoteForCustom, resolveSealedQuoteOverride } from '../_shared/guest-link.ts';
+import { extendDepositTimerIfExtension } from '../_shared/extend-deposit-timer.ts';
 import { derivePaypalRefs, verifyOrderBinding } from '../_shared/paypal-binding.ts';
 import { boundedDepositFetch, depositAvailable, depositBusy, depositRetry, lockDeposit } from './deposit-checkout.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp } from './op-journal.ts';
@@ -614,6 +615,9 @@ export async function handlePaypalCaptureOrder(
               fetchImpl,
               { nowMs: now.getTime(), getEnv }
             );
+            if (checkoutMode === 'stay_only') {
+              await extendDepositTimerIfExtension({ supabaseUrl, dbHeaders, checkoutMode, booking: existingRow, fetchImpl, nowIso });
+            }
             return jsonResponse({
               ok: true,
               alreadyCaptured: true,
@@ -840,7 +844,8 @@ export async function handlePaypalCaptureOrder(
         sealedOverride = await resolveSealedQuoteOverride({
           token: guestLinkToken,
           linkSecret: getEnv('OVR_LINK_SECRET') || '',
-          propertyId, arrival, departure, guests, now
+          propertyId, arrival, departure, guests, now,
+          supabaseUrl, serviceRoleKey, fetchImpl
         });
         if (!sealedOverride.ok) {
           return jsonResponse({ error: sealedOverride.error, code: sealedOverride.code }, sealedOverride.status, origin);
@@ -1594,6 +1599,9 @@ export async function handlePaypalCaptureOrder(
         fetchImpl,
         { nowMs: now.getTime(), getEnv }
       );
+      if (checkoutMode === 'stay_only') {
+        await extendDepositTimerIfExtension({ supabaseUrl, dbHeaders, checkoutMode, booking: bookingRow, fetchImpl, nowIso });
+      }
     } catch {
       safeLog('error', { op: 'paypal_capture_lodgify_sync', status: 503, code: 'lodgify_sync_exception', id: orderId });
       lodgifySync = { action: 'retry_pending' };

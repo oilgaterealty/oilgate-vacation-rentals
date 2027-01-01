@@ -277,7 +277,8 @@ export async function handlePaypalCreateOrder(
       sealedOverride = await resolveSealedQuoteOverride({
         token: guestLinkToken,
         linkSecret: getEnv('OVR_LINK_SECRET') || '',
-        propertyId, arrival, departure, guests, now
+        propertyId, arrival, departure, guests, now,
+        supabaseUrl, serviceRoleKey, fetchImpl
       });
       if (!sealedOverride.ok) {
         return jsonResponse({ error: sealedOverride.error, code: sealedOverride.code }, sealedOverride.status, origin);

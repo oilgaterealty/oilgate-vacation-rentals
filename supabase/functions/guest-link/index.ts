@@ -5,7 +5,7 @@
 import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
 import {
   cleanGuest, hasCustomQuotePricing, MAX_CLEANING_FEE_CENTS, MAX_CUSTOM_NIGHTLY_CENTS, MAX_CUSTOM_ROOM_RATE_CENTS, MAX_TAX_RATE_BPS,
-  openGuestLinkToken, readLodgifyBooking, sanitizeQuoteLabel, sealGuestLink,
+  openGuestLinkToken, readLodgifyBooking, resolveGuestLinkToken, sanitizeQuoteLabel, sealGuestLink, storeGuestLinkRecord,
   type GuestDetails, type GuestLinkKind, type LodgifyGuestBooking, type StayDetails
 } from '../_shared/guest-link.ts';
 
@@ -128,7 +128,16 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
   if (!body || typeof body !== 'object') return json({ ok: false, error: 'Invalid JSON body.' }, 400, origin);
 
   if (body.action !== 'create') {
-    const claims = await openGuestLinkToken(String(body.token || ''), linkSecret);
+    const resolved = await resolveGuestLinkToken(String(body.token || ''), {
+      supabaseUrl: env('SUPABASE_URL') || '',
+      serviceRoleKey: env('SUPABASE_SERVICE_ROLE_KEY') || '',
+      fetchImpl,
+      nowMs
+    });
+    if (!resolved.ok) {
+      return json({ ok: false, code: resolved.code, ...(resolved.retryable ? { retryable: true } : {}), error: resolved.error }, resolved.status, origin);
+    }
+    const claims = await openGuestLinkToken(resolved.sealedToken, linkSecret);
     if (!claims) return json({ ok: false, code: 'link_invalid', error: 'This link isn\u2019t complete. Please open it again from your message.' }, 404, origin);
     if (claims.exp * 1000 <= nowMs) return json({ ok: false, code: 'link_expired', error: 'This link has expired. Message us for a new one.' }, 410, origin);
 
@@ -266,13 +275,28 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
     ...(trRes.value !== undefined ? { taxRateBps: trRes.value } : {}),
     ...(label ? { label } : {})
   }, linkSecret);
+  const expiresAtIso = new Date(expMs).toISOString();
+  const stored = await storeGuestLinkRecord({
+    supabaseUrl: env('SUPABASE_URL') || '',
+    serviceRoleKey: env('SUPABASE_SERVICE_ROLE_KEY') || '',
+    sealedToken: token,
+    kind,
+    propertyId: stay.propertyId,
+    expiresAtIso,
+    fetchImpl
+  });
+  if (!stored.ok) {
+    return json({ ok: false, code: stored.code, retryable: true, error: stored.error }, stored.status, origin);
+  }
   const missing = (['name', 'email', 'phone'] as const).filter((k) => !guest[k]);
   const createdMode = kind === 'deposit' ? 'security_deposit_only' : (waiveDeposit ? 'stay_only' : 'stay_with_deposit');
   const createdCustomQuote = rrRes.value !== undefined || nrRes.value !== undefined || cfRes.value !== undefined;
   return json({
     ok: true,
-    url: `${SITE}/direct/checkout?g=${token}`,
-    expiresAt: new Date(expMs).toISOString(),
+    url: `${SITE}/p/${stored.code}`,
+    code: stored.code,
+    token,
+    expiresAt: expiresAtIso,
     mode: createdMode,
     waiveDeposit: Boolean(kind === 'quote' && waiveDeposit),
     customQuote: createdCustomQuote,
