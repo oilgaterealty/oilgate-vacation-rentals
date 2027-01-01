@@ -3507,12 +3507,12 @@ test('10. Shared mobile tap targets in v5.css meet 44px touch height and 404.htm
 
   // 404.html loads root-relative Oilgate ID CSS and JS assets matching index.html version
   assert.ok(
-    html404.includes('<link rel="stylesheet" href="/v5-preview/assets/og-account.css?v=20261218acct1">'),
-    '404.html must load root-relative /v5-preview/assets/og-account.css?v=20261218acct1'
+    html404.includes('<link rel="stylesheet" href="/v5-preview/assets/og-account.css?v=20261231phones1">'),
+    '404.html must load root-relative /v5-preview/assets/og-account.css?v=20261231phones1'
   );
   assert.ok(
-    html404.includes('<script type="module" src="/v5-preview/assets/og-account.js?v=20261231owner2"></script>'),
-    '404.html must load root-relative /v5-preview/assets/og-account.js?v=20261231owner2'
+    html404.includes('<script type="module" src="/v5-preview/assets/og-account.js?v=20261231phones1"></script>'),
+    '404.html must load root-relative /v5-preview/assets/og-account.js?v=20261231phones1'
   );
 });
 

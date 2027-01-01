@@ -1,6 +1,31 @@
 /* Oilgate Vacation Rentals v5 — v3 Visual Foundation + v4 Copy/Glass/Photo Tours + Light 21st.dev Wave Mesh */
 *, *::before, *::after { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+/* No scroll bar track anywhere. Touch, wheel and keyboard scrolling are unchanged. */
+* { scrollbar-width: none; }
+*::-webkit-scrollbar { display: none; width: 0; height: 0; }
+/* A thin bar that floats over the page and shows how far down you are. */
+@supports (animation-timeline: scroll()) {
+  html::after {
+    content: "";
+    position: fixed;
+    top: 4px;
+    right: 3px;
+    z-index: 110;
+    width: 3px;
+    height: 56px;
+    border-radius: 3px;
+    background: rgba(120, 130, 142, 0.75);
+    pointer-events: none;
+    opacity: 0;
+    animation: page-position linear both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes page-position {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 1; transform: translateY(calc(100vh - 64px)); }
+}
 body {
   margin: 0;
   font-family: var(--sans);

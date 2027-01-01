@@ -7,6 +7,7 @@
 import { depositAvailable, depositRetry } from '../_shared/deposit-checkout.ts';
 import { LODGIFY_ROOM_TYPES, checkLodgifyAvailability } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { computeCustomStayPrice, needsLodgifyQuoteForCustom, resolveSealedQuoteOverride } from '../_shared/guest-link.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
@@ -171,7 +172,8 @@ export async function handlePaypalCreateOrder(
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400, origin);
   }
 
-  const checkoutMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
+  const guestLinkToken = String(body.guestLinkToken || body.guestLink || '').trim();
+  let checkoutMode = String(body.mode || body.checkoutMode || 'stay_with_deposit').trim();
   if (!VALID_MODES.has(checkoutMode)) return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
 
   const propertyId = String(body.propertyId || '').trim();
@@ -248,6 +250,19 @@ export async function handlePaypalCreateOrder(
     nights = valid.nights;
     guests = valid.guests;
 
+    let sealedOverride: Awaited<ReturnType<typeof resolveSealedQuoteOverride>> | null = null;
+    if (guestLinkToken) {
+      sealedOverride = await resolveSealedQuoteOverride({
+        token: guestLinkToken,
+        linkSecret: getEnv('OVR_LINK_SECRET') || '',
+        propertyId, arrival, departure, guests, now
+      });
+      if (!sealedOverride.ok) {
+        return jsonResponse({ error: sealedOverride.error, code: sealedOverride.code }, sealedOverride.status, origin);
+      }
+      if (sealedOverride.waiveDeposit) checkoutMode = 'stay_only';
+    }
+
     const avail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
     if (!avail.available) {
       if (avail.degraded) {
@@ -272,18 +287,19 @@ export async function handlePaypalCreateOrder(
       return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available.'), 409, origin);
     }
 
-    const stayPrice = await fetchLodgifyStayPrice({
-      propertyId,
-      arrival,
-      departure,
-      guests,
-      apiKey: lodgifyApiKey,
-      fetchImpl,
-      now
-    });
-    if (!stayPrice.ok) {
-      return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
+    const needLodgifyPrice = !sealedOverride?.ok || !sealedOverride.hasCustomPricing || needsLodgifyQuoteForCustom(sealedOverride.claims);
+    let lodgifyPrice: Awaited<ReturnType<typeof fetchLodgifyStayPrice>> | null = null;
+    if (needLodgifyPrice) {
+      lodgifyPrice = await fetchLodgifyStayPrice({
+        propertyId, arrival, departure, guests, apiKey: lodgifyApiKey, fetchImpl, now
+      });
+      if (!lodgifyPrice.ok) {
+        return jsonResponse({ error: lodgifyPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: lodgifyPrice.code || 'price_unavailable' }, lodgifyPrice.status || 503, origin);
+      }
     }
+    const stayPrice = sealedOverride?.ok && sealedOverride.hasCustomPricing
+      ? computeCustomStayPrice(sealedOverride.claims, valid, lodgifyPrice && lodgifyPrice.ok ? lodgifyPrice : null)
+      : lodgifyPrice!;
 
     roomRateCents = stayPrice.roomRateCents;
     nightlyRateCents = stayPrice.effectiveNightlyCents;

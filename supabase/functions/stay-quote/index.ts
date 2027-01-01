@@ -5,6 +5,7 @@
 import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
 import { fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { buildCorsHeaders, type EnvReader } from '../_shared/security-headers.ts';
+import { computeCustomStayPrice, needsLodgifyQuoteForCustom, resolveSealedQuoteOverride } from '../_shared/guest-link.ts';
 
 type DepositPolicyTier = {
   tier_code: string;
@@ -172,7 +173,8 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
   const guests = guestsParam === null ? 2 : guestsParam;
   const modeParam = (url.searchParams.get('checkoutMode') || url.searchParams.get('mode') || 'stay_with_deposit').trim().toLowerCase();
   const isDepositOnly = modeParam === 'security_deposit_only';
-  const includeDeposit = modeParam !== 'stay_only' && url.searchParams.get('includeDeposit') !== 'false';
+  const guestLinkToken = (url.searchParams.get('guestLinkToken') || url.searchParams.get('g') || '').trim();
+  let includeDeposit = modeParam !== 'stay_only' && url.searchParams.get('includeDeposit') !== 'false';
 
   if (isDepositOnly) {
     const cleanProp = String(propertyId || '').trim();
@@ -215,6 +217,23 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     return jsonResponse({ ok: false, code: valid.code, error: valid.error }, valid.status, origin);
   }
 
+  let sealedOverride: Awaited<ReturnType<typeof resolveSealedQuoteOverride>> | null = null;
+  if (guestLinkToken) {
+    sealedOverride = await resolveSealedQuoteOverride({
+      token: guestLinkToken,
+      linkSecret: getEnv('OVR_LINK_SECRET') || '',
+      propertyId: valid.propertyId,
+      arrival: valid.arrival,
+      departure: valid.departure,
+      guests: valid.guests,
+      now
+    });
+    if (!sealedOverride.ok) {
+      return jsonResponse({ ok: false, code: sealedOverride.code, error: sealedOverride.error }, sealedOverride.status, origin);
+    }
+    if (sealedOverride.waiveDeposit) includeDeposit = false;
+  }
+
   const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
   const avail = await checkLodgifyAvailability(valid.propertyId, valid.arrival, valid.departure, lodgifyApiKey, fetchImpl);
   if (!avail.available) {
@@ -232,18 +251,25 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     );
   }
 
-  const price = await fetchLodgifyStayPrice({
-    propertyId: valid.propertyId,
-    arrival: valid.arrival,
-    departure: valid.departure,
-    guests: valid.guests,
-    apiKey: lodgifyApiKey,
-    fetchImpl,
-    now
-  });
-  if (!price.ok) {
-    return jsonResponse({ ok: false, code: price.code, error: price.error }, price.status, origin);
+  const needLodgifyPrice = !sealedOverride?.ok || !sealedOverride.hasCustomPricing || needsLodgifyQuoteForCustom(sealedOverride.claims);
+  let lodgifyPrice: Awaited<ReturnType<typeof fetchLodgifyStayPrice>> | null = null;
+  if (needLodgifyPrice) {
+    lodgifyPrice = await fetchLodgifyStayPrice({
+      propertyId: valid.propertyId,
+      arrival: valid.arrival,
+      departure: valid.departure,
+      guests: valid.guests,
+      apiKey: lodgifyApiKey,
+      fetchImpl,
+      now
+    });
+    if (!lodgifyPrice.ok) {
+      return jsonResponse({ ok: false, code: lodgifyPrice.code, error: lodgifyPrice.error }, lodgifyPrice.status, origin);
+    }
   }
+  const price = sealedOverride?.ok && sealedOverride.hasCustomPricing
+    ? computeCustomStayPrice(sealedOverride.claims, valid, lodgifyPrice && lodgifyPrice.ok ? lodgifyPrice : null)
+    : lodgifyPrice!;
 
   let depositAmountCents = 0;
   let depositRule = null;
@@ -257,7 +283,11 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
   const payload: Record<string, unknown> = {
     ok: true,
     available: true,
-    source: 'lodgify',
+    source: price.source,
+    checkoutMode: includeDeposit ? 'stay_with_deposit' : 'stay_only',
+    waiveDeposit: Boolean(sealedOverride?.ok && sealedOverride.waiveDeposit),
+    customQuote: Boolean(sealedOverride?.ok && sealedOverride.hasCustomPricing),
+    ...(sealedOverride?.ok && sealedOverride.label ? { label: sealedOverride.label } : {}),
     propertyId: price.propertyId,
     roomTypeId: price.roomTypeId,
     arrival: price.arrival,
@@ -270,7 +300,7 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
     discountCents: price.discountCents,
     discountName: price.discountName,
     feesCents: price.feesCents,
-    cleaningFeeCents: 0,
+    cleaningFeeCents: 'cleaningFeeCents' in price ? Number(price.cleaningFeeCents || 0) : 0,
     taxCents: price.taxCents,
     estimatedTaxCents: price.taxCents,
     lodgingSubtotalCents: price.lodgingSubtotalCents,

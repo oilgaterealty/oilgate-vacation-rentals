@@ -30,8 +30,9 @@ Oilgate Vacation Rentals must be ready to replace Lodgify by **May 2027**.
 ## Oilgate ID notes
 
 - Hub: Supabase project `qapbcjvcslablonfpuyd` (same as oilgateai.com and ops.oilgaterealty.com).
-- Client: `v5-preview/assets/oilgate-id.js` + `oilgate-id.css`, loaded by the six live pages.
-  supabase-js loads only for people who sign in or already have a session.
-- Hub-side settings this site needs: `https://vacationrentals.oilgaterealty.com/**` in Auth
-  redirect URLs, the origin `https://vacationrentals.oilgaterealty.com` in the `oilgate-id`
-  function's allowed origins, and the `vacation-rentals` row in `public.oilgate_apps`.
+- Sign-in is one button, "Continue With OG-ID", on the shared card (`assets/og-id.js`, a plain-JS
+  copy of oilgate-ai `og-id-login-card.tsx` and `og-id-kit.ts`). Google and the emailed 6-digit
+  code live on id.oilgateai.com. Return page: `/ogid-callback`.
+- Install App: `assets/og-id-install.js` and `assets/site.webmanifest`.
+- Hub-side setting this site needs: app `vacation-rentals` registered with the address
+  `https://vacationrentals.oilgaterealty.com`.

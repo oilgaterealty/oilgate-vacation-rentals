@@ -1,4 +1,4 @@
-/* Oilgate ID — Universal 27px Account Circle, Menu & Auth Modal */
+/* OG-ID — Universal 27px Account Circle, Menu & Sign-In Card Dialog */
 
 .og-acct-wrap {
   position: relative;
@@ -139,6 +139,8 @@
   border-radius: 8px;
   background: transparent;
   color: #17202b;
+  min-height: 44px;
+  font-family: inherit;
   font-size: 13.5px;
   font-weight: 500;
   text-align: left;
@@ -197,6 +199,51 @@
   font-family: Inter, system-ui, -apple-system, sans-serif;
 }
 
+/* The shared OG-ID card in the dialog: the card is the surface, the dialog only frames it. */
+.og-auth-backdrop--card .og-auth-modal {
+  position: relative;
+  max-width: 400px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+}
+
+.og-auth-card-head {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 1;
+}
+
+.og-auth-card-head .og-auth-close {
+  width: 44px;
+  height: 44px;
+}
+
+/* Install App steps in this site's colors. */
+:root {
+  --ogi-dialog-bg: #ffffff;
+  --ogi-dialog-border: #ddd6ca;
+  --ogi-dialog-ink: #17202b;
+  --ogi-close-bg: #f7f4ee;
+  --ogi-focus: #012342;
+}
+
+.og-auth-close {
+  width: 44px;
+  height: 44px;
+}
+
+/* Install App steps in this site's colors. */
+:root {
+  --ogi-dialog-bg: #ffffff;
+  --ogi-dialog-border: #ddd6ca;
+  --ogi-dialog-ink: #17202b;
+  --ogi-close-bg: #f7f4ee;
+  --ogi-focus: #012342;
+}
+
 .og-auth-head {
   display: flex;
   align-items: center;
@@ -226,154 +273,6 @@
 
 .og-auth-close:hover {
   background: #f7f4ee;
-}
-
-.og-auth-sub {
-  margin: 0 0 14px;
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: #535c67;
-}
-
-.og-auth-tabs {
-  display: flex;
-  gap: 16px;
-  border-bottom: 1px solid #e5dfd3;
-  margin-bottom: 16px;
-}
-
-.og-auth-tab {
-  border: 0;
-  background: transparent;
-  padding: 8px 2px;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: #535c67;
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-}
-
-.og-auth-tab.is-active {
-  color: #012342;
-  border-bottom-color: #012342;
-}
-
-.og-auth-field {
-  margin-bottom: 12px;
-}
-
-.og-auth-field label {
-  display: block;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: #17202b;
-  margin-bottom: 5px;
-}
-
-.og-auth-field input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 10px 12px;
-  border: 1px solid #d5cfc3;
-  border-radius: 8px;
-  font-size: 14.5px;
-  color: #111827;
-  background: #ffffff;
-}
-
-.og-auth-field input:focus {
-  outline: none;
-  border-color: #012342;
-  box-shadow: 0 0 0 3px rgba(254, 168, 2, 0.25);
-}
-
-.og-auth-submit {
-  width: 100%;
-  padding: 11px 16px;
-  border: 0;
-  border-radius: 8px;
-  background: #012342;
-  color: #ffffff;
-  font-size: 14.5px;
-  font-weight: 600;
-  cursor: pointer;
-  margin-top: 4px;
-}
-
-.og-auth-submit:hover {
-  background: #02325d;
-}
-
-.og-auth-submit:disabled {
-  opacity: 0.6;
-  cursor: wait;
-}
-
-.og-auth-google {
-  width: 100%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 10px 14px;
-  border: 1px solid #d5cfc3;
-  border-radius: 8px;
-  background: #ffffff;
-  color: #17202b;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  margin-top: 10px;
-}
-
-.og-auth-google:hover {
-  background: #f9f7f2;
-}
-
-.og-auth-msg {
-  margin-top: 10px;
-  font-size: 13px;
-  line-height: 1.45;
-  min-height: 18px;
-}
-
-.og-auth-msg.is-error {
-  color: #b42318;
-}
-
-.og-auth-msg.is-success {
-  color: #0f6b47;
-}
-
-.og-acct-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin: 10px 0 0;
-}
-
-.og-acct-card-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 11px 12px;
-  border: 1px solid #e5dfd3;
-  border-radius: 10px;
-  background: #faf8f4;
-  font-size: 13.5px;
-}
-
-.og-acct-remove-btn {
-  border: 1px solid #e5c6c3;
-  background: #ffffff;
-  color: #b42318;
-  border-radius: 6px;
-  padding: 5px 9px;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
 }
 
 @media (max-width: 768px) {
