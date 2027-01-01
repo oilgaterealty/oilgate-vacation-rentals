@@ -226,7 +226,10 @@ export async function handleStayQuote(req: Request, deps: StayQuoteDeps = {}): P
       arrival: valid.arrival,
       departure: valid.departure,
       guests: valid.guests,
-      now
+      now,
+      supabaseUrl: getEnv('SUPABASE_URL') || '',
+      serviceRoleKey: getEnv('SUPABASE_SERVICE_ROLE_KEY') || '',
+      fetchImpl
     });
     if (!sealedOverride.ok) {
       return jsonResponse({ ok: false, code: sealedOverride.code, error: sealedOverride.error }, sealedOverride.status, origin);

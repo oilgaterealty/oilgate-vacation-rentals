@@ -1,4 +1,5 @@
 import { syncPaidBookingToLodgify, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone, type OvrBookingRow } from '../_shared/lodgify.ts';
+import { extendDepositTimerIfExtension } from '../_shared/extend-deposit-timer.ts';
 import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
 import { finalizePointsRedemption, releasePointsReservation } from '../_shared/loyalty-redemption.ts';
 import {
@@ -498,6 +499,9 @@ async function handleStripeWebhookInner(req: Request, deps: StripeWebhookDeps = 
         const syncRes = await syncPaidBookingToLodgify(supabaseUrl, dbHeaders, mergedBooking, 'Stripe', lodgifyApiKey, fetchImpl, { nowMs: now.getTime(), getEnv });
         if (lodgifyApiKey && (syncRes.retryable || syncRes.action === 'failed' || syncRes.action === 'partial' || syncRes.action === 'in_progress')) {
           throw new SafeOperationError('stripe_webhook_lodgify', syncRes.error || `lodgify_${syncRes.action}`, 503);
+        }
+        if (modeMeta === 'stay_only') {
+          await extendDepositTimerIfExtension({ supabaseUrl, dbHeaders, checkoutMode: modeMeta, booking: mergedBooking, fetchImpl, nowIso });
         }
       } else if (isExpectedStayCheckout) {
         // Known stay checkout with zero matching booking rows MUST be retried, never acked 200.

@@ -16,9 +16,19 @@ const BOOKING = {
   source: 'BookingCom', rooms: [{ people: 2 }], is_deleted: false, canceled_at: null,
   guest: { name: 'casey example', email: 'casey.1@guest.booking.com', phone: '+1 330 555 0142' }
 };
-const lodgify = (booking = BOOKING, status = 200, { deposits = [], nights = 1 } = {}) => async (url, init) => {
+const guestLinkRows = new Map();
+const lodgify = (booking = BOOKING, status = 200, { deposits = [], nights = 1 } = {}) => async (url, init = {}) => {
   const u = new URL(String(url));
   if (u.hostname === 'db.test') {
+    if (u.pathname === '/rest/v1/ovr_guest_links') {
+      if (init.method === 'POST') {
+        const b = JSON.parse(init.body);
+        guestLinkRows.set(b.code, b);
+        return new Response('', { status: 201 });
+      }
+      const code = u.searchParams.get('code')?.replace(/^eq\./, '');
+      return new Response(JSON.stringify(guestLinkRows.has(code) ? [guestLinkRows.get(code)] : []));
+    }
     assert.equal(u.pathname, '/rest/v1/ovr_security_deposits');
     assert.equal(u.searchParams.get('deposit_status'), 'not.in.(pending,failed,refunded_full)');
     const refs = u.searchParams.get('lodgify_reservation_id');
@@ -44,7 +54,11 @@ async function call(body, { fetchImpl = lodgify(), auth = 'Bearer test-only-secr
   return { status: res.status, headers: res.headers, ...(await res.json()) };
 }
 const create = (body, opts) => call({ action: 'create', ...body }, opts);
-const tokenOf = (url) => new URL(url).searchParams.get('g');
+const tokenOf = (url) => {
+  const u = new URL(url);
+  if (u.pathname.startsWith('/p/')) return u.pathname.slice(3);
+  return u.searchParams.get('g');
+};
 const open = (url, opts) => call({ token: tokenOf(url) }, { auth: '', ...opts });
 
 test('deposit link opens with the guest, home, dates and booking filled in', async () => {
@@ -60,16 +74,15 @@ test('deposit link opens with the guest, home, dates and booking filled in', asy
 });
 
 test('the link shows no guest detail and stays short', async () => {
-  const { url } = await create({ kind: 'deposit', booking: '25000001' });
-  const u = new URL(url);
-  assert.equal(u.origin + u.pathname, 'https://vacationrentals.oilgaterealty.com/direct/checkout');
-  assert.ok(url.length < 150, `link is ${url.length} characters`);
-  const decoded = Buffer.from(tokenOf(url), 'base64url').toString('latin1');
+  const { url, token } = await create({ kind: 'deposit', booking: '25000001' });
+  assert.match(url, /^https:\/\/vacationrentals\.oilgaterealty\.com\/p\/[A-HJ-NP-Za-km-z2-9]{8}$/);
+  assert.ok(url.length < 60, `link is ${url.length} characters`);
+  const decoded = Buffer.from(token, 'base64url').toString('latin1');
   for (const leak of ['asey', '555', 'booking', '25000001']) assert.ok(!url.includes(leak) && !decoded.includes(leak), leak);
 });
 
 test('no changed code opens anything, and codes from another secret are refused', async () => {
-  const token = tokenOf((await create({ kind: 'deposit', booking: 'B25000001' })).url);
+  const { token } = await create({ kind: 'deposit', booking: 'B25000001' });
   const never = async () => assert.fail('Lodgify must not be asked');
   for (let i = 0; i < token.length - 1; i += 1) {
     const bad = token.slice(0, i) + (token[i] === 'A' ? 'B' : 'A') + token.slice(i + 1);
@@ -78,7 +91,8 @@ test('no changed code opens anything, and codes from another secret are refused'
     assert.equal(got.guest, undefined);
   }
   for (const bad of ['', 'B25000001', token.slice(0, -4), `${token}AAAA`, null, 5]) {
-    assert.equal((await call({ token: bad }, { auth: '', fetchImpl: never })).status, 404);
+    const f = bad === 'B25000001' ? lodgify() : never;
+    assert.equal((await call({ token: bad }, { auth: '', fetchImpl: f })).status, 404);
   }
   const other = await call({ token }, { auth: '', fetchImpl: never, env: { ...ENV, OVR_LINK_SECRET: 'other' } });
   assert.equal(other.status, 404);
@@ -165,7 +179,7 @@ test('the page turns an opened link into the same settings a plain link gives', 
     const got = await call(JSON.parse(init.body), { auth: '' });
     return { json: async () => got };
   };
-  const link = await openGuestLink(new URL(url).search, 'https://fn.example/guest-link', viaHandler);
+  const link = await openGuestLink(`?g=${tokenOf(url)}`, 'https://fn.example/guest-link', viaHandler);
   const mode = parseCheckoutUrlMode(link.search, { now: NOW });
   assert.deepEqual(
     [mode.checkoutMode, mode.propertyId, mode.checkinDate, mode.checkoutDate, mode.guests, mode.lodgifyReservationId, mode.channelSource, mode.hasInvalidParams],
@@ -244,7 +258,7 @@ test('sealed custom quote with waiveDeposit returns stay_only mode and zero depo
   assert.equal(got.label, 'Stay Extension');
 
   const viaHandler = async (_endpoint, init) => ({ json: async () => await call(JSON.parse(init.body), { auth: '' }) });
-  const link = await openGuestLink(new URL(made.url).search, 'https://fn.example/guest-link', viaHandler);
+  const link = await openGuestLink(`?g=${tokenOf(made.url)}`, 'https://fn.example/guest-link', viaHandler);
   assert.equal(link.ok, true);
   assert.equal(link.mode, 'stay_only');
   assert.equal(link.waiveDeposit, true);
@@ -265,6 +279,10 @@ test('stay-quote honors sealed custom nightly rate, zero cleaning fee, taxRateBp
 
   const availOnlyFetch = async (url) => {
     const u = new URL(String(url));
+    if (u.hostname === 'db.test' && u.pathname === '/rest/v1/ovr_guest_links') {
+      const code = u.searchParams.get('code')?.replace(/^eq\./, '');
+      return new Response(JSON.stringify(guestLinkRows.has(code) ? [guestLinkRows.get(code)] : []));
+    }
     if (u.pathname.startsWith('/v2/availability/')) {
       return new Response(JSON.stringify([{
         property_id: 603326,
@@ -315,6 +333,10 @@ test('stay-quote derives tax ratio from Lodgify when customRoomRateCents omits t
   const tok = tokenOf(made.url);
   const mockFetch = async (url) => {
     const u = new URL(String(url));
+    if (u.hostname === 'db.test' && u.pathname === '/rest/v1/ovr_guest_links') {
+      const code = u.searchParams.get('code')?.replace(/^eq\./, '');
+      return new Response(JSON.stringify(guestLinkRows.has(code) ? [guestLinkRows.get(code)] : []));
+    }
     if (u.pathname.startsWith('/v2/availability/')) {
       return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-10', end: '2027-02-12', available: 2 }] }]));
     }
