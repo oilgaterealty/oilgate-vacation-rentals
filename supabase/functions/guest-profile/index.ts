@@ -1,8 +1,9 @@
-﻿// Supabase Edge Function: guest-profile
+// Supabase Edge Function: guest-profile
 // Verifies canonical Oilgate ID (qapbcjvcslablonfpuyd.supabase.co) Bearer token,
 // persists guest_payment_profiles in Supabase, lists Stripe saved cards & OVR stays.
 
 import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
+import { escapePostgrestIlike } from '../_shared/postgrest.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -142,7 +143,7 @@ Deno.serve(async (req: Request) => {
       }
     }
     const staysRes = await fetch(
-      `${supabaseUrl}/rest/v1/ovr_bookings?guest_email=ilike.${encodeURIComponent(ogUser.email)}&order=created_at.desc&limit=20&select=booking_ref,property_id,arrival,departure,nights,guests,total_cents,payment_status,deposit_status,created_at`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?guest_email=ilike.${encodeURIComponent(escapePostgrestIlike(ogUser.email))}&order=created_at.desc&limit=20&select=booking_ref,property_id,arrival,departure,nights,guests,total_cents,payment_status,deposit_status,created_at`,
       { headers: dbHeaders }
     );
     const stays = staysRes.ok ? await staysRes.json().catch(() => []) : [];
