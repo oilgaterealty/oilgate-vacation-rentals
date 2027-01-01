@@ -5,6 +5,7 @@
 // and affiliate referral link + stats from Supabase (ylvgptemlfdjcnjmhgta).
 
 import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
+import { safeLog } from '../_shared/safe-error.ts';
 import { visibleStays } from '../_shared/guest-stays.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -216,12 +217,12 @@ Deno.serve(async (req: Request) => {
       method: 'PATCH',
       headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
       body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
-    }).catch((e) => console.warn('[guest-account] booking user backfill failed:', e)),
+    }).catch(() => safeLog('warn', { op: 'guest_account_booking_backfill', code: 'backfill_failed' })),
     fetch(`${supabaseUrl}/rest/v1/guest_id_verifications?oilgate_user_id=is.null&guest_email=ilike.${encodeURIComponent(escapedEmail)}`, {
       method: 'PATCH',
       headers: { ...dbHeaders, 'Prefer': 'return=minimal' },
       body: JSON.stringify({ oilgate_user_id: ogUser.id, updated_at: new Date().toISOString() })
-    }).catch((e) => console.warn('[guest-account] verif user backfill failed:', e))
+    }).catch(() => safeLog('warn', { op: 'guest_account_verif_backfill', code: 'backfill_failed' }))
   ]);
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
