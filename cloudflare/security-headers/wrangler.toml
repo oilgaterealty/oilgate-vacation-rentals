@@ -1,0 +1,7 @@
+name = "oilgate-vacation-rentals-security-headers"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+routes = [
+  { pattern = "vacationrentals.oilgaterealty.com/*", zone_name = "oilgaterealty.com" }
+]

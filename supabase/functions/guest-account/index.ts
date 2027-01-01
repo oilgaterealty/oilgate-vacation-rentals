@@ -4,17 +4,9 @@
 // and returns live profile, upcoming/past stays (joined with guest_id_verifications), loyalty balance/ledger,
 // and affiliate referral link + stats from Supabase (ylvgptemlfdjcnjmhgta).
 
+import { buildCorsHeaders } from '../_shared/security-headers.ts';
 import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
 import { visibleStays } from '../_shared/guest-stays.ts';
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
 
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
@@ -26,13 +18,10 @@ const PROP_META: Record<string, { name: string; photo: string; address: string; 
 };
 
 function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
-    'Vary': 'Origin'
-  };
+  return buildCorsHeaders(origin, {
+    methods: 'GET, OPTIONS',
+    headers: 'Content-Type, Authorization, apikey',
+  });
 }
 
 function jsonResponse(body: unknown, status: number, origin: string | null): Response {

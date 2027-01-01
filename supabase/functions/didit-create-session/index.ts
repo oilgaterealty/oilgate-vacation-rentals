@@ -5,26 +5,18 @@
 
 import { isStaleOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { derivePaypalRefs } from '../_shared/paypal-binding.ts';
+import { buildCorsHeaders } from '../_shared/security-headers.ts';
 
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173', 'http://localhost:4173',
-  'http://127.0.0.1:3000', 'http://localhost:3000'
-]);
 const DIDIT_SESSION_ENDPOINT = 'https://verification.didit.me/v3/session/';
 const REQUESTED = 'op_didit:requested';
 const RETRYABLE = 'op_didit:retryable';
 const CLAIM_TTL_MS = 120_000;
 
 function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
-    'Vary': 'Origin'
-  };
+  return buildCorsHeaders(origin, {
+    methods: 'GET, POST, OPTIONS',
+    headers: 'Content-Type, Authorization, apikey',
+  });
 }
 
 function jsonResponse(body: unknown, status: number, origin: string | null): Response {

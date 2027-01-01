@@ -85,6 +85,51 @@ for (const file of tracked) {
   ) {
     errors.push(`Webhook handler missing signature verification check: ${file}`);
   }
+
+  if (file.startsWith("supabase/functions/") && file.endsWith(".ts")) {
+    if (/['"]Access-Control-Allow-Origin['"]\s*:\s*['"]\*['"]/.test(text)) {
+      errors.push(`Wildcard CORS Access-Control-Allow-Origin: * forbidden in: ${file}`);
+    }
+    if (
+      file !== "supabase/functions/_shared/security-headers.ts" &&
+      /['"]http:\/\/(?:localhost|127\.0\.0\.1):\d+['"]/.test(text)
+    ) {
+      errors.push(
+        `Hardcoded localhost CORS origin outside _shared/security-headers.ts in: ${file}`,
+      );
+    }
+  }
+}
+
+// 1b. Enforce 6/6 HTTP security headers in Cloudflare worker, _headers, and shared Edge helper
+const REQUIRED_SECURITY_HEADERS = [
+  "Content-Security-Policy",
+  "Strict-Transport-Security",
+  "X-Content-Type-Options",
+  "X-Frame-Options",
+  "Referrer-Policy",
+  "Permissions-Policy",
+];
+
+for (const rel of [
+  "cloudflare/security-headers/worker.mjs",
+  "_headers",
+  "supabase/functions/_shared/security-headers.ts",
+]) {
+  const full = path.join(cwd, rel);
+  if (!fs.existsSync(full)) {
+    errors.push(`Missing required security header artifact: ${rel}`);
+    continue;
+  }
+  const content = fs.readFileSync(full, "utf8");
+  for (const headerName of REQUIRED_SECURITY_HEADERS) {
+    if (!content.includes(headerName)) {
+      errors.push(`${rel} is missing required security header: ${headerName}`);
+    }
+  }
+  if (!content.includes("frame-ancestors 'none'")) {
+    errors.push(`${rel} CSP must include frame-ancestors 'none'`);
+  }
 }
 
 // 2. Run npm audit if a package-lock.json exists

@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture:
 // 1. Idempotency check FIRST (checks ovr_security_deposits for deposit-only, ovr_bookings for stays).
 // 2. Reads PayPal order BEFORE past-date/Lodgify checks so already-COMPLETED orders
@@ -28,15 +28,7 @@ import { boundedDepositFetch, depositAvailable, depositBusy, depositRetry, lockD
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp } from './op-journal.ts';
 import { finalizePointsRedemption, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isTemporaryProviderStatus, pickBestPayPalCapture } from '../_shared/deposit-refund.ts';
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
+import { buildCorsHeaders, type EnvReader } from '../_shared/security-headers.ts';
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
 const POINTS_PER_DOLLAR_REDEEM = 2000;
@@ -57,14 +49,12 @@ const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
   { tier_code: 'monthly_stay', min_nights: 28, max_nights: null, deposit_cents: 100000, active: true }
 ];
 
-function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Vary': 'Origin'
-  };
+function corsHeaders(origin: string | null, getEnv?: EnvReader): Record<string, string> {
+  return buildCorsHeaders(origin, {
+    headers: 'authorization, x-client-info, apikey, content-type',
+    methods: 'POST, OPTIONS',
+    getEnv,
+  });
 }
 
 import { assertDbOkSafe, safeErrorPayload, safeLog, SafeOperationError } from '../_shared/safe-error.ts';
@@ -386,11 +376,11 @@ export async function handlePaypalCaptureOrder(
   function jsonResponse(payload: object, status: number, origin: string | null): Response {
     return new Response(JSON.stringify(status >= 400 ? { ...payload, captureStarted } : payload), {
       status,
-      headers: { ...corsHeaders(origin), 'Content-Type': 'application/json' }
+      headers: { ...corsHeaders(origin, getEnv), 'Content-Type': 'application/json' }
     });
   }
 
-  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin, getEnv) });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
 
   let body: Record<string, unknown>;

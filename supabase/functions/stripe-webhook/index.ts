@@ -21,6 +21,7 @@ import {
   type DepositRowLike,
   type LedgerRefundEntry
 } from '../_shared/deposit-refund.ts';
+import { withApiSecurityHeaders } from '../_shared/security-headers.ts';
 // Supabase Edge Function: stripe-webhook
 // Verifies Stripe-Signature HMAC-SHA256, checks completed stripe_event_id first
 // (recording ovr_payment_events ONLY after all work succeeds so retries finish half-finished events),
@@ -300,7 +301,7 @@ export interface StripeWebhookDeps {
   now?: () => Date;
 }
 
-export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps = {}): Promise<Response> {
+async function handleStripeWebhookInner(req: Request, deps: StripeWebhookDeps = {}): Promise<Response> {
   const getEnv = deps.env || ((key: string) => (typeof Deno !== 'undefined' ? Deno.env.get(key) : undefined));
   const fetchImpl = deps.fetchImpl || fetch;
   const now = deps.now ? deps.now() : new Date();
@@ -993,6 +994,10 @@ export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps 
       headers: { 'Content-Type': 'application/json' },
     });
   }
+}
+
+export async function handleStripeWebhook(req: Request, deps: StripeWebhookDeps = {}): Promise<Response> {
+  return withApiSecurityHeaders(await handleStripeWebhookInner(req, deps));
 }
 
 if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {

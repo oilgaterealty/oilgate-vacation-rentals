@@ -1,29 +1,18 @@
-﻿// Supabase Edge Function: guest-profile
+// Supabase Edge Function: guest-profile
 // Verifies canonical Oilgate ID (qapbcjvcslablonfpuyd.supabase.co) Bearer token,
 // persists guest_payment_profiles in Supabase, lists Stripe saved cards & OVR stays.
 
+import { buildCorsHeaders } from '../_shared/security-headers.ts';
 import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
 
 const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
 const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 
 function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, apikey',
-    'Vary': 'Origin'
-  };
+  return buildCorsHeaders(origin, {
+    methods: 'GET, PATCH, DELETE, OPTIONS',
+    headers: 'Content-Type, Authorization, apikey',
+  });
 }
 
 function jsonResponse(body: unknown, status: number, origin: string | null): Response {

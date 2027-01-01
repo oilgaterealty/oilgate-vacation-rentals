@@ -13,15 +13,7 @@ import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
 import { derivePaypalRefs, signOrderBinding } from '../_shared/paypal-binding.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { findOpenAttemptPointsReservations } from '../_shared/loyalty-redemption.ts';
-
-const ALLOWED_ORIGINS = new Set([
-  'https://vacationrentals.oilgaterealty.com',
-  'https://oilgaterealty.github.io',
-  'http://127.0.0.1:4173',
-  'http://localhost:4173',
-  'http://127.0.0.1:3000',
-  'http://localhost:3000'
-]);
+import { buildCorsHeaders, type EnvReader } from '../_shared/security-headers.ts';
 
 const VALID_MODES = new Set(['stay_with_deposit', 'security_deposit_only', 'stay_only']);
 const POINTS_PER_DOLLAR_REDEEM = 2000;
@@ -44,20 +36,18 @@ const DEFAULT_DEPOSIT_POLICY_TIERS: DepositPolicyTier[] = [
   { tier_code: 'monthly_stay', min_nights: 28, max_nights: null, deposit_cents: 100000, label: '28+ nights', description: '$1,000 refundable security deposit', active: true }
 ];
 
-function corsHeaders(origin: string | null): Record<string, string> {
-  const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Vary': 'Origin'
-  };
+function corsHeaders(origin: string | null, getEnv?: EnvReader): Record<string, string> {
+  return buildCorsHeaders(origin, {
+    headers: 'authorization, x-client-info, apikey, content-type',
+    methods: 'POST, OPTIONS',
+    getEnv,
+  });
 }
 
-function jsonResponse(payload: unknown, status: number, origin: string | null): Response {
+function buildJsonResponse(payload: unknown, status: number, origin: string | null, getEnv?: EnvReader): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { ...corsHeaders(origin), 'Content-Type': 'application/json' }
+    headers: { ...corsHeaders(origin, getEnv), 'Content-Type': 'application/json' }
   });
 }
 
@@ -169,8 +159,10 @@ export async function handlePaypalCreateOrder(
   const fetchImpl = deps.fetchImpl || fetch;
   const now = deps.now ? deps.now() : new Date();
   const origin = req.headers.get('origin');
+  const jsonResponse = (payload: unknown, status: number, reqOrigin: string | null) =>
+    buildJsonResponse(payload, status, reqOrigin, getEnv);
 
-  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin, getEnv) });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
 
   let body: Record<string, unknown>;
