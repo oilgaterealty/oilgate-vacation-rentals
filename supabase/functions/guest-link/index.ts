@@ -4,7 +4,8 @@
 // OVR_LINK_SECRET can only make and open these links. It has no database, payment or refund access.
 import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES } from '../_shared/lodgify.ts';
 import {
-  cleanGuest, openGuestLinkToken, readLodgifyBooking, sealGuestLink,
+  cleanGuest, hasCustomQuotePricing, MAX_CLEANING_FEE_CENTS, MAX_CUSTOM_NIGHTLY_CENTS, MAX_CUSTOM_ROOM_RATE_CENTS, MAX_TAX_RATE_BPS,
+  openGuestLinkToken, readLodgifyBooking, sanitizeQuoteLabel, sealGuestLink,
   type GuestDetails, type GuestLinkKind, type LodgifyGuestBooking, type StayDetails
 } from '../_shared/guest-link.ts';
 
@@ -159,7 +160,18 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
     if (!stay || stayProblem(stay) || guestCountProblem(claims.kind, stay)) {
       return json({ ok: false, code: 'link_invalid', error: 'This link isn\u2019t complete. Message us for a new one.' }, 404, origin);
     }
-    return json({ ok: true, kind: claims.kind, stay, reservation, channel, guest }, 200, origin);
+    const openMode = claims.kind === 'deposit' ? 'security_deposit_only' : (claims.waiveDeposit ? 'stay_only' : 'stay_with_deposit');
+    const customQuote = claims.kind === 'quote' && hasCustomQuotePricing(claims);
+    return json({
+      ok: true,
+      kind: claims.kind,
+      mode: openMode,
+      waiveDeposit: Boolean(claims.kind === 'quote' && claims.waiveDeposit),
+      customQuote,
+      ...(claims.kind === 'quote' && claims.waiveDeposit ? { depositAmountCents: 0 } : {}),
+      ...(claims.label ? { label: claims.label } : {}),
+      stay, reservation, channel, guest
+    }, 200, origin);
   }
 
   const presented = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
@@ -169,6 +181,32 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
 
   const kind = body.kind as GuestLinkKind;
   if (kind !== 'deposit' && kind !== 'quote') return json({ ok: false, error: 'kind must be deposit or quote.' }, 400, origin);
+
+  const parseOptInt = (raw: unknown, min: number, max: number, field: string): { ok: true; value?: number } | { ok: false; error: string } => {
+    if (raw === undefined || raw === null || raw === '') return { ok: true };
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) {
+      return { ok: false, error: `${field} must be an integer between ${min} and ${max}.` };
+    }
+    return { ok: true, value: n };
+  };
+  const waiveDeposit = body.waiveDeposit === true || body.noDeposit === true || body.includeDeposit === false || String(body.mode || '').trim() === 'stay_only';
+  const rrRes = parseOptInt(body.customRoomRateCents, 1, MAX_CUSTOM_ROOM_RATE_CENTS, 'customRoomRateCents');
+  if (!rrRes.ok) return json({ ok: false, error: rrRes.error }, 400, origin);
+  const nrRes = parseOptInt(body.customNightlyCents, 1, MAX_CUSTOM_NIGHTLY_CENTS, 'customNightlyCents');
+  if (!nrRes.ok) return json({ ok: false, error: nrRes.error }, 400, origin);
+  const cfRes = parseOptInt(body.cleaningFeeCents, 0, MAX_CLEANING_FEE_CENTS, 'cleaningFeeCents');
+  if (!cfRes.ok) return json({ ok: false, error: cfRes.error }, 400, origin);
+  const trRes = parseOptInt(body.taxRateBps, 0, MAX_TAX_RATE_BPS, 'taxRateBps');
+  if (!trRes.ok) return json({ ok: false, error: trRes.error }, 400, origin);
+  const label = sanitizeQuoteLabel(body.label ?? body.note);
+  const hasCustomOptions = Boolean(waiveDeposit || rrRes.value !== undefined || nrRes.value !== undefined || cfRes.value !== undefined || trRes.value !== undefined || label);
+  if (kind === 'deposit' && hasCustomOptions) {
+    return json({ ok: false, error: 'Custom pricing and deposit waiver only apply to quote links.' }, 400, origin);
+  }
+  if (rrRes.value !== undefined && nrRes.value !== undefined) {
+    return json({ ok: false, error: 'Provide either customRoomRateCents or customNightlyCents, not both.' }, 400, origin);
+  }
   const bookingId = String(body.booking ?? '').trim().replace(/^B/i, '');
   if (bookingId && !/^\d{4,12}$/.test(bookingId)) return json({ ok: false, error: 'booking must be a Lodgify number like B12345678.' }, 400, origin);
   if (kind === 'deposit' && !bookingId) return json({ ok: false, error: 'A deposit link needs the Lodgify booking number.' }, 400, origin);
@@ -220,13 +258,26 @@ export async function handleGuestLink(req: Request, deps: GuestLinkDeps = {}): P
     kind,
     exp: Math.floor(expMs / 1000),
     ...(bookingId ? { bookingId } : { stay }),
-    guest: given
+    guest: given,
+    ...(kind === 'quote' && waiveDeposit ? { waiveDeposit: true } : {}),
+    ...(rrRes.value !== undefined ? { customRoomRateCents: rrRes.value } : {}),
+    ...(nrRes.value !== undefined ? { customNightlyCents: nrRes.value } : {}),
+    ...(cfRes.value !== undefined ? { cleaningFeeCents: cfRes.value } : {}),
+    ...(trRes.value !== undefined ? { taxRateBps: trRes.value } : {}),
+    ...(label ? { label } : {})
   }, linkSecret);
   const missing = (['name', 'email', 'phone'] as const).filter((k) => !guest[k]);
+  const createdMode = kind === 'deposit' ? 'security_deposit_only' : (waiveDeposit ? 'stay_only' : 'stay_with_deposit');
+  const createdCustomQuote = rrRes.value !== undefined || nrRes.value !== undefined || cfRes.value !== undefined;
   return json({
     ok: true,
     url: `${SITE}/direct/checkout?g=${token}`,
     expiresAt: new Date(expMs).toISOString(),
+    mode: createdMode,
+    waiveDeposit: Boolean(kind === 'quote' && waiveDeposit),
+    customQuote: createdCustomQuote,
+    ...(kind === 'quote' && waiveDeposit ? { depositAmountCents: 0 } : {}),
+    ...(label ? { label } : {}),
     home: LODGIFY_ROOM_TYPES[stay.propertyId].name,
     checkin: stay.checkin,
     checkout: stay.checkout,

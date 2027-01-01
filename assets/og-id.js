@@ -16,7 +16,7 @@
 //      Being signed in to OG-ID never grants access by itself.
 // Same window, never a popup. Inside another site's frame the card offers "Open In A New Tab".
 
-import { OG_ID_INSTALL_CSS, installIconSvg, isInstalledApp, triggerOgIdInstall } from './og-id-install.js?v=20261231help1';
+import { OG_ID_INSTALL_CSS, installIconSvg, offersInstall, triggerOgIdInstall } from './og-id-install.js?v=20261231phones1';
 
 export const OG_ID_ORIGIN = 'https://id.oilgateai.com';
 export const OG_ID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
@@ -578,7 +578,7 @@ export function mountOgIdLoginCard(container, { returnPath, inline = false, busy
   const view = { busy, notices: [...notices] };
 
   const render = () => {
-    container.innerHTML = ogIdLoginCardHtml({ theme, notices: view.notices, busy: view.busy, inline, install: !isInstalledApp() });
+    container.innerHTML = ogIdLoginCardHtml({ theme, notices: view.notices, busy: view.busy, inline, install: offersInstall() });
     container.querySelector('[data-testid="ogl-ogid"]')?.addEventListener('click', onOgId);
     container.querySelector('[data-testid="og-id-install-btn"]')?.addEventListener('click', (e) => {
       onInstall?.();

@@ -1,6 +1,9 @@
+import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleGuestLink } from '../supabase/functions/guest-link/index.ts';
+import { handleStayQuote } from '../supabase/functions/stay-quote/index.ts';
+import { LODGIFY_ROOM_TYPES } from '../supabase/functions/_shared/lodgify.ts';
 import { parseCheckoutUrlMode } from '../payments/payments-core.js';
 
 globalThis.document ??= { querySelector: () => null };
@@ -216,4 +219,154 @@ test('home, dates and guest count cannot be overridden on a booking', async () =
   for (const extra of [{ stay: '603323' }, { checkin: '2027-02-03' }, { guests: '3' }]) {
     assert.equal((await create({ kind: 'deposit', booking: 'B25000001', ...extra })).status, 400);
   }
+});
+
+test('sealed custom quote with waiveDeposit returns stay_only mode and zero deposit', async () => {
+  const quote = {
+    kind: 'quote', stay: '603326', checkin: '2027-02-10', checkout: '2027-02-12', guests: 2,
+    name: 'Extension Guest', email: 'ext@example.com', phone: '3305550199',
+    waiveDeposit: true, customNightlyCents: 12000, cleaningFeeCents: 0, taxRateBps: 1325, label: 'Stay Extension'
+  };
+  const made = await create(quote);
+  assert.equal(made.status, 200);
+  assert.equal(made.mode, 'stay_only');
+  assert.equal(made.waiveDeposit, true);
+  assert.equal(made.customQuote, true);
+  assert.equal(made.depositAmountCents, 0);
+  assert.equal(made.label, 'Stay Extension');
+
+  const got = await open(made.url);
+  assert.equal(got.status, 200);
+  assert.equal(got.mode, 'stay_only');
+  assert.equal(got.waiveDeposit, true);
+  assert.equal(got.customQuote, true);
+  assert.equal(got.depositAmountCents, 0);
+  assert.equal(got.label, 'Stay Extension');
+
+  const viaHandler = async (_endpoint, init) => ({ json: async () => await call(JSON.parse(init.body), { auth: '' }) });
+  const link = await openGuestLink(new URL(made.url).search, 'https://fn.example/guest-link', viaHandler);
+  assert.equal(link.ok, true);
+  assert.equal(link.mode, 'stay_only');
+  assert.equal(link.waiveDeposit, true);
+  assert.equal(link.label, 'Stay Extension');
+  const parsed = parseCheckoutUrlMode(link.search, { now: NOW });
+  assert.equal(parsed.checkoutMode, 'stay_only');
+  assert.equal(parsed.propertyId, '603326');
+});
+
+test('stay-quote honors sealed custom nightly rate, zero cleaning fee, taxRateBps, and waiveDeposit without trusting client overrides', async () => {
+  const quote = {
+    kind: 'quote', stay: '603326', checkin: '2027-02-10', checkout: '2027-02-12', guests: 2,
+    name: 'Extension Guest', email: 'ext@example.com', phone: '3305550199',
+    waiveDeposit: true, customNightlyCents: 12000, cleaningFeeCents: 0, taxRateBps: 1325, label: 'Stay Extension'
+  };
+  const made = await create(quote);
+  const tok = tokenOf(made.url);
+
+  const availOnlyFetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.pathname.startsWith('/v2/availability/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326,
+        periods: [{ start: '2027-02-10', end: '2027-02-12', available: 2 }]
+      }]));
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Even if caller passes mode=stay_with_deposit or spoofed price params, sealed token wins!
+  const qs = new URLSearchParams({
+    propertyId: '603326', arrival: '2027-02-10', departure: '2027-02-12', guests: '2',
+    mode: 'stay_with_deposit', customNightlyCents: '100', guestLinkToken: tok
+  });
+  const res = await handleStayQuote(new Request(`http://localhost/stay-quote?${qs}`), {
+    fetchImpl: availOnlyFetch, env: (k) => ENV[k], now: () => NOW, bypassRateLimit: true
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.source, 'custom_quote');
+  assert.equal(body.checkoutMode, 'stay_only');
+  assert.equal(body.waiveDeposit, true);
+  assert.equal(body.customQuote, true);
+  assert.equal(body.label, 'Stay Extension');
+  assert.equal(body.roomRateCents, 24000); // 2 nights * $120
+  assert.equal(body.cleaningFeeCents, 0);
+  assert.equal(body.taxCents, 3180); // 13.25% of $240
+  assert.equal(body.stayTotalCents, 27180);
+  assert.equal(body.depositAmountCents, 0);
+  assert.equal(body.totalCents, 27180);
+
+  // Mismatched dates must be rejected (409)
+  const badQs = new URLSearchParams({
+    propertyId: '603326', arrival: '2027-02-10', departure: '2027-02-15', guests: '2', guestLinkToken: tok
+  });
+  const badRes = await handleStayQuote(new Request(`http://localhost/stay-quote?${badQs}`), {
+    fetchImpl: availOnlyFetch, env: (k) => ENV[k], now: () => NOW, bypassRateLimit: true
+  });
+  assert.equal(badRes.status, 409);
+});
+
+test('stay-quote derives tax ratio from Lodgify when customRoomRateCents omits taxRateBps', async () => {
+  const quote = {
+    kind: 'quote', stay: '603326', checkin: '2027-02-10', checkout: '2027-02-12', guests: 2,
+    waiveDeposit: true, customRoomRateCents: 20000, cleaningFeeCents: 0
+  };
+  const made = await create(quote);
+  const tok = tokenOf(made.url);
+  const mockFetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.pathname.startsWith('/v2/availability/')) {
+      return new Response(JSON.stringify([{ property_id: 603326, periods: [{ start: '2027-02-10', end: '2027-02-12', available: 2 }] }]));
+    }
+    if (u.pathname.startsWith('/v2/quote/')) {
+      return new Response(JSON.stringify([{
+        property_id: 603326, date_arrival: '2027-02-10', date_departure: '2027-02-12',
+        currency_code: 'USD', amount_gross: 330,
+        room_types: [{
+          room_type_id: LODGIFY_ROOM_TYPES['603326'].roomTypeId, people: 2,
+          price_types: [
+            { type: 0, subtotal: 250 },
+            { type: 2, subtotal: 50 },
+            { type: 4, subtotal: 30 } // 10% of 300
+          ]
+        }]
+      }]));
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  const qs = new URLSearchParams({
+    propertyId: '603326', arrival: '2027-02-10', departure: '2027-02-12', guests: '2', guestLinkToken: tok
+  });
+  const res = await handleStayQuote(new Request(`http://localhost/stay-quote?${qs}`), {
+    fetchImpl: mockFetch, env: (k) => ENV[k], now: () => NOW, bypassRateLimit: true
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.roomRateCents, 20000);
+  assert.equal(body.cleaningFeeCents, 0);
+  assert.equal(body.taxCents, 2000); // 10% of 20000
+  assert.equal(body.depositAmountCents, 0);
+  assert.equal(body.totalCents, 22000);
+});
+
+test('custom quote validation rejects conflicting rates and deposit link overrides', async () => {
+  const both = await create({
+    kind: 'quote', stay: '603326', checkin: '2027-02-10', checkout: '2027-02-12', guests: 2,
+    customRoomRateCents: 20000, customNightlyCents: 10000
+  });
+  assert.equal(both.status, 400);
+  const depOverride = await create({ kind: 'deposit', booking: 'B25000001', waiveDeposit: true });
+  assert.equal(depOverride.status, 400);
+});
+
+test('Cash App Pay is enabled for stay_only custom quotes and stripe-webhook syncs stay_only bookings to Lodgify', () => {
+  const cfg = JSON.parse(fs.readFileSync(new URL('../payments/payments-config.json', import.meta.url), 'utf8'));
+  assert.equal(cfg.wallets.cashAppPay, true);
+  assert.equal(cfg.wallets.cashapp, true);
+  const cpiSrc = fs.readFileSync(new URL('../supabase/functions/create-payment-intent/index.ts', import.meta.url), 'utf8');
+  assert.match(cpiSrc, /for \(const method of \['card', 'link', 'cashapp', 'amazon_pay'\]\)/);
+  assert.match(cpiSrc, /if \(saveCard && customerId\) formParams\.set\('setup_future_usage', 'off_session'\)/);
+  const whSrc = fs.readFileSync(new URL('../supabase/functions/stripe-webhook/index.ts', import.meta.url), 'utf8');
+  assert.match(whSrc, /modeMeta === 'stay_with_deposit' \|\| modeMeta === 'stay_only'/);
+  assert.match(whSrc, /syncPaidBookingToLodgify\(/);
 });
