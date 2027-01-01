@@ -5,6 +5,7 @@
 // and affiliate referral link + stats from Supabase (ylvgptemlfdjcnjmhgta).
 
 import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
+import { visibleStays } from '../_shared/guest-stays.ts';
 
 const ALLOWED_ORIGINS = new Set([
   'https://vacationrentals.oilgaterealty.com',
@@ -225,7 +226,7 @@ Deno.serve(async (req: Request) => {
 
   const [bookingsRes, verifsRes, ledgerRes, referralsRes, savedCards] = await Promise.all([
     fetch(
-      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&order=arrival.desc&limit=30&select=booking_ref,property_id,unit_name,property_address,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,deposit_released_at,deposit_refund_id,refunded_at,points_redeemed,points_discount_cents,referral_code,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
+      `${supabaseUrl}/rest/v1/ovr_bookings?${bookingsFilter}&order=arrival.desc&limit=1000&select=lodgify_booking_id,lodgify_reservation_id,stripe_payment_intent_id,paypal_order_id,booking_ref,property_id,unit_name,property_address,arrival,departure,check_in,check_out,nights,guests,total_cents,deposit_amount_cents,deposit_cents,deposit_status,deposit_released_at,deposit_refund_id,refunded_at,points_redeemed,points_discount_cents,referral_code,payment_status,status,id_verified,id_verification_status,door_code_eligible,didit_session_id,created_at`,
       { headers: dbHeaders }
     ),
     fetch(
@@ -245,7 +246,7 @@ Deno.serve(async (req: Request) => {
       : Promise.resolve([])
   ]);
 
-  const bookingsRaw: Array<Record<string, unknown>> = bookingsRes.ok ? await bookingsRes.json().catch(() => []) : [];
+  const bookingsRaw = await visibleStays(bookingsRes.ok ? await bookingsRes.json().catch(() => []) : [], { supabaseUrl, dbHeaders, stripeSecret });
   const verifsRaw: Array<Record<string, unknown>> = verifsRes.ok ? await verifsRes.json().catch(() => []) : [];
   const ledgerRaw: Array<Record<string, unknown>> = ledgerRes.ok ? await ledgerRes.json().catch(() => []) : [];
   const referralsRaw: Array<Record<string, unknown>> = referralsRes.ok ? await referralsRes.json().catch(() => []) : [];
