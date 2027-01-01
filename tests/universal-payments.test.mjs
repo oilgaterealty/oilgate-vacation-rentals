@@ -792,3 +792,231 @@ test('canonical 3-tier refundable security deposit matrix (1-6n $100, 7-27n $500
   assert.equal(depOverride.depositAmountCents, 25000);
   assert.equal(depOverride.depositRule.tier, 'override');
 });
+
+function createPollDiditHarness({ savedBooking = null, fetchImpl } = {}) {
+  const src = fs.readFileSync(path.join(ROOT, 'payments/universal-payments.js'), 'utf8');
+  const start = src.indexOf('async function pollDiditStatus(');
+  const end = src.indexOf('function showDatesUnderReview(');
+  assert.ok(start !== -1 && end > start, 'pollDiditStatus source slice must exist');
+  const fnSrc = src.slice(start, end);
+
+  const storage = new Map();
+  if (savedBooking) {
+    storage.set('ovr_last_booking', JSON.stringify(savedBooking));
+  }
+  const renderedModels = [];
+  const scheduledTimers = [];
+  const fetchCalls = [];
+
+  const mockWindow = {
+    sessionStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); }
+    },
+    setTimeout: (cb, ms) => {
+      scheduledTimers.push({ cb, ms });
+      return scheduledTimers.length;
+    }
+  };
+  const mockFetch = async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    return fetchImpl(url, opts);
+  };
+  const loadPendingBookingContext = () => {
+    const raw = mockWindow.sessionStorage.getItem('ovr_last_booking');
+    return raw ? JSON.parse(raw) : null;
+  };
+  const renderDiditCard = (model) => {
+    const status = String(model.status || 'pending').toLowerCase();
+    const isVerified = Boolean(model.alreadyVerified) || status === 'approved';
+    renderedModels.push({
+      ...model,
+      _isVerified: isVerified,
+      _showStreetAddress: isVerified && model.showStaySummary !== false
+    });
+  };
+  const pollDiditStatus = Function(
+    'window', 'fetch', 'URLSearchParams', 'loadPendingBookingContext', 'renderDiditCard',
+    'getDiditEndpoint', 'formatUsd', 'normalizeGuestName', 'state', 'OVR_LAST_BOOKING_KEY',
+    fnSrc + '\nreturn pollDiditStatus;'
+  )(
+    mockWindow,
+    mockFetch,
+    URLSearchParams,
+    loadPendingBookingContext,
+    renderDiditCard,
+    () => 'https://example.invalid/functions/v1/didit-create-session',
+    (cents) => '$' + (Number(cents) / 100).toFixed(2),
+    (name) => String(name || '').trim(),
+    { guestPhone: '(330) 555-0100' },
+    'ovr_last_booking'
+  );
+
+  return { pollDiditStatus, renderedModels, scheduledTimers, fetchCalls };
+}
+
+test('pollDiditStatus trusts server status over ?status=approved URL param across pending, in_review, declined, approved, missing IDs, and network errors', async () => {
+  const savedStay = {
+    bookingRef: 'OVR-FAKE-1001',
+    propertyId: '603326',
+    arrival: '2027-04-10',
+    departure: '2027-04-13',
+    nights: 3,
+    guests: 2,
+    totalCents: 52094,
+    totalDisplay: '$520.94',
+    guestPhone: '(330) 555-0100',
+    diditUrl: 'https://verify.example.invalid/session-1'
+  };
+
+  // 1. ?status=approved + server returns pending -> no pre-fetch approval, renders pending, no street address, schedules auto-poll
+  {
+    const h = createPollDiditHarness({
+      savedBooking: savedStay,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          found: true,
+          status: 'pending',
+          doorCodeEligible: false,
+          verificationUrl: 'https://verify.example.invalid/session-1',
+          booking: { bookingRef: 'OVR-FAKE-1001', propertyId: '603326', arrival: '2027-04-10', departure: '2027-04-13', idVerificationStatus: 'pending', doorCodeEligible: false }
+        })
+      })
+    });
+    await h.pollDiditStatus('OVR-FAKE-1001', { autoPoll: true, sessionId: 'didit-sess-1', urlStatus: 'approved' });
+    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.renderedModels.length, 1, 'must not render optimistic pre-fetch approved card');
+    assert.equal(h.renderedModels[0].status, 'pending');
+    assert.equal(h.renderedModels[0]._isVerified, false);
+    assert.equal(h.renderedModels[0]._showStreetAddress, false);
+    assert.equal(h.scheduledTimers.length, 1, 'must schedule short auto-poll when server is still pending');
+    assert.equal(h.scheduledTimers[0].ms, 4000);
+  }
+
+  // 2. ?status=approved + server returns in_review -> renders in_review (not approved), no street address, schedules auto-poll
+  {
+    const h = createPollDiditHarness({
+      savedBooking: savedStay,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          found: true,
+          status: 'in_review',
+          doorCodeEligible: false,
+          booking: { bookingRef: 'OVR-FAKE-1001', propertyId: '603326', idVerificationStatus: 'in_review', doorCodeEligible: false }
+        })
+      })
+    });
+    await h.pollDiditStatus('OVR-FAKE-1001', { autoPoll: true, sessionId: 'didit-sess-2', urlStatus: 'approved' });
+    assert.equal(h.renderedModels.length, 1);
+    assert.equal(h.renderedModels[0].status, 'in_review');
+    assert.equal(h.renderedModels[0]._isVerified, false);
+    assert.equal(h.renderedModels[0]._showStreetAddress, false);
+    assert.equal(h.scheduledTimers.length, 1, 'must auto-poll in_review when ?status=approved hints webhook delay');
+  }
+
+  // 3. ?status=approved + server returns declined -> preserves declined, not verified, no street address, stops polling immediately
+  {
+    const h = createPollDiditHarness({
+      savedBooking: savedStay,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          found: true,
+          status: 'declined',
+          doorCodeEligible: false,
+          verificationUrl: 'https://verify.example.invalid/retry-1',
+          booking: { bookingRef: 'OVR-FAKE-1001', propertyId: '603326', idVerificationStatus: 'declined', doorCodeEligible: false }
+        })
+      })
+    });
+    await h.pollDiditStatus('OVR-FAKE-1001', { autoPoll: true, sessionId: 'didit-sess-3', urlStatus: 'approved' });
+    assert.equal(h.renderedModels.length, 1);
+    assert.equal(h.renderedModels[0].status, 'declined');
+    assert.equal(h.renderedModels[0]._isVerified, false);
+    assert.equal(h.renderedModels[0]._showStreetAddress, false);
+    assert.equal(h.scheduledTimers.length, 0, 'must stop polling immediately when server returns declined');
+  }
+
+  // 4. ?status=approved + server returns approved (and doorCodeEligible) -> verified, street address revealed, stops polling
+  {
+    const h = createPollDiditHarness({
+      savedBooking: savedStay,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          found: true,
+          status: 'approved',
+          doorCodeEligible: true,
+          booking: { bookingRef: 'OVR-FAKE-1001', propertyId: '603326', arrival: '2027-04-10', departure: '2027-04-13', idVerificationStatus: 'approved', doorCodeEligible: true }
+        })
+      })
+    });
+    await h.pollDiditStatus('OVR-FAKE-1001', { autoPoll: true, sessionId: 'didit-sess-4', urlStatus: 'approved' });
+    assert.equal(h.renderedModels.length, 1);
+    assert.equal(h.renderedModels[0].status, 'approved');
+    assert.equal(h.renderedModels[0]._isVerified, true);
+    assert.equal(h.renderedModels[0]._showStreetAddress, true);
+    assert.equal(h.scheduledTimers.length, 0, 'must stop polling immediately when server confirms approved');
+  }
+
+  // 5. ?status=approved + missing both ref and sid -> renders pending (never approved), no street address, no fetch
+  {
+    const h = createPollDiditHarness({
+      savedBooking: null,
+      fetchImpl: async () => { throw new Error('fetch should not be called without ref or sid'); }
+    });
+    await h.pollDiditStatus('', { autoPoll: true, sessionId: '', urlStatus: 'approved' });
+    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(h.renderedModels.length, 1);
+    assert.equal(h.renderedModels[0].status, 'pending');
+    assert.equal(h.renderedModels[0]._isVerified, false);
+    assert.equal(h.renderedModels[0]._showStreetAddress, false);
+  }
+
+  // 6. ?status=approved + network failure -> renders pending retry card with error note (never silent or approved)
+  {
+    const h = createPollDiditHarness({
+      savedBooking: savedStay,
+      fetchImpl: async () => { throw new Error('network down'); }
+    });
+    await h.pollDiditStatus('OVR-FAKE-1001', { autoPoll: true, sessionId: 'didit-sess-6', urlStatus: 'approved' });
+    assert.equal(h.renderedModels.length, 1);
+    assert.equal(h.renderedModels[0].status, 'pending');
+    assert.equal(h.renderedModels[0]._isVerified, false);
+    assert.equal(h.renderedModels[0]._showStreetAddress, false);
+    assert.match(h.renderedModels[0].note, /Could not refresh status right now/i);
+  }
+
+  // 7. Webhook delay transition: pending on attempt 0 -> polls -> approved on attempt 1 -> transitions to verified & stops
+  {
+    let call = 0;
+    const h = createPollDiditHarness({
+      savedBooking: savedStay,
+      fetchImpl: async () => {
+        call += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            found: true,
+            status: call === 1 ? 'pending' : 'approved',
+            doorCodeEligible: call !== 1,
+            booking: { bookingRef: 'OVR-FAKE-1001', propertyId: '603326', arrival: '2027-04-10', departure: '2027-04-13', idVerificationStatus: call === 1 ? 'pending' : 'approved', doorCodeEligible: call !== 1 }
+          })
+        };
+      }
+    });
+    await h.pollDiditStatus('OVR-FAKE-1001', { autoPoll: true, sessionId: 'didit-sess-7', urlStatus: 'approved' });
+    assert.equal(h.renderedModels.length, 1);
+    assert.equal(h.renderedModels[0].status, 'pending');
+    assert.equal(h.scheduledTimers.length, 1);
+    await h.scheduledTimers[0].cb();
+    assert.equal(h.renderedModels.length, 2);
+    assert.equal(h.renderedModels[1].status, 'approved');
+    assert.equal(h.renderedModels[1]._isVerified, true);
+    assert.equal(h.renderedModels[1]._showStreetAddress, true);
+    assert.equal(h.scheduledTimers.length, 1, 'no further polling after server confirms approved');
+  }
+});
+

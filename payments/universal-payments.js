@@ -1095,15 +1095,8 @@ export async function mountUniversalCheckout({
     const sid = String(sessionId || saved.diditSessionId || '').trim();
     const normUrlStatus = String(urlStatus || '').trim().toLowerCase();
     const guestPhone = fallbackModel.guestPhone || saved.guestPhone || state.guestPhone || '';
-    if (normUrlStatus === 'approved' && !ref && !sid) {
-      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: 'approved', configured: true, showStaySummary: Boolean(saved.propertyId) });
-    } else if (normUrlStatus === 'approved' && attempt === 0 && saved.arrival && saved.departure) {
-      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: 'approved', configured: true, showStaySummary: true });
-    }
     if (!ref && !sid) {
-      if (normUrlStatus !== 'approved') {
-        renderDiditCard({ bookingRef: '', guestPhone, status: normUrlStatus === 'in_review' ? 'in_review' : 'pending', configured: true, note: 'Returned from photo ID verification. If you just finished, your door code will activate at 2:45 PM on check-in day.' });
-      }
+      renderDiditCard({ bookingRef: '', guestPhone, status: normUrlStatus === 'in_review' ? 'in_review' : 'pending', configured: true, note: 'Returned from photo ID verification. If you just finished, your door code will activate at 2:45 PM on check-in day.' });
       return;
     }
     try {
@@ -1131,8 +1124,8 @@ export async function mountUniversalCheckout({
         try { window.sessionStorage?.setItem(OVR_LAST_BOOKING_KEY, JSON.stringify({ ...saved, ...hydratedModel, diditSessionId: data.sessionId || sid, diditUrl: data.verificationUrl || saved.diditUrl || '' })); } catch {}
       }
       const rawDbStatus = String(data.status || b?.idVerificationStatus || '').toLowerCase();
-      const effectiveStatus = (normUrlStatus === 'approved' || rawDbStatus === 'approved' || data.doorCodeEligible || b?.doorCodeEligible)
-        ? 'approved' : (rawDbStatus || (normUrlStatus === 'in_review' ? 'in_review' : 'pending'));
+      const effectiveStatus = (rawDbStatus === 'approved' || Boolean(data.doorCodeEligible) || Boolean(b?.doorCodeEligible))
+        ? 'approved' : (rawDbStatus || 'pending');
       renderDiditCard({
         ...hydratedModel,
         bookingRef: hydratedModel.bookingRef || ref,
@@ -1145,13 +1138,13 @@ export async function mountUniversalCheckout({
         showStaySummary: Boolean(hydratedModel.propertyId || saved.propertyId || ref),
         note: (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') ? 'Still awaiting verification confirmation. Tap "I\u2019ve completed ID verification" once finished.' : ''
       });
-      if (autoPoll && (effectiveStatus === 'pending' || effectiveStatus === 'in_progress') && attempt < 4) {
+      const shouldPoll = !data.alreadyVerified && (effectiveStatus === 'pending' || effectiveStatus === 'in_progress' || (effectiveStatus === 'in_review' && normUrlStatus === 'approved'));
+      if (autoPoll && shouldPoll && rawDbStatus !== 'approved' && rawDbStatus !== 'declined' && attempt < 4) {
         window.setTimeout(() => pollDiditStatus(ref, { autoPoll: true, attempt: attempt + 1, sessionId: sid, urlStatus: normUrlStatus, fallbackModel }), 4000);
       }
     } catch {
-      if (normUrlStatus !== 'approved') {
-        renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackModel.status || 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now.' });
-      }
+      const fallbackStatus = String(fallbackModel.status || '').toLowerCase();
+      renderDiditCard({ bookingRef: ref, sessionId: sid, guestPhone, status: fallbackStatus === 'in_review' ? 'in_review' : 'pending', verificationUrl: fallbackModel.verificationUrl || saved.diditUrl || '', configured: true, note: 'Could not refresh status right now.' });
     }
   }
 
