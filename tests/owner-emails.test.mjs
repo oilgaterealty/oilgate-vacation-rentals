@@ -134,6 +134,7 @@ async function openPage({ stored = null, fresh = false, path = '/', reply, durin
     const deps = {
       'og-id.js': await import(`../assets/og-id.js?owner=${Math.random()}`),
       'og-id-install.js': await import('../assets/og-id-install.js'),
+      'og-id-help.js': await import('../assets/og-id-help.js'),
       'checkout-signin.js': await import('../assets/checkout-signin.js')
     };
     const source = fs.readFileSync(new URL('v5-preview/assets/og-account.js', ROOT), 'utf8')

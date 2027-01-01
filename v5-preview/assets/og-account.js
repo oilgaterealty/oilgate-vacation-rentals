@@ -16,9 +16,10 @@ import {
   readStoredOgIdSession,
   safeOgIdDest,
   takePendingOgIdDest
-} from '../../assets/og-id.js?v=20261231ogid2';
-import { clearSignInDraft, dropUnfinishedSignInDraft } from '../../assets/checkout-signin.js?v=20261231ogid2';
-import { isInstalledApp, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231ogid2';
+} from '../../assets/og-id.js?v=20261231help1';
+import { clearSignInDraft, dropUnfinishedSignInDraft } from '../../assets/checkout-signin.js?v=20261231help1';
+import { OG_ID_HELP_LABEL, forgetOgIdHelp, openOgIdHelp } from '../../assets/og-id-help.js?v=20261231help1';
+import { isInstalledApp, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231help1';
 
 const GUEST_PROFILE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-profile';
 const APP_NAME = 'Oilgate Vacation Rentals';
@@ -274,6 +275,13 @@ function installMenuItem() {
   return isInstalledApp() ? '' : '<button type="button" class="og-acct-item" role="menuitem" data-og-action="install"><span>Install App</span></button>';
 }
 
+const helpMenuItem = () => `<button type="button" class="og-acct-item" role="menuitem" data-testid="account-get-help" data-og-action="help"><span>${OG_ID_HELP_LABEL}</span></button>`;
+
+/** Get Help / Report Issue, with the person's email filled in once the account check has answered. */
+function openHelp(returnFocus) {
+  openOgIdHelp({ email: (state.session && state.profile?.email) || '', getToken: currentToken, returnFocus });
+}
+
 function mountAccountUi() {
   const topInner = document.querySelector('header.top .top-inner');
   if (!topInner || topInner.querySelector('.og-acct-wrap')) return;
@@ -340,6 +348,7 @@ function mountAccountUi() {
       menu.innerHTML = `
         <button type="button" class="og-acct-item og-acct-item--primary" role="menuitem" data-og-action="signin"><span>Sign In</span></button>
         ${installMenuItem()}
+        ${helpMenuItem()}
       `;
       return;
     }
@@ -352,6 +361,7 @@ function mountAccountUi() {
           ? '<button type="button" class="og-acct-item" role="menuitem" data-og-action="retry"><span>Try Again</span></button>'
           : '<button type="button" class="og-acct-item" role="menuitem" disabled><span>Loading...</span></button>'}
         ${installMenuItem()}
+        ${helpMenuItem()}
         <button type="button" class="og-acct-item og-acct-item--danger" role="menuitem" data-og-action="signout"><span>Sign Out</span></button>
       `;
       return;
@@ -376,6 +386,7 @@ function mountAccountUi() {
       </div>
       ${items}
       ${installMenuItem()}
+      ${helpMenuItem()}
       <button type="button" class="og-acct-item og-acct-item--danger" role="menuitem" data-og-action="signout"><span>Sign Out</span></button>
     `;
   };
@@ -413,6 +424,7 @@ function mountAccountUi() {
     if (action === 'signout') { closeMenu(); signOut(); return; }
     if (action === 'signin') { openAuthModal(); return; }
     if (action === 'retry') { loadGuestProfile(); renderMenu(); return; }
+    if (action === 'help') { closeMenu(); openHelp(btn); return; }
     if (action === 'install') { closeMenu(); triggerOgIdInstall({ appName: APP_NAME, returnFocus: btn }); }
   });
 
@@ -424,7 +436,7 @@ function mountAccountUi() {
   listeners.add(() => {
     const signedIn = Boolean(state.session);
     // Signing in or out (here or in another tab) takes any open card or account panel away.
-    if (shownSignedIn !== signedIn) { closeMenu(); closeModal(); menu.innerHTML = ''; }
+    if (shownSignedIn !== signedIn) { closeMenu(); closeModal(); forgetOgIdHelp(); menu.innerHTML = ''; }
     shownSignedIn = signedIn;
     renderButton();
     if (!menu.hidden) renderMenu();
@@ -449,6 +461,7 @@ window.OilgateAccount = {
     holder.querySelector('.og-auth-close')?.addEventListener('click', () => holder.remove());
     mountOgIdLoginCard(holder.querySelector('[data-og-card]'), { returnPath: options.returnPath, inline: true, onInstall: () => holder.remove() });
   },
+  openHelp,
   refreshProfile: loadGuestProfile,
   onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); }
 };

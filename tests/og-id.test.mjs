@@ -395,7 +395,7 @@ test('a renewal already on its way cannot bring a session back after Sign Out', 
   }
 });
 
-const SIGNIN_FILES = ['assets/og-id.js', 'assets/og-id-callback.js', 'assets/account.js', 'v5-preview/assets/og-account.js', 'payments/universal-payments.js'];
+const SIGNIN_FILES = ['assets/og-id.js', 'assets/og-id-help.js', 'assets/og-id-callback.js', 'assets/account.js', 'v5-preview/assets/og-account.js', 'payments/universal-payments.js'];
 
 test('no page signs out of other apps or keeps an old way to sign in', () => {
   for (const rel of SIGNIN_FILES) {
@@ -415,7 +415,7 @@ test('Sign Out in another tab clears this one', () => {
 test('one module instance: every page loads og-id.js, install and checkout-signin at one address', () => {
   const seen = {};
   for (const rel of [...SIGNIN_FILES]) {
-    for (const m of read(rel).matchAll(/from '([^']*(og-id|og-id-install|checkout-signin)\.js[^']*)'/g)) {
+    for (const m of read(rel).matchAll(/from '([^']*(og-id|og-id-install|og-id-help|checkout-signin)\.js[^']*)'/g)) {
       (seen[m[2]] ??= new Set()).add(new URL(m[1], new URL(rel, `${ORIGIN}/`)).href);
     }
   }
