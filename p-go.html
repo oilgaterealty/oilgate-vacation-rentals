@@ -1,0 +1,28 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Secure Checkout | Oilgate Vacation Rentals</title>
+<meta name="description" content="Complete your Oilgate Vacation Rentals stay or deposit securely.">
+<meta name="robots" content="noindex,nofollow">
+<meta property="og:title" content="Secure Checkout | Oilgate Vacation Rentals">
+<meta property="og:description" content="Open your personal checkout link from Oilgate Vacation Rentals.">
+<meta property="og:image" content="https://vacationrentals.oilgaterealty.com/v5-preview/img/experience-oakdale-exterior.webp">
+<link rel="icon" href="/favicon.ico?v=6" sizes="any">
+<script>
+(function () {
+  var m = window.location.pathname.match(/^\/p\/([A-Za-z0-9_-]{6,16})\/?$/);
+  if (m) {
+    window.location.replace('/direct/checkout.html?g=' + encodeURIComponent(m[1]) + (window.location.hash || ''));
+    return;
+  }
+  window.location.replace('/direct/checkout.html');
+})();
+</script>
+</head>
+<body style="font-family:system-ui,-apple-system,sans-serif;padding:48px 24px;text-align:center;color:#012342;">
+<p>Opening your secure checkout link&hellip;</p>
+<p><a href="/direct/checkout.html" style="color:#012342;">Continue to checkout</a></p>
+</body>
+</html>

@@ -185,7 +185,7 @@ const MUST_LOAD = ['index.html', 'direct/checkout.html', 'deposit.html', 'paymen
 // Stops at the first bad group, so putting the old version back always has time.
 async function checkSite(deployment, staged, changed) {
   const deadline = Date.now() + 8 * 60000;
-  const files = [...new Set([...MUST_LOAD, ...changed])].filter((f) => f !== 'CNAME' && f !== '404.html' && staged.has(f));
+  const files = [...new Set([...MUST_LOAD, ...changed])].filter((f) => f !== 'CNAME' && f !== '404.html' && f !== '_redirects' && f !== '_headers' && staged.has(f));
   const bad = [];
   const unsure = [];
   for (let i = 0; i < files.length && !bad.length; i += 10) {
