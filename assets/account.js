@@ -1,7 +1,7 @@
 // Oilgate Vacation Rentals - Guest Account, Stays, Loyalty & Affiliate Portal
 // Signed out: the shared OG-ID card (./og-id.js). What an account may see is decided by the
 // guest-account function from the session token, never by this page.
-import { getOgIdClient, mountOgIdLoginCard } from './og-id.js?v=20261231help1';
+import { getOgIdClient, mountOgIdLoginCard } from './og-id.js?v=20261231phones1';
 
 const GUEST_ACCOUNT_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account';
 const DIDIT_SESSION_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/didit-create-session';

@@ -8,7 +8,7 @@
 
 import {
   clearSignInDraft, createSignInHolds, isDefinitePaymentError, saveSignInDraft, signInReturnPath, takeSignInDraft
-} from '../assets/checkout-signin.js?v=20261231help1';
+} from '../assets/checkout-signin.js?v=20261231phones1';
 import {
   PROPERTIES,
   formatUsd,
