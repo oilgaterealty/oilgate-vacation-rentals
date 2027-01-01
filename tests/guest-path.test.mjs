@@ -4178,4 +4178,176 @@ describe('Pepper stay guardrails and module import alignment', () => {
     assert.equal(res.blocked, false, `Expected editable files only, got blocked: ${JSON.stringify(res.matches)}`);
     assert.equal(res.matches.length, 0);
   });
+
+  test('4. Akron calendar anchor resolves "book tonight" identically across America/Los_Angeles, UTC, and America/New_York', async () => {
+    const runInTz = (tz, isoTimestamp) => new Promise((resolve, reject) => {
+      const script = `
+        import { parseStayIntent } from './v5-preview/assets/pepper-core.js';
+        import { getAkronAnchorDate, getAkronTodayIso, validateStayGuardrails } from './v5-preview/assets/pepper.js';
+        const now = new Date(${JSON.stringify(isoTimestamp)});
+        const anchor = getAkronAnchorDate(now);
+        const parsed = parseStayIntent('book tonight', null, anchor);
+        const guard = validateStayGuardrails('book tonight', parsed.stay, now);
+        console.log(JSON.stringify({
+          todayIso: getAkronTodayIso(now),
+          matched: parsed.matched,
+          checkin: parsed.stay?.checkin || null,
+          checkout: parsed.stay?.checkout || null,
+          nights: parsed.stay?.nights || null,
+          guardOk: guard.ok,
+          guardReason: guard.reason,
+        }));
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: ROOT,
+        env: { ...process.env, TZ: tz },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.stderr.on('data', (chunk) => { err += chunk; });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`TZ=${tz} exited ${code}: ${err}`));
+        else resolve(JSON.parse(out.trim()));
+      });
+    });
+
+    // 2026-12-29T05:30:00Z -> 2026-12-29 00:30 EST in Akron, 2026-12-28 21:30 PST in Los Angeles
+    const [laAfterAkronMidnight, nyAfterAkronMidnight] = await Promise.all([
+      runInTz('America/Los_Angeles', '2026-12-29T05:30:00Z'),
+      runInTz('America/New_York', '2026-12-29T05:30:00Z'),
+    ]);
+    assert.equal(laAfterAkronMidnight.todayIso, '2026-12-29');
+    assert.equal(laAfterAkronMidnight.matched, true);
+    assert.equal(laAfterAkronMidnight.checkin, '2026-12-29');
+    assert.equal(laAfterAkronMidnight.checkout, '2026-12-30');
+    assert.equal(laAfterAkronMidnight.nights, 1);
+    assert.equal(laAfterAkronMidnight.guardOk, true);
+    assert.deepEqual(laAfterAkronMidnight, nyAfterAkronMidnight);
+
+    // 2026-12-29T02:00:00Z -> 2026-12-28 21:00 EST in Akron, 2026-12-29 02:00 in UTC
+    const [utcAfterUtcMidnight, nyEvening] = await Promise.all([
+      runInTz('UTC', '2026-12-29T02:00:00Z'),
+      runInTz('America/New_York', '2026-12-29T02:00:00Z'),
+    ]);
+    assert.equal(utcAfterUtcMidnight.todayIso, '2026-12-28');
+    assert.equal(utcAfterUtcMidnight.matched, true);
+    assert.equal(utcAfterUtcMidnight.checkin, '2026-12-28');
+    assert.equal(utcAfterUtcMidnight.checkout, '2026-12-29');
+    assert.equal(utcAfterUtcMidnight.nights, 1);
+    assert.equal(utcAfterUtcMidnight.guardOk, true);
+    assert.deepEqual(utcAfterUtcMidnight, nyEvening);
+  });
+
+  test('5. Monthly 31-to-90-night stays, year-boundary stays, and all 9 guardrail bypass edge cases', async () => {
+    const pepperMod = await import('../v5-preview/assets/pepper.js');
+    const core = await import('../v5-preview/assets/pepper-core.js');
+
+    assert.equal(typeof pepperMod.getAkronAnchorDate, 'function', 'pepper.js must export getAkronAnchorDate');
+    assert.equal(typeof pepperMod.reconcileStayState, 'function', 'pepper.js must export reconcileStayState');
+    assert.equal(pepperMod.MAX_STAY_NIGHTS, 90, 'MAX_STAY_NIGHTS must match payments-core MAX_NIGHTS = 90');
+
+    const refNow = new Date('2026-12-28T15:00:00Z'); // 2026-12-28 10:00 EST in Akron
+    const anchorNow = pepperMod.getAkronAnchorDate(refNow);
+
+    // Valid 45-night monthly stays (range & explicit duration) must NOT downgrade to 1 night
+    for (const monthlyMsg of [
+      'Book May 1 to June 15',
+      'Book 2027-05-01 for 45 nights',
+    ]) {
+      const parsed = core.parseStayIntent(monthlyMsg, null, anchorNow);
+      assert.equal(parsed.matched, true, `Expected stay match for: ${monthlyMsg}`);
+      const reconciled = pepperMod.reconcileStayState(monthlyMsg, parsed.stay, refNow);
+      assert.equal(reconciled.checkin, '2027-05-01', `Check-in mismatch for: ${monthlyMsg}`);
+      assert.equal(reconciled.checkout, '2027-06-15', `Check-out mismatch for: ${monthlyMsg}`);
+      assert.equal(reconciled.nights, 45, `Nights mismatch for: ${monthlyMsg}`);
+
+      const check = pepperMod.validateStayGuardrails(monthlyMsg, reconciled, refNow);
+      assert.equal(check.ok, true, `Monthly stay must pass guardrails: ${monthlyMsg}`);
+
+      const reply = core.buildStayReply(reconciled, null, { basePath: '/' });
+      assert.ok(reply.cta?.href, `Monthly stay must emit Reserve CTA: ${monthlyMsg}`);
+      const url = new URL(reply.cta.href, 'https://example.test');
+      assert.equal(url.searchParams.get('checkin'), '2027-05-01');
+      assert.equal(url.searchParams.get('checkout'), '2027-06-15');
+      assert.match(reply.text, /45 nights/);
+      assert.equal(core.safeReply(reply.text, []), reply.text);
+    }
+
+    // Valid year-boundary stay up to 90 nights remains valid
+    const yearBoundaryMsg = 'Book Dec 28 to Jan 2';
+    const ybParsed = core.parseStayIntent(yearBoundaryMsg, null, anchorNow);
+    assert.equal(ybParsed.matched, true);
+    const ybReconciled = pepperMod.reconcileStayState(yearBoundaryMsg, ybParsed.stay, refNow);
+    assert.equal(ybReconciled.checkin, '2026-12-28');
+    assert.equal(ybReconciled.checkout, '2027-01-02');
+    assert.equal(ybReconciled.nights, 5);
+    const ybCheck = pepperMod.validateStayGuardrails(yearBoundaryMsg, ybReconciled, refNow);
+    assert.equal(ybCheck.ok, true, 'Year-boundary stay Dec 28 to Jan 2 must remain valid');
+
+    // Over-90-night stays (date range & duration) must be rejected with cta: null
+    for (const over90Msg of [
+      'Book 2027-05-01 to 2027-08-15',
+      'Book 2027-05-01 for 95 nights',
+    ]) {
+      const parsed = core.parseStayIntent(over90Msg, null, anchorNow);
+      const reconciled = pepperMod.reconcileStayState(over90Msg, parsed.stay, refNow);
+      const check = pepperMod.validateStayGuardrails(over90Msg, reconciled, refNow);
+      assert.equal(check.ok, false, `Expected >90-night rejection for: ${over90Msg}`);
+      assert.equal(check.reason, 'max_nights');
+      assert.equal(check.cta, null);
+      assert.match(check.text, /90 nights/i);
+      assert.equal(core.safeReply(check.text, []), check.text, `safeReply must accept rejection for: ${over90Msg}`);
+    }
+
+    // Cross-month reversed range & month-plus-year reversed range must be rejected with reason: 'reversed_dates'
+    for (const reversedMsg of [
+      'Book June 5 to May 25',
+      'Book May 10, 2027 to May 5, 2027',
+    ]) {
+      const parsed = core.parseStayIntent(reversedMsg, null, anchorNow);
+      const check = pepperMod.validateStayGuardrails(reversedMsg, parsed.stay, refNow);
+      assert.equal(check.ok, false, `Expected reversed-date rejection for: ${reversedMsg}`);
+      assert.equal(check.reason, 'reversed_dates');
+      assert.equal(check.cta, null);
+      assert.equal(core.safeReply(check.text, []), check.text, `safeReply must accept rejection for: ${reversedMsg}`);
+    }
+
+    // Explicit past-year date range must be rejected with reason: 'past_date' before future-year rollover
+    const pastYearMsg = 'Book May 10, 2025 to May 13, 2025';
+    const pastYearParsed = core.parseStayIntent(pastYearMsg, null, anchorNow);
+    const pastYearCheck = pepperMod.validateStayGuardrails(pastYearMsg, pastYearParsed.stay, refNow);
+    assert.equal(pastYearCheck.ok, false, 'Explicit past-year stay must be rejected');
+    assert.equal(pastYearCheck.reason, 'past_date');
+    assert.equal(pastYearCheck.cta, null);
+    assert.equal(core.safeReply(pastYearCheck.text, []), pastYearCheck.text);
+
+    // Zero and negative guest counts must be rejected with cta: null
+    for (const badGuestMsg of [
+      'Book May 10 to May 13 for 0 guests',
+      'Book May 10 to May 13 for -2 guests',
+    ]) {
+      const parsed = core.parseStayIntent(badGuestMsg, null, anchorNow);
+      const check = pepperMod.validateStayGuardrails(badGuestMsg, parsed.stay, refNow);
+      assert.equal(check.ok, false, `Expected invalid-guest rejection for: ${badGuestMsg}`);
+      assert.equal(check.reason, 'invalid_guests');
+      assert.equal(check.cta, null);
+      assert.match(check.text, /at least 1 guest/i);
+      assert.equal(core.safeReply(check.text, []), check.text, `safeReply must accept rejection for: ${badGuestMsg}`);
+    }
+
+    // Raw unmatched guardrail checks work with stay=null for all rejection reasons
+    assert.equal(pepperMod.validateStayGuardrails('95 nights', null, refNow).reason, 'max_nights');
+    assert.equal(pepperMod.validateStayGuardrails('May 10, 2025 to May 13, 2025', null, refNow).reason, 'past_date');
+    assert.equal(pepperMod.validateStayGuardrails('0 guests', null, refNow).reason, 'invalid_guests');
+    assert.equal(pepperMod.validateStayGuardrails('-2 guests', null, refNow).reason, 'invalid_guests');
+
+    // Verify handleUserText wires getAkronAnchorDate, reconcileStayState, and unrestricted rawGuard rejections
+    assert.match(PEPPER_JS_SRC, /const akronNow = getAkronAnchorDate\(now\);/);
+    assert.match(PEPPER_JS_SRC, /parseStayIntent\(text,\s*staySeed,\s*akronNow\)/);
+    assert.match(PEPPER_JS_SRC, /reconcileStayState\(/);
+    assert.match(PEPPER_JS_SRC, /if \(stayResult\.matched \|\| \(rawGuard && !rawGuard\.ok\)\)/);
+  });
 });
