@@ -326,7 +326,7 @@ function makeFakeGuestAccountFetch({ bookingsRows, ignoreQueryFilter = false, re
   };
 }
 
-test('guest-account requests payment_status=eq.paid, hides unpaid stays, and never leaks property_address on unpaid rows', async () => {
+test('guest-account hides abandoned unpaid stays via visibleStays and never leaks property_address on unpaid rows', async () => {
   const unpaidWithLegacyDefaultStatus = {
     booking_ref: 'OVR-UNPAID-1',
     property_id: '603326',
@@ -356,7 +356,7 @@ test('guest-account requests payment_status=eq.paid, hides unpaid stays, and nev
     deposit_status: 'collected'
   };
 
-  // 1) Normal DB filtering path: guest-account MUST query with payment_status=eq.paid
+  // 1) Normal guest-account path: abandoned unpaid row is filtered out by visibleStays, leaving only paid stay
   const recordedUrls = [];
   const res1 = await callDenoHandler(
     'supabase/functions/guest-account/index.ts',
@@ -370,29 +370,30 @@ test('guest-account requests payment_status=eq.paid, hides unpaid stays, and nev
   const body1 = await res1.json();
   const bookingsGet = recordedUrls.find((r) => r.method === 'GET' && r.url.includes('/rest/v1/ovr_bookings?'));
   assert.ok(bookingsGet, 'guest-account must query ovr_bookings');
-  assert.ok(
-    bookingsGet.url.includes('payment_status=eq.paid'),
-    `guest-account ovr_bookings query must include payment_status=eq.paid; got: ${bookingsGet.url}`
-  );
   const allStays1 = [...(body1.stays?.upcoming || []), ...(body1.stays?.past || [])];
   assert.equal(allStays1.length, 1, 'only paid stay should be returned');
   assert.equal(allStays1[0].booking_ref, 'OVR-PAID-1');
   assert.equal(allStays1[0].property_address, '205 Oakdale Ave, Unit 1, Akron, OH 44302');
 
-  // 2) Defense-in-depth mapper path: even if an unpaid row with status='confirmed' reaches the mapper,
-  //    isPaid must be false and property_address must be null.
+  // 2) Defense-in-depth mapper path: even if an unpaid row with status='confirmed' passes visibleStays
+  //    (e.g. a Lodgify-linked row whose payment_status is not 'paid'), isPaid must be false and property_address must be null.
+  const unpaidVisibleRow = {
+    ...unpaidWithLegacyDefaultStatus,
+    booking_ref: 'OVR-UNPAID-VISIBLE-1',
+    lodgify_booking_id: 'LDG-UNPAID-1'
+  };
   const res2 = await callDenoHandler(
     'supabase/functions/guest-account/index.ts',
     new Request('https://example.test/guest-account', {
       method: 'GET',
       headers: { Authorization: 'Bearer fake-jwt-token' }
     }),
-    makeFakeGuestAccountFetch({ bookingsRows: [unpaidWithLegacyDefaultStatus], ignoreQueryFilter: true })
+    makeFakeGuestAccountFetch({ bookingsRows: [unpaidVisibleRow], ignoreQueryFilter: true })
   );
   assert.equal(res2.status, 200);
   const body2 = await res2.json();
   const leakedStay = [...(body2.stays?.upcoming || []), ...(body2.stays?.past || [])][0];
-  assert.ok(leakedStay, 'expected single simulated row from ignoreQueryFilter');
+  assert.ok(leakedStay, 'expected single visible unpaid row');
   assert.equal(
     leakedStay.property_address,
     null,
