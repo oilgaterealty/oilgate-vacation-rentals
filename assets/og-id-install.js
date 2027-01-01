@@ -40,7 +40,8 @@ export function isInstalledApp(win = typeof window === 'undefined' ? null : wind
 
 /**
  * True on a phone or a tablet, false on a computer. Goes by the device, never by the window's width. iPadOS and
- * large Android tablets call themselves a Mac or Linux: touch tells them apart.
+ * large Android tablets call themselves a Mac or Linux: touch tells an iPad from a Mac, and a
+ * screen that can be turned tells an Android tablet from a Linux touch laptop.
  */
 export function isPhoneOrTablet(win = typeof window === 'undefined' ? null : window) {
   const nav = win?.navigator;
@@ -51,8 +52,7 @@ export function isPhoneOrTablet(win = typeof window === 'undefined' ? null : win
   if (/iPhone|iPad|iPod|Android|Silk|Kindle|Mobile|Tablet/i.test(ua)) return true;
   if (/Macintosh/i.test(ua)) return touch > 1;
   if (nav.userAgentData?.mobile === true) return true;
-  if (!/Linux/i.test(ua) || touch <= 1) return false;
-  try { return Boolean(win.matchMedia?.('(pointer: coarse)')?.matches); } catch { return false; }
+  return /Linux/i.test(ua) && touch > 1 && 'orientation' in win;
 }
 
 /** Whether this window gets an Install App button at all. */
