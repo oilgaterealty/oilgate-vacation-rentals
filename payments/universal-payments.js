@@ -1439,6 +1439,9 @@ export async function mountUniversalCheckout({
       } else if (!isDepositOnly || state.lodgifyReservationId) {
         msgEl.className = 'up-form-msg is-error';
         msgEl.textContent = quote.error;
+      } else {
+        msgEl.className = 'up-form-msg';
+        msgEl.textContent = quote.error || 'Enter your reservation confirmation ID.';
       }
       return quote;
     }
@@ -1446,7 +1449,7 @@ export async function mountUniversalCheckout({
     if (state.priceChangeNotice) {
       msgEl.className = 'up-form-msg is-error';
       msgEl.textContent = state.priceChangeNotice;
-    } else if (msgEl.classList.contains('is-error')) {
+    } else if (!msgEl.classList.contains('is-success') && !msgEl.classList.contains('is-info')) {
       msgEl.textContent = '';
       msgEl.className = 'up-form-msg';
     }
@@ -1761,6 +1764,9 @@ export async function mountUniversalCheckout({
         if (res.status === 409 && data?.code === 'dates_unavailable') {
           state.quoteStatus = 'unavailable';
           state.quoteError = data.error || 'Selected dates are no longer available. Please choose different dates.';
+        } else if (res.status === 400 && typeof data?.error === 'string' && data.error.trim()) {
+          state.quoteStatus = data.code || 'invalid_request';
+          state.quoteError = data.error.trim();
         } else {
           state.quoteStatus = 'error';
           state.quoteError = PRICE_UNAVAILABLE_MESSAGE;
