@@ -351,7 +351,6 @@ if (root) {
         <header class="pepper-head">
           <div>
             <h2 class="pepper-head-title">Pepper · Akron Concierge</h2>
-            <span class="pepper-head-sub">Oilgate Vacation Rentals</span>
           </div>
           <div class="pepper-head-actions">
             <button type="button" class="pepper-clear" aria-label="Clear chat history">Clear</button>

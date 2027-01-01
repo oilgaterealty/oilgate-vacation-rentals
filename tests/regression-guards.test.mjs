@@ -744,3 +744,42 @@ test('Account page: Verify Photo ID speaks the same field names as didit-create-
   for (const field of ['verificationUrl', 'alreadyVerified']) assert.ok(acctJs.includes(`out.${field}`) && didit.includes(field), field);
   assert.ok(!/guest_email:|didit_url;|out\.didit_url/.test(acctJs), 'the old names never opened the check');
 });
+
+test('31. Editable guest pages and Pepper drawer omit .label eyebrows, inline .glass-card border-top strips, and .pepper-head-sub subtext', () => {
+  const propertyPages = [
+    'unit-1-at-oilgate-at-oakdale.html',
+    'unit-2-at-oilgate-at-oakdale.html',
+    'oilgate-at-parkgate.html',
+  ];
+  const editablePages = [...propertyPages, '404.html'];
+
+  const labelEyebrowRe = /<p\b[^>]*\bclass="(?:[^"]*\s)?label(?:\s[^"]*)?"[^>]*>/i;
+  for (const rel of editablePages) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(
+      labelEyebrowRe.test(html),
+      false,
+      `${rel} must have zero <p class="label"> eyebrows`
+    );
+  }
+
+  for (const rel of propertyPages) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    const cardTags = html.match(/<div\b[^>]*\bclass="[^"]*\bglass-card\b[^"]*"[^>]*>/gi) || [];
+    assert.ok(cardTags.length >= 3, `${rel} must render .glass-card containers`);
+    for (const tag of cardTags) {
+      assert.equal(
+        /\bborder-top\s*:/i.test(tag),
+        false,
+        `${rel} must not use inline border-top on .glass-card: ${tag}`
+      );
+    }
+    const padded = cardTags.filter((tag) => /style="padding:clamp\(22px,3\.2vw,38px\)"/i.test(tag));
+    assert.equal(padded.length, 3, `${rel} must keep padding:clamp(22px,3.2vw,38px) on all 3 padded .glass-card sections`);
+  }
+
+  const pepperJs = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.js'), 'utf8');
+  const pepperCss = fs.readFileSync(path.join(ROOT, 'v5-preview/assets/pepper.css'), 'utf8');
+  assert.equal(pepperJs.includes('pepper-head-sub'), false, 'v5-preview/assets/pepper.js must not render .pepper-head-sub');
+  assert.equal(pepperCss.includes('.pepper-head-sub'), false, 'v5-preview/assets/pepper.css must not define .pepper-head-sub rules');
+});
