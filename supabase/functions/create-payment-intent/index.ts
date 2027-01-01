@@ -4,6 +4,7 @@ import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES, normalizeGuestName, norma
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
 import { computeCustomStayPrice, needsLodgifyQuoteForCustom, resolveSealedQuoteOverride } from '../_shared/guest-link.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
 import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
 import { isStaleOp, listOpsByChargeId, readOp, sha256Hex, transitionOp, tryClaimOp } from '../_shared/op-journal.ts';
 import { isTemporaryProviderStatus } from '../_shared/deposit-refund.ts';
@@ -361,6 +362,19 @@ export async function handleCreatePaymentIntent(
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405, origin);
   }
+
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:create-payment-intent', tier: 'strict', windowSeconds: 60, maxRequests: 15 },
+    corsHeaders(origin),
+    {
+      supabaseUrl: getEnv('SUPABASE_URL') || '',
+      serviceRoleKey: getEnv('SUPABASE_SERVICE_ROLE_KEY') || '',
+      fetchImpl,
+      nowMs: now.getTime(),
+    },
+  );
+  if (limited) return limited;
 
   const stripeSecret = getEnv('STRIPE_SECRET_KEY') || '';
   const stripeMode = getEnv('STRIPE_MODE') === 'live' ? 'live' : 'test';

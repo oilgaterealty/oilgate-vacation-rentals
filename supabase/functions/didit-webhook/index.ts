@@ -3,6 +3,8 @@
 // with X-Signature raw fallback + -Previous secret rotation support + 300s timestamp guard),
 // updates public.guest_id_verifications, public.guest_payment_profiles, and public.ovr_bookings.
 
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
+
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -65,6 +67,17 @@ Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
   }
+
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:didit-webhook', tier: 'webhook', windowSeconds: 60, maxRequests: 300 },
+    {},
+    {
+      supabaseUrl: Deno.env.get('SUPABASE_URL') || '',
+      serviceRoleKey: Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '',
+    },
+  );
+  if (limited) return limited;
 
   const webhookSecret = (Deno.env.get('DIDIT_WEBHOOK_SECRET') || '').trim();
   if (!webhookSecret) {

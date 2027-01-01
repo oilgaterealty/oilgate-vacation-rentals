@@ -1,7 +1,8 @@
-﻿// Supabase Edge Function: guest-profile
+// Supabase Edge Function: guest-profile
 // Verifies canonical Oilgate ID (qapbcjvcslablonfpuyd.supabase.co) Bearer token,
 // persists guest_payment_profiles in Supabase, lists Stripe saved cards & OVR stays.
 
+import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
 import { isOwnerProfile, ownerAccountBody, readOilgateProfile } from '../_shared/owner-account.ts';
 
 const ALLOWED_ORIGINS = new Set([
@@ -101,6 +102,13 @@ Deno.serve(async (req: Request) => {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const limited = await enforceEdgeRateLimit(
+    req,
+    { scope: 'ovr:guest-profile', tier: 'moderate', windowSeconds: 60, maxRequests: 30 },
+    corsHeaders(origin),
+    { supabaseUrl, serviceRoleKey },
+  );
+  if (limited) return limited;
   const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY') || '';
   if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ error: 'Database configuration unavailable.' }, 503, origin);
 
