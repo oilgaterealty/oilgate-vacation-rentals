@@ -43,6 +43,7 @@ export const PUBLIC_DIRS = new Set([
   'assets',
   'data',
   'direct',
+  'p',
   'payments',
   'previews',
   'samples',

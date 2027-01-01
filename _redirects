@@ -1,2 +1,1 @@
-/p/:code /direct/checkout.html?g=:code 302
-
+/p/* /p/index.html 200
