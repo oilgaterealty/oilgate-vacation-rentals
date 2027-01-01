@@ -12,6 +12,13 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:4173', 'http://localhost:4173',
   'http://127.0.0.1:3000', 'http://localhost:3000'
 ]);
+const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
+const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
+const DEFAULT_RETURN_URL = 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1';
+const ALLOWED_RETURN_HOSTS = new Set([
+  'vacationrentals.oilgaterealty.com',
+  'oilgaterealty.com'
+]);
 const DIDIT_SESSION_ENDPOINT = 'https://verification.didit.me/v3/session/';
 const REQUESTED = 'op_didit:requested';
 const RETRYABLE = 'op_didit:retryable';
@@ -31,6 +38,62 @@ function jsonResponse(body: unknown, status: number, origin: string | null): Res
   return new Response(JSON.stringify(body), {
     status, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) }
   });
+}
+
+async function verifyOilgateToken(authHeader: string | null) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  try {
+    const res = await fetch(`${OGID_SUPABASE_URL}/auth/v1/user`, {
+      headers: { 'Authorization': `Bearer ${token}`, 'apikey': OGID_ANON_KEY }
+    });
+    if (!res.ok) return null;
+    const u = await res.json();
+    if (!u?.id || !u?.email) return null;
+    const meta = u.user_metadata || {};
+    let fullName = String(meta.full_name || meta.name || '').trim();
+    try {
+      const meRes = await fetch(`${OGID_SUPABASE_URL}/functions/v1/oilgate-id/me`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (meRes.ok) {
+        const me = await meRes.json();
+        if (me?.person?.name) fullName = String(me.person.name).trim();
+      }
+    } catch { /* optional */ }
+    return {
+      id: String(u.id),
+      email: String(u.email).trim().toLowerCase(),
+      fullName,
+      phone: String(u.phone || meta.phone || '').trim()
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeReturnUrl(raw: unknown): string {
+  const candidate = String(raw || '').trim();
+  if (!candidate) return DEFAULT_RETURN_URL;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password) return DEFAULT_RETURN_URL;
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === 'https:' && ALLOWED_RETURN_HOSTS.has(host)) {
+      return parsed.toString();
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      (host === '127.0.0.1' || host === 'localhost') &&
+      ALLOWED_ORIGINS.has(parsed.origin)
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    // fall back to default
+  }
+  return DEFAULT_RETURN_URL;
 }
 
 function normalizeUsPhone(raw: string): string | null {
@@ -291,7 +354,7 @@ Deno.serve(async (req: Request) => {
   };
   const returnUrl = bookingRef
     ? 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1&booking_ref=' + encodeURIComponent(bookingRef)
-    : String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
+    : sanitizeReturnUrl(body.returnUrl);
   if (bookingRef) {
     if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ status: 'pending_setup' }, 503, origin);
     const query = new URLSearchParams({
@@ -331,6 +394,15 @@ Deno.serve(async (req: Request) => {
     // The cached PayPal email exception is only for initial delivery.
     if (legacy && !sameEmail && (existing || b.didit_session_id)) return pending();
     replacing = existing?.didit_session_id || '';
+  } else {
+    const ogUser = await verifyOilgateToken(req.headers.get('authorization'));
+    if (!ogUser) {
+      return jsonResponse({ error: 'Valid Oilgate ID session required.' }, 401, origin);
+    }
+    oilgateUserId = ogUser.id;
+    guestEmail = ogUser.email;
+    guestName = ogUser.fullName;
+    guestPhone = ogUser.phone;
   }
 
   if (!guestEmail && !oilgateUserId && !(bookingRef && normalizeUsPhone(guestPhone))) return jsonResponse({ error: 'guestEmail or oilgateUserId is required' }, 400, origin);

@@ -581,6 +581,162 @@ test('R8-2 Didit resolves paid contact privately and returns nullable server cen
   }
 });
 
+test('didit-create-session rejects anonymous or invalid-token POST without bookingRef with 401 and zero provider calls', async () => {
+  const oldDeno = globalThis.Deno, oldFetch = globalThis.fetch;
+  let handler;
+  let diditCalls = 0, resendCalls = 0, smsCalls = 0, authCalls = 0;
+  try {
+    const vars = {
+      SUPABASE_URL: 'https://fake.local', SUPABASE_SERVICE_ROLE_KEY: 'fake',
+      DIDIT_API_KEY: 'fake', DIDIT_WORKFLOW_ID: 'fake', RESEND_API_KEY: 'fake',
+      TWILIO_ACCOUNT_SID: 'fake', TWILIO_AUTH_TOKEN: 'fake', TWILIO_FROM_NUMBER: '+13305550199'
+    };
+    globalThis.Deno = { env: { get: k => vars[k] }, serve: fn => { handler = fn; } };
+    globalThis.fetch = async (url) => {
+      if (url.includes('/auth/v1/user')) {
+        authCalls++;
+        return new Response(JSON.stringify({ error: 'invalid_jwt' }), { status: 401 });
+      }
+      if (url.includes('verification.didit.me')) { diditCalls++; return Response.json({ session_id: 's', url: 'https://example.test/id' }); }
+      if (url.includes('resend.com')) { resendCalls++; return Response.json({ id: 'e' }); }
+      if (url.includes('twilio.com')) { smsCalls++; return Response.json({ sid: 'm' }); }
+      return Response.json([]);
+    };
+    await import('../supabase/functions/didit-create-session/index.ts?auth-reject=' + crypto.randomUUID());
+
+    const cases = [
+      { body: { guestEmail: 'victim@example.test', returnUrl: 'https://evil.example/phish' } },
+      { body: { bookingRef: '', guestEmail: 'victim@example.test' } },
+      { body: { bookingRef: '   ', guestEmail: 'victim@example.test' } },
+      { body: { guestEmail: 'victim@example.test' }, headers: { Authorization: 'Bearer bad-token' } }
+    ];
+    for (const c of cases) {
+      const res = await handler(new Request('https://fake.local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(c.headers || {}) },
+        body: JSON.stringify(c.body)
+      }));
+      assert.equal(res.status, 401);
+      assert.deepEqual(await res.json(), { error: 'Valid Oilgate ID session required.' });
+    }
+    assert.equal(authCalls, 1);
+    assert.equal(diditCalls, 0);
+    assert.equal(resendCalls, 0);
+    assert.equal(smsCalls, 0);
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldDeno === undefined) delete globalThis.Deno;
+    else globalThis.Deno = oldDeno;
+  }
+});
+
+test('didit-create-session verifies Oilgate ID Bearer token and allowlists returnUrl when bookingRef is absent', async () => {
+  const oldDeno = globalThis.Deno, oldFetch = globalThis.fetch;
+  let handler;
+  const diditPayloads = [], resendRecipients = [], smsTargets = [];
+  const defaultReturn = 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1';
+  try {
+    const vars = {
+      SUPABASE_URL: 'https://fake.local', SUPABASE_SERVICE_ROLE_KEY: 'fake',
+      DIDIT_API_KEY: 'fake', DIDIT_WORKFLOW_ID: 'fake', RESEND_API_KEY: 'fake',
+      TWILIO_ACCOUNT_SID: 'fake', TWILIO_AUTH_TOKEN: 'fake', TWILIO_FROM_NUMBER: '+13305550199'
+    };
+    globalThis.Deno = { env: { get: k => vars[k] }, serve: fn => { handler = fn; } };
+    globalThis.fetch = async (url, init) => {
+      if (url.includes('/auth/v1/user')) {
+        const auth = init?.headers?.Authorization || init?.headers?.authorization || '';
+        if (auth !== 'Bearer valid-ogid-token') return new Response(null, { status: 401 });
+        return Response.json({
+          id: 'og-user-123',
+          email: 'Verified.Guest@Example.Test',
+          phone: '3305550122',
+          user_metadata: { full_name: 'Verified Guest' }
+        });
+      }
+      if (url.includes('/functions/v1/oilgate-id/me')) {
+        return Response.json({ person: { name: 'Verified Guest' } });
+      }
+      if (url.includes('verification.didit.me')) {
+        diditPayloads.push(JSON.parse(init.body));
+        return Response.json({ session_id: 'sid-og-' + diditPayloads.length, url: 'https://example.test/id/' + diditPayloads.length });
+      }
+      if (url.includes('resend.com')) {
+        resendRecipients.push(...JSON.parse(init.body).to);
+        return Response.json({ id: 'email-ok' });
+      }
+      if (url.includes('twilio.com')) {
+        smsTargets.push(new URLSearchParams(init.body).get('To'));
+        return Response.json({ sid: 'sms-ok' });
+      }
+      return Response.json([]);
+    };
+    await import('../supabase/functions/didit-create-session/index.ts?auth-allow=' + crypto.randomUUID());
+
+    const postAuth = (body) => handler(new Request('https://fake.local', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid-ogid-token' },
+      body: JSON.stringify(body)
+    }));
+
+    // Spoofed identity fields must be overwritten by verified Oilgate ID user; evil returnUrl must fall back
+    const first = await postAuth({
+      guestEmail: 'spoofed@evil.example',
+      guestName: 'Spoofed Name',
+      guestPhone: '3305559999',
+      oilgateUserId: 'spoofed-id',
+      returnUrl: 'https://evil.example/phish'
+    });
+    assert.equal(first.status, 200);
+    assert.equal(diditPayloads[0].vendor_data, 'og-user-123');
+    assert.deepEqual(diditPayloads[0].metadata, {
+      booking_ref: null,
+      guest_email: 'verified.guest@example.test',
+      oilgate_user_id: 'og-user-123'
+    });
+    assert.deepEqual(diditPayloads[0].contact_details, {
+      email: 'verified.guest@example.test',
+      send_notification_emails: true,
+      phone: '+13305550122'
+    });
+    assert.equal(diditPayloads[0].callback, defaultReturn);
+    assert.deepEqual(resendRecipients, ['verified.guest@example.test']);
+    assert.deepEqual(smsTargets, ['+13305550122']);
+
+    const disallowedUrls = [
+      'https://vacationrentals.oilgaterealty.com.evil.example/phish',
+      'https://evil-oilgaterealty.com/phish',
+      'http://vacationrentals.oilgaterealty.com/account.html',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'not a url',
+      'https://user:pass@vacationrentals.oilgaterealty.com/account.html',
+      'https://oilgaterealty.github.io/account.html',
+      'http://localhost:9999/account.html'
+    ];
+    for (const badUrl of disallowedUrls) {
+      const res = await postAuth({ returnUrl: badUrl });
+      assert.equal(res.status, 200);
+      assert.equal(diditPayloads.at(-1).callback, defaultReturn, `Expected fallback for ${badUrl}`);
+    }
+
+    const allowedCases = [
+      ['https://vacationrentals.oilgaterealty.com/account.html?didit_return=1', 'https://vacationrentals.oilgaterealty.com/account.html?didit_return=1'],
+      ['https://oilgaterealty.com/verify', 'https://oilgaterealty.com/verify?didit_return=1'],
+      ['http://127.0.0.1:4173/account.html?didit_return=1', 'http://127.0.0.1:4173/account.html?didit_return=1'],
+      ['http://localhost:3000/account.html?didit_return=1', 'http://localhost:3000/account.html?didit_return=1']
+    ];
+    for (const [input, expected] of allowedCases) {
+      const res = await postAuth({ returnUrl: input });
+      assert.equal(res.status, 200);
+      assert.equal(diditPayloads.at(-1).callback, expected, `Expected allowed URL for ${input}`);
+    }
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldDeno === undefined) delete globalThis.Deno;
+    else globalThis.Deno = oldDeno;
+  }
+});
+
 test('R8-5 rewards appear on first refresh despite delayed token and reply, ignore sign-out races', async () => {
   const mount = await loadMountUniversalCheckout();
   let tokens = 0, reads = 0, finish;
