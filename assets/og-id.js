@@ -16,7 +16,7 @@
 //      Being signed in to OG-ID never grants access by itself.
 // Same window, never a popup. Inside another site's frame the card offers "Open In A New Tab".
 
-import { OG_ID_INSTALL_CSS, installIconSvg, isInstalledApp, triggerOgIdInstall } from './og-id-install.js?v=20261231ogid2';
+import { OG_ID_INSTALL_CSS, installIconSvg, isInstalledApp, triggerOgIdInstall } from './og-id-install.js?v=20261231help1';
 
 export const OG_ID_ORIGIN = 'https://id.oilgateai.com';
 export const OG_ID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
@@ -28,7 +28,7 @@ export const OG_ID_APP = 'vacation-rentals';
 /** Existing browser storage key for the guest session. Kept so signed-in guests stay signed in. */
 export const OG_ID_STORAGE_KEY = 'ogid:ovr:session:v1';
 /** The hub project's publishable browser key. Public by design. */
-const OGID_PUBLIC_KEY = 'sb_publishable_VADt1b8j2rh7FRPG6azK5Q_an-4EyDg';
+export const OGID_PUBLIC_KEY = 'sb_publishable_VADt1b8j2rh7FRPG6azK5Q_an-4EyDg';
 /** Supabase's own sign-in library, pinned and served by this site (no third-party script). */
 const AUTH_LIBRARY = './vendor/supabase-auth-2.111.0.js';
 

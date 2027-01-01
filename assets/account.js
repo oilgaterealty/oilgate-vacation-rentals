@@ -1,7 +1,7 @@
 // Oilgate Vacation Rentals - Guest Account, Stays, Loyalty & Affiliate Portal
 // Signed out: the shared OG-ID card (./og-id.js). What an account may see is decided by the
 // guest-account function from the session token, never by this page.
-import { getOgIdClient, mountOgIdLoginCard } from './og-id.js?v=20261231ogid2';
+import { getOgIdClient, mountOgIdLoginCard } from './og-id.js?v=20261231help1';
 
 const GUEST_ACCOUNT_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-account';
 const DIDIT_SESSION_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/didit-create-session';
@@ -192,6 +192,7 @@ function renderDashboard(root, data) {
           </div>
           <div class="acct-profile-actions">
             ${idControlHtml}
+            <button type="button" class="acct-btn acct-btn--outline" data-acct-help>Get Help / Report Issue</button>
             <button type="button" class="acct-btn acct-btn--danger" data-acct-signout>Sign Out</button>
           </div>
         </div>
@@ -286,6 +287,8 @@ function renderDashboard(root, data) {
       setTimeout(() => { copyBtn.textContent = 'Copy Link'; }, 2200);
     } catch { if (refInput) refInput.select(); }
   });
+
+  root.querySelector('[data-acct-help]')?.addEventListener('click', (e) => window.OilgateAccount?.openHelp?.(e.currentTarget));
 
   root.querySelector('[data-acct-signout]')?.addEventListener('click', () => {
     window.OilgateAccount?.signOut?.(); // the change event below draws the signed-out screen
