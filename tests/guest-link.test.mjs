@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleGuestLink } from '../supabase/functions/guest-link/index.ts';
@@ -356,4 +357,16 @@ test('custom quote validation rejects conflicting rates and deposit link overrid
   assert.equal(both.status, 400);
   const depOverride = await create({ kind: 'deposit', booking: 'B25000001', waiveDeposit: true });
   assert.equal(depOverride.status, 400);
+});
+
+test('Cash App Pay is enabled for stay_only custom quotes and stripe-webhook syncs stay_only bookings to Lodgify', () => {
+  const cfg = JSON.parse(fs.readFileSync(new URL('../payments/payments-config.json', import.meta.url), 'utf8'));
+  assert.equal(cfg.wallets.cashAppPay, true);
+  assert.equal(cfg.wallets.cashapp, true);
+  const cpiSrc = fs.readFileSync(new URL('../supabase/functions/create-payment-intent/index.ts', import.meta.url), 'utf8');
+  assert.match(cpiSrc, /for \(const method of \['card', 'link', 'cashapp', 'amazon_pay'\]\)/);
+  assert.match(cpiSrc, /if \(saveCard && customerId\) formParams\.set\('setup_future_usage', 'off_session'\)/);
+  const whSrc = fs.readFileSync(new URL('../supabase/functions/stripe-webhook/index.ts', import.meta.url), 'utf8');
+  assert.match(whSrc, /modeMeta === 'stay_with_deposit' \|\| modeMeta === 'stay_only'/);
+  assert.match(whSrc, /syncPaidBookingToLodgify\(/);
 });
