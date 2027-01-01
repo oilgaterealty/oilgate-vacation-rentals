@@ -19,6 +19,7 @@ const BASE_COMMIT = '373e5f2';
 export const PUBLIC_ROOT_FILES = new Set([
   '404.html',
   'CNAME',
+  '_redirects',
   'account.html',
   'deposit.css',
   'deposit.html',
