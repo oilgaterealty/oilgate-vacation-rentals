@@ -605,6 +605,36 @@ export async function handleCreatePaymentIntent(
       return jsonResponse(safeErrorPayload('payment_already_submitted', 'Your payment has already been submitted. Please do not pay again.'), 409, origin);
     }
 
+    const piOwnerId = String(piObj?.metadata?.oilgate_user_id || '').trim();
+    const callerUserId = String(prepOgUser?.id || '').trim();
+    let prepBookingRow: Record<string, unknown> | null = null;
+    if (prepMode !== 'security_deposit_only') {
+      const prepBkRes = await fetchImpl(
+        `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&select=oilgate_user_id,points_discount_cents,points_redeemed&limit=1`,
+        { headers: prepDbHdrs }
+      ).catch(() => null);
+      if (!prepBkRes || !prepBkRes.ok) {
+        return jsonResponse(safeErrorPayload('booking_unavailable', 'Unable to verify your payment session. Please try again.'), 503, origin);
+      }
+      const prepBkRows = (await prepBkRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      prepBookingRow = Array.isArray(prepBkRows) ? (prepBkRows[0] || null) : null;
+    }
+    const bookingOwnerId = String(prepBookingRow?.oilgate_user_id || '').trim();
+    const ownerConflict = Boolean(piOwnerId && bookingOwnerId && piOwnerId !== bookingOwnerId);
+    const effectiveOwnerId = piOwnerId || bookingOwnerId;
+    const ownerMatches = !ownerConflict && (
+      (!effectiveOwnerId && !callerUserId) ||
+      (Boolean(effectiveOwnerId) && Boolean(callerUserId) && effectiveOwnerId === callerUserId)
+    );
+    if (!ownerMatches) {
+      safeLog('error', { op: 'prepare_confirm_owner_mismatch', status: 403, code: 'payment_owner_mismatch', id: targetPiId });
+      return jsonResponse(
+        safeErrorPayload('payment_owner_mismatch', 'You are not authorized to modify this payment session.'),
+        403,
+        origin
+      );
+    }
+
     // 3b peer check
     const peers = await checkAttemptPeersSubmitted(prepCartAttemptId, targetPiId);
     if (!peers.ok) return jsonResponse(safeErrorPayload('availability_unavailable', 'Unable to verify checkout state right now.'), 503, origin);
@@ -683,15 +713,9 @@ export async function handleCreatePaymentIntent(
       if (prepMode === 'stay_with_deposit') {
         prepDepositCents = calculateSecurityDepositCents(valid.nights, prepTiers.tiers, prepTiers.source).depositAmountCents;
       }
-      let prepPtsDisc = 0;
-      const bkPtsRes = await fetchImpl(
-        `${requiredDbUrl}/rest/v1/ovr_bookings?stripe_payment_intent_id=eq.${encodeURIComponent(targetPiId)}&select=points_discount_cents,points_redeemed&limit=1`,
-        { headers: prepDbHdrs }
-      ).catch(() => null);
-      if (bkPtsRes?.ok) {
-        const bkPtsRows = (await bkPtsRes.json().catch(() => [])) as Array<Record<string, unknown>>;
-        if (bkPtsRows[0]) prepPtsDisc = Math.max(0, Math.floor(Number(bkPtsRows[0].points_discount_cents || 0)));
-      }
+      const prepPtsDisc = prepBookingRow
+        ? Math.max(0, Math.floor(Number(prepBookingRow.points_discount_cents || 0)))
+        : 0;
       prepTotalCents = Math.max(50, prepStayTotalCents - prepPtsDisc + prepDepositCents);
       prepQuote = {
         source: 'lodgify', propertyId: prepPropId, arrival: prepArr, departure: prepDep, nights: valid.nights, guests: valid.guests,
