@@ -1,7 +1,7 @@
 // OG-ID Install App for a static site: the behaviour and look of the shared install button in
 // plain JavaScript. Ported from oilgate-ai/src/components/og-id/og-id-install.tsx (change it there
 // first). One tap where the browser allows it, numbered steps everywhere else, and no Install App
-// at all inside the installed app. Import it early so the browser's own prompt is never missed.
+// at all inside the installed app or on a computer (owner, 2026-12-31). Import it early so the browser's own prompt is never missed.
 
 const DISPLAY_MODES = ['(display-mode: standalone)', '(display-mode: minimal-ui)', '(display-mode: window-controls-overlay)'];
 const SENSITIVE_PARAMS = new Set(['code', 'state', 'error', 'error_description', 'authorization_id', 'payment_intent', 'payment_intent_client_secret', 'g']);
@@ -37,6 +37,26 @@ export function isInstalledApp(win = typeof window === 'undefined' ? null : wind
     try { return Boolean(win.matchMedia?.(query)?.matches); } catch { return false; }
   });
 }
+
+/**
+ * True on a phone or a tablet, false on a computer. Goes by the device, never by the window's width. iPadOS and
+ * large Android tablets call themselves a Mac or Linux: touch tells them apart.
+ */
+export function isPhoneOrTablet(win = typeof window === 'undefined' ? null : window) {
+  const nav = win?.navigator;
+  if (!nav) return false;
+  const ua = nav.userAgent ?? '';
+  const touch = nav.maxTouchPoints ?? 0;
+  if (/Windows NT|CrOS/i.test(ua)) return false;
+  if (/iPhone|iPad|iPod|Android|Silk|Kindle|Mobile|Tablet/i.test(ua)) return true;
+  if (/Macintosh/i.test(ua)) return touch > 1;
+  if (nav.userAgentData?.mobile === true) return true;
+  if (!/Linux/i.test(ua) || touch <= 1) return false;
+  try { return Boolean(win.matchMedia?.('(pointer: coarse)')?.matches); } catch { return false; }
+}
+
+/** Whether this window gets an Install App button at all. */
+export const offersInstall = () => isPhoneOrTablet() && !isInstalledApp();
 
 export function installIconSvg() {
   return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 19h14"/></svg>';

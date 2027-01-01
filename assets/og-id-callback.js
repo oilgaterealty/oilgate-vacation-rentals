@@ -1,7 +1,7 @@
 // /ogid-callback: finishes an OG-ID sign-in for this static site, then returns the person to the
 // page they started from (checkout keeps the chosen stay in that address).
-import { captureOgIdReturn, finishOgIdSignIn, getOgIdClient, mountOgIdLoginCard, takePendingOgIdDest } from './og-id.js?v=20261231help1';
-import { settleSignInDraft } from './checkout-signin.js?v=20261231help1';
+import { captureOgIdReturn, finishOgIdSignIn, getOgIdClient, mountOgIdLoginCard, takePendingOgIdDest } from './og-id.js?v=20261231phones1';
+import { settleSignInDraft } from './checkout-signin.js?v=20261231phones1';
 
 // First thing: take the one-time code out of the address bar.
 const isReturn = captureOgIdReturn();

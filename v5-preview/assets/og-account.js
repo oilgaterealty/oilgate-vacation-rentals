@@ -16,10 +16,10 @@ import {
   readStoredOgIdSession,
   safeOgIdDest,
   takePendingOgIdDest
-} from '../../assets/og-id.js?v=20261231help1';
-import { clearSignInDraft, dropUnfinishedSignInDraft } from '../../assets/checkout-signin.js?v=20261231help1';
-import { OG_ID_HELP_LABEL, forgetOgIdHelp, openOgIdHelp } from '../../assets/og-id-help.js?v=20261231help1';
-import { isInstalledApp, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231help1';
+} from '../../assets/og-id.js?v=20261231phones1';
+import { clearSignInDraft, dropUnfinishedSignInDraft } from '../../assets/checkout-signin.js?v=20261231phones1';
+import { OG_ID_HELP_LABEL, forgetOgIdHelp, openOgIdHelp } from '../../assets/og-id-help.js?v=20261231phones1';
+import { offersInstall, triggerOgIdInstall } from '../../assets/og-id-install.js?v=20261231phones1';
 
 const GUEST_PROFILE_URL = 'https://ylvgptemlfdjcnjmhgta.supabase.co/functions/v1/guest-profile';
 const APP_NAME = 'Oilgate Vacation Rentals';
@@ -254,7 +254,7 @@ function signOut() {
 }
 
 function installMenuItem() {
-  return isInstalledApp() ? '' : '<button type="button" class="og-acct-item" role="menuitem" data-og-action="install"><span>Install App</span></button>';
+  return offersInstall() ? '<button type="button" class="og-acct-item" role="menuitem" data-og-action="install"><span>Install App</span></button>' : '';
 }
 
 const helpMenuItem = () => `<button type="button" class="og-acct-item" role="menuitem" data-testid="account-get-help" data-og-action="help"><span>${OG_ID_HELP_LABEL}</span></button>`;
