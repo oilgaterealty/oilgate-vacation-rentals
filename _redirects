@@ -1,1 +1,2 @@
-/p/* /direct/checkout.html?g=:splat 302
+/p/:code /direct/checkout.html?g=:code 302
+
