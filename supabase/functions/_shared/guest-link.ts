@@ -38,6 +38,85 @@ export interface GuestLinkClaims {
 const LABEL = new TextEncoder().encode('ovr-guest-link:v1');
 const IV_BYTES = 12;
 const MAX_TOKEN_LENGTH = 1200;
+const SHORT_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+const SHORT_CODE_RE = /^[A-Za-z0-9_-]{6,16}$/;
+
+export function isShortGuestLinkCode(raw: string): boolean {
+  return SHORT_CODE_RE.test(String(raw || '').trim());
+}
+
+export function generateShortGuestLinkCode(length = 8): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = '';
+  for (let i = 0; i < length; i += 1) out += SHORT_CODE_ALPHABET[bytes[i] % SHORT_CODE_ALPHABET.length];
+  return out;
+}
+
+export async function storeGuestLinkRecord(params: {
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  sealedToken: string;
+  kind: GuestLinkKind;
+  propertyId?: string | null;
+  expiresAtIso: string;
+  fetchImpl?: typeof fetch;
+  codeLength?: number;
+}): Promise<{ ok: true; code: string } | { ok: false; status: number; code: string; error: string }> {
+  const { supabaseUrl, serviceRoleKey, sealedToken, kind, propertyId = null, expiresAtIso, fetchImpl = fetch, codeLength = 8 } = params;
+  if (!supabaseUrl || !serviceRoleKey) {
+    return { ok: false, status: 503, code: 'not_configured', error: 'Guest link storage is not configured.' };
+  }
+  const headers = { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json', Prefer: 'return=minimal' };
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const code = generateShortGuestLinkCode(codeLength);
+    const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_guest_links`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code, sealed_token: sealedToken, kind, property_id: propertyId || null, expires_at: expiresAtIso })
+    }).catch(() => null);
+    if (!res) return { ok: false, status: 503, code: 'link_store_failed', error: 'Could not save the guest link right now. Try again.' };
+    if (res.ok) return { ok: true, code };
+    if (res.status === 409) continue;
+    safeLog('error', { op: 'guest_link_store', status: res.status, code: 'db_insert_failed' });
+    return { ok: false, status: 503, code: 'link_store_failed', error: 'Could not save the guest link right now. Try again.' };
+  }
+  return { ok: false, status: 503, code: 'link_code_collision', error: 'Could not allocate a short guest link code. Try again.' };
+}
+
+export async function resolveGuestLinkToken(
+  rawToken: string,
+  deps: { supabaseUrl?: string; serviceRoleKey?: string; fetchImpl?: typeof fetch; nowMs?: number } = {}
+): Promise<{ ok: true; sealedToken: string; shortCode?: string } | { ok: false; status: number; code: string; retryable?: boolean; error: string }> {
+  const token = String(rawToken || '').trim();
+  if (!token) return { ok: false, status: 404, code: 'link_invalid', error: 'This link isn\u2019t complete. Please open it again from your message.' };
+  if (!isShortGuestLinkCode(token)) return { ok: true, sealedToken: token };
+  const envGet = (k: string) => (typeof Deno !== 'undefined' ? Deno.env.get(k) : undefined);
+  const supabaseUrl = String(deps.supabaseUrl ?? envGet('SUPABASE_URL') ?? '').trim();
+  const serviceRoleKey = String(deps.serviceRoleKey ?? envGet('SUPABASE_SERVICE_ROLE_KEY') ?? '').trim();
+  if (!supabaseUrl || !serviceRoleKey) {
+    return { ok: false, status: 503, code: 'link_unavailable', retryable: true, error: 'Unable to load this guest link right now. Please try again.' };
+  }
+  const fetchImpl = deps.fetchImpl || fetch;
+  const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+  const query = new URLSearchParams({ code: `eq.${token}`, select: 'sealed_token,expires_at', limit: '1' });
+  const res = await fetchImpl(`${supabaseUrl}/rest/v1/ovr_guest_links?${query}`, {
+    headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` }
+  }).catch(() => null);
+  if (!res || !res.ok) {
+    safeLog('error', { op: 'guest_link_resolve', status: res?.status || 503, code: 'db_lookup_failed' });
+    return { ok: false, status: 503, code: 'link_unavailable', retryable: true, error: 'Unable to load this guest link right now. Please try again.' };
+  }
+  const rows = (await res.json().catch(() => [])) as Array<{ sealed_token?: unknown; expires_at?: unknown }>;
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || typeof row.sealed_token !== 'string' || !row.sealed_token) {
+    return { ok: false, status: 404, code: 'link_invalid', error: 'This guest link is invalid.' };
+  }
+  const expMs = Date.parse(String(row.expires_at || ''));
+  if (Number.isFinite(expMs) && expMs <= nowMs) {
+    return { ok: false, status: 410, code: 'link_expired', error: 'This guest link has expired. Message us for a new one.' };
+  }
+  return { ok: true, sealedToken: row.sealed_token, shortCode: token };
+}
 
 export const MAX_CUSTOM_ROOM_RATE_CENTS = 5_000_000;
 export const MAX_CUSTOM_NIGHTLY_CENTS = 1_000_000;
@@ -257,13 +336,18 @@ export async function resolveSealedQuoteOverride(opts: {
   departure: string;
   guests: number;
   now?: Date;
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+  fetchImpl?: typeof fetch;
 }): Promise<SealedQuoteOverrideOk | SealedQuoteOverrideErr> {
   const token = String(opts.token || '').trim();
   const linkSecret = String(opts.linkSecret || '').trim();
   if (!linkSecret) return { ok: false, status: 503, code: 'not_configured', error: 'Unable to verify this guest link right now.' };
-  const claims = await openGuestLinkToken(token, linkSecret);
-  if (!claims || claims.kind !== 'quote') return { ok: false, status: 404, code: 'link_invalid', error: 'This guest link is invalid.' };
   const nowMs = (opts.now ? opts.now : new Date()).getTime();
+  const resolved = await resolveGuestLinkToken(token, { supabaseUrl: opts.supabaseUrl, serviceRoleKey: opts.serviceRoleKey, fetchImpl: opts.fetchImpl, nowMs });
+  if (!resolved.ok) return { ok: false, status: resolved.status, code: resolved.code, error: resolved.error };
+  const claims = await openGuestLinkToken(resolved.sealedToken, linkSecret);
+  if (!claims || claims.kind !== 'quote') return { ok: false, status: 404, code: 'link_invalid', error: 'This guest link is invalid.' };
   if (!Number.isFinite(claims.exp) || claims.exp * 1000 <= nowMs) {
     return { ok: false, status: 410, code: 'link_expired', error: 'This guest link has expired. Message us for a new one.' };
   }

@@ -15,7 +15,7 @@
   - **Booking, checkout, pricing & payments:** `direct/*` (`direct/checkout.html`, `direct/index.html`), `/checkout/*`, `/booking/*`, `payments/*`, `lodgify-widget.html`, `lodgify-widget.js`, `v5-preview/assets/pepper-booking.js`, `data/prices.json`, `tests/money-hardening.test.mjs`, `tests/universal-payments.test.mjs`
   - **Guest accounts & identity:** `account.html`, `assets/account.*`, `v5-preview/assets/og-account.*`
   - **Database, migrations & Edge Functions:** `supabase/*` (all Edge Functions including Stripe/Didit webhooks, refunds, guest accounts, and all SQL migrations)
-  - **Hosting, shell, telemetry & governance:** `CNAME`, `index.html`, `oilgate-telemetry.js`, `.github/*`, `DESIGN.md`, `STITCH_CONTEXT.md`
+  - **Hosting, shell, telemetry & governance:** `CNAME`, `_redirects`, `index.html`, `oilgate-telemetry.js`, `.github/*`, `DESIGN.md`, `STITCH_CONTEXT.md`
 - **Strictly $0 Infrastructure:** Use existing Hub Supabase (`qapbcjvcslablonfpuyd`). Zero paid add-ons, zero placeholder keys or fake Measurement IDs.
 - **Universal UI Law v4/v5:** Every Visual Artifact, Stitch card, and UI patch MUST obey `DESIGN.md` at repo root (clean dark/light contrast, zero bulky floating pills, inconspicuous controls, authentic Oilgate branding).
 
@@ -35,3 +35,9 @@
 | 31 Marketing | Mr. Beast | Funnel conversion, GA4 & acquisition experiments |
 | 08 AI Clients | Pam | Client Hub & Universal Payments pilot |
 | 01 Oilgate Vacation Rentals | Pepper Potts | STR direct-booking pilot & guest experience |
+
+## 5. Critical Direct-Booking & Extension Checks (Stitch Loop)
+- **Short clean guest payment links:** `POST /functions/v1/guest-link` (`action: "create"`) seals the payload with AES-GCM, stores an 8-char opaque code in `public.ovr_guest_links` (RLS enabled, service-role only), and returns `https://vacationrentals.oilgaterealty.com/p/<code>`. Cloudflare Pages `_redirects` forwards `/p/* -> /direct/checkout.html?g=:splat 302`. Legacy long AES-GCM tokens remain supported unchanged.
+- **No-deposit `stay_only` extensions & Cash App Pay:** Sealed `waiveDeposit: true` custom quotes resolve server-side to `mode: "stay_only"` with `$0` deposit, enable Cash App Pay (`cashapp`), and sync paid bookings to Lodgify automatically via `stripe-webhook` and `paypal-capture-order`.
+- **Automatic deposit timer extension:** When a back-to-back `stay_only` extension is paid (`checkout_date === booking.arrival` and matching guest email / last-10 phone / normalized name), `_shared/extend-deposit-timer.ts` automatically bumps the single matching collected `ovr_security_deposits` row's `checkout_date` to `booking.departure` and `auto_refund_at` to `booking.departure + 48h @ 16:00:00Z` (idempotent, non-blocking).
+- **CI Guard:** Verified by `tests/guest-link.test.mjs`, `tests/deposit-timer-extension.test.mjs`, and `.github/scripts/stitch-loop-path-guard.mjs` (protects `_redirects`, `supabase/*`, `direct/*`, and `payments/*`).

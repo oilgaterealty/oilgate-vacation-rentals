@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Makes the one link to send a guest. It opens checkout with their details already filled in.
+// Makes one short clean link (https://vacationrentals.oilgaterealty.com/p/<code>) to send a guest.
 //   node scripts/guest-link.mjs deposit B12345678
 //   node scripts/guest-link.mjs quote B12345678
 //   node scripts/guest-link.mjs quote --stay 603323 --checkin 2027-02-01 --checkout 2027-02-04 --guests 2 \
