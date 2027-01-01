@@ -29,6 +29,7 @@ export const PUBLIC_ROOT_FILES = new Set([
   'lodgify-widget.html',
   'lodgify-widget.js',
   'ogid-callback.html',
+  'p-go.html',
   'oilgate-at-parkgate.html',
   'oilgate-telemetry.js',
   'property-ui.js',
