@@ -566,11 +566,15 @@ test('R8-2 Didit resolves paid contact privately and returns nullable server cen
     const res = await handler(new Request('https://fake.local', { method: 'POST',
       body: JSON.stringify({ bookingRef: 'BR8', paymentIntentId: 'pi_return' }) }));
     assert.equal(res.status, 200);
-    assert.equal((await res.json()).depositCents, 10000);
+    const postData = await res.json();
+    assert.equal(postData.depositCents, 10000);
+    assert.ok(postData.statusToken, 'POST should return a signed statusToken for GET polling');
     assert.equal(String(sent), booking.guest_email);
+    const unauthGet = await handler(new Request('https://fake.local?bookingRef=BR8'));
+    assert.equal(unauthGet.status, 401);
     for (const cents of [10000, null, 0]) {
       booking.deposit_amount_cents = cents;
-      const data = await (await handler(new Request('https://fake.local?bookingRef=BR8'))).json();
+      const data = await (await handler(new Request(`https://fake.local?bookingRef=BR8&token=${encodeURIComponent(postData.statusToken)}`))).json();
       assert.equal(data.booking.depositCents, cents);
       assert.doesNotMatch(JSON.stringify(data), /Private Guest|stored@|3305550100/);
     }
