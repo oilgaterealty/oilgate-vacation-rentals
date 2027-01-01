@@ -279,11 +279,19 @@ export async function openGuestLink(search, endpoint, fetchImpl = fetch) {
       error: data?.error || 'We couldn\u2019t load your booking. Please try again.'
     };
   }
+  const validModes = new Set(['security_deposit_only', 'stay_only', 'stay_with_deposit']);
+  const resolvedMode = validModes.has(data.mode)
+    ? data.mode
+    : (data.kind === 'deposit' ? 'security_deposit_only' : (data.waiveDeposit ? 'stay_only' : 'stay_with_deposit'));
   return {
     ok: true,
+    mode: resolvedMode,
+    waiveDeposit: Boolean(data.waiveDeposit),
+    customQuote: Boolean(data.customQuote),
+    label: typeof data.label === 'string' ? data.label : '',
     guest: data.guest || {},
     search: '?' + new URLSearchParams({
-      mode: data.kind === 'deposit' ? 'security_deposit_only' : 'stay_with_deposit',
+      mode: resolvedMode,
       stay: data.stay.propertyId,
       checkin: data.stay.checkin,
       checkout: data.stay.checkout,
@@ -509,6 +517,8 @@ export async function mountUniversalCheckout({
     state.departure || '', Number(state.guests || 2), state.lodgifyReservationId || ''
   ].join('|');
   const guestLinkStay = guestLink ? checkoutSignature() : '';
+  const sealedGuestLinkParam = guestLink ? (new URLSearchParams(window.location.search).get('g') || '') : '';
+  const activeGuestLinkToken = () => (sealedGuestLinkParam && checkoutSignature() === guestLinkStay ? sealedGuestLinkParam : '');
   const savedAttempt = (() => {
     try {
       const tab = JSON.parse(window.sessionStorage?.getItem(OVR_ATTEMPT_KEY) || 'null');
@@ -1734,6 +1744,8 @@ export async function mountUniversalCheckout({
       guests: String(state.guests),
       mode: String(state.checkoutMode || 'stay_with_deposit')
     });
+    const activeTokenForQuote = activeGuestLinkToken();
+    if (activeTokenForQuote) qs.set('guestLinkToken', activeTokenForQuote);
 
     try {
       const doFetch = typeof quoteFetcher === 'function' ? quoteFetcher : fetch;
@@ -1846,7 +1858,8 @@ export async function mountUniversalCheckout({
           referralCode: state.referralCode || null,
           saveCard: Boolean(state.saveCard),
           expectedTotalCents: expectedTotal,
-          attemptKey: readCheckoutAttempt()?.attemptKey || ''
+          attemptKey: readCheckoutAttempt()?.attemptKey || '',
+          ...(activeGuestLinkToken() ? { guestLinkToken: activeGuestLinkToken() } : {})
         })
       });
       data = await res.json().catch(() => null);
@@ -1936,6 +1949,7 @@ export async function mountUniversalCheckout({
       const stripeCartSig = checkoutSignature();
       const stripeAttempt = getOrUpdateCheckoutAttempt(stripeCartSig);
       payload.attemptKey = stripeAttempt.attemptKey;
+      if (activeGuestLinkToken()) payload.guestLinkToken = activeGuestLinkToken();
       if (stripeAttempt.previousPaymentIntentId) {
         payload.previousPaymentIntentId = stripeAttempt.previousPaymentIntentId;
       }
@@ -2253,7 +2267,8 @@ export async function mountUniversalCheckout({
                 lodgifyReservationId: state.lodgifyReservationId || null,
                 redeemPoints: ppRedeem,
                 expectedTotalCents: ppExpected,
-                attemptKey: ppAttempt.attemptKey
+                attemptKey: ppAttempt.attemptKey,
+                ...(activeGuestLinkToken() ? { guestLinkToken: activeGuestLinkToken() } : {})
               })
             });
             orderData = await orderRes.json().catch(() => null);
@@ -2336,7 +2351,8 @@ export async function mountUniversalCheckout({
             redeemPoints: state.redeemRewards ? Number(state.redeemPoints || 0) : 0,
             totalCents: Number(latestQuote.totalCents || 0),
             depositAmountCents: Number(latestQuote.depositAmountCents || 0),
-            attemptKey: readCheckoutAttempt()?.attemptKey || ''
+            attemptKey: readCheckoutAttempt()?.attemptKey || '',
+            ...(activeGuestLinkToken() ? { guestLinkToken: activeGuestLinkToken() } : {})
           });
 
           let captureData = null;
