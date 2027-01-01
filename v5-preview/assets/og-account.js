@@ -39,6 +39,23 @@ function esc(v) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function safeHexColor(raw, fallback = '#012342') {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+
+function safeHttpsUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function initialsOf(name, email) {
   const clean = String(name || '').replace(/[^\p{L}\s]/gu, '').trim();
   const parts = clean.split(/\s+/).filter(Boolean);
@@ -241,7 +258,8 @@ function takeFreshSignIn() {
 function renderAvatarInner() {
   const p = state.session ? state.profile : null;
   if (!p) return BLANK_AVATAR_SVG;
-  return p.avatarUrl ? `<img src="${esc(p.avatarUrl)}" alt="">` : `<span>${esc(initialsOf(p.fullName, p.email))}</span>`;
+  const avatarUrl = safeHttpsUrl(p.avatarUrl);
+  return avatarUrl ? `<img src="${esc(avatarUrl)}" alt="">` : `<span>${esc(initialsOf(p.fullName, p.email))}</span>`;
 }
 
 /** Signs out of this app only. The screen is cleared before anything is awaited. */
@@ -310,9 +328,10 @@ function mountAccountUi() {
 
   const renderButton = () => {
     const p = state.session ? state.profile : null;
+    const avatarUrl = safeHttpsUrl(p?.avatarUrl);
     btn.innerHTML = renderAvatarInner();
     if (p) {
-      btn.style.background = p.avatarUrl ? '#ffffff' : (p.avatarColor || '#0f2537');
+      btn.style.background = avatarUrl ? '#ffffff' : safeHexColor(p.avatarColor, '#012342');
       btn.style.color = '#ffffff';
       btn.setAttribute('aria-label', `OG-ID: ${p.fullName || p.email || 'Account'}`);
       btn.title = p.fullName || p.email || 'OG-ID';
@@ -350,9 +369,10 @@ function mountAccountUi() {
     const p = state.profile;
     const displayName = p.fullName || 'Oilgate Member';
     const email = p.email || '';
-    const bg = p.avatarColor || '#0f2537';
-    const avatarLg = p.avatarUrl
-      ? `<span class="og-acct-avatar-lg"><img src="${esc(p.avatarUrl)}" alt=""></span>`
+    const bg = safeHexColor(p.avatarColor, '#012342');
+    const avatarUrl = safeHttpsUrl(p.avatarUrl);
+    const avatarLg = avatarUrl
+      ? `<span class="og-acct-avatar-lg"><img src="${esc(avatarUrl)}" alt=""></span>`
       : `<span class="og-acct-avatar-lg" style="background:${esc(bg)}">${esc(initialsOf(displayName, email))}</span>`;
     const items = isOwner() ? backEnd : `
       <a class="og-acct-item og-acct-item--primary" role="menuitem" href="/account.html"><span>Account Settings</span><span aria-hidden="true">&rarr;</span></a>`;

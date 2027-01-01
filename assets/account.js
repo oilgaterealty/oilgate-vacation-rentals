@@ -27,6 +27,32 @@ function fmtDate(iso) {
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 }
+function safeHexColor(raw, fallback = '#012342') {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+function safeHttpsUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+function safeDiditUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    return u.origin === 'https://verification.didit.me' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
 function initialsOf(name, email) {
   const clean = String(name || '').replace(/[^\p{L}\s]/gu, '').trim();
   const parts = clean.split(/\s+/).filter(Boolean);
@@ -144,8 +170,9 @@ function renderDashboard(root, data) {
   const loy = data.loyalty || {};
   const ref = data.referrals || {};
 
-  const avatarHtml = p.avatar_url
-    ? `<img src="${esc(p.avatar_url)}" alt="">`
+  const safeAvatarUrl = safeHttpsUrl(p.avatar_url);
+  const avatarHtml = safeAvatarUrl
+    ? `<img src="${esc(safeAvatarUrl)}" alt="">`
     : `<span>${esc(initialsOf(p.name, p.email))}</span>`;
   const idControlHtml = p.id_verified
     ? VERIFIED_BADGE
@@ -183,7 +210,7 @@ function renderDashboard(root, data) {
       <section class="acct-card" aria-label="Your account">
         <div class="acct-profile-row">
           <div class="acct-profile-id">
-            <div class="acct-avatar" style="background:${esc(p.avatar_color || '#012342')}">${avatarHtml}</div>
+            <div class="acct-avatar" style="background:${esc(safeHexColor(p.avatar_color, '#012342'))}">${avatarHtml}</div>
             <div>
               <h2 class="acct-name" data-acct-name>${esc(p.name || 'Oilgate Guest')}</h2>
               <p class="acct-email">${esc(p.email || '')}</p>
@@ -313,8 +340,9 @@ function renderDashboard(root, data) {
       });
       const out = await res.json().catch(() => ({}));
       if (out.alreadyVerified) { verifyBtn.outerHTML = VERIFIED_BADGE; return; }
-      if (!res.ok || !isDiditUrl(out.verificationUrl)) throw new Error('unavailable');
-      window.location.href = out.verificationUrl;
+      const safeDidit = safeDiditUrl(out.verificationUrl);
+      if (!res.ok || !safeDidit) throw new Error('unavailable');
+      window.location.href = safeDidit;
     } catch {
       diditMsg.textContent = 'The photo ID check could not open. Please try again.';
       verifyBtn.disabled = false;
@@ -324,13 +352,6 @@ function renderDashboard(root, data) {
 }
 
 const VERIFIED_BADGE = '<span class="acct-badge acct-badge--verified" data-acct-id-verified>Photo ID Verified &#10003;</span>';
-
-function isDiditUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && (url.hostname === 'didit.me' || url.hostname.endsWith('.didit.me'));
-  } catch { return false; }
-}
 
 // Back from the photo ID check: the result can take a few seconds to arrive, so look a few times.
 async function followPhotoId(root) {
