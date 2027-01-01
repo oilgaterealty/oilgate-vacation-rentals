@@ -302,21 +302,30 @@ function renderDashboard(root, data) {
     diditMsg.textContent = '';
     try {
       const token = await window.OilgateAccount?.getToken?.();
+      if (!token) {
+        diditMsg.textContent = 'Please sign in with OG-ID to verify your Photo ID.';
+        verifyBtn.disabled = false;
+        verifyBtn.textContent = 'Verify Photo ID (30 sec)';
+        window.OilgateAccount?.openAuthModal?.('signin');
+        return;
+      }
+      const firstStay = stays.upcoming?.[0];
       // The names here are the ones didit-create-session reads. No phone, so no text is sent.
       const res = await fetch(DIDIT_SESSION_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { 'Authorization': `Bearer ${token}` } : {}) },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
         body: JSON.stringify({
+          bookingRef: firstStay?.booking_ref || null,
           guestEmail: p.email, guestName: p.name, oilgateUserId: p.oilgate_user_id,
           returnUrl: `${window.location.origin}/account.html?didit_return=1`
         })
       });
       const out = await res.json().catch(() => ({}));
       if (out.alreadyVerified) { verifyBtn.outerHTML = VERIFIED_BADGE; return; }
-      if (!res.ok || !isDiditUrl(out.verificationUrl)) throw new Error('unavailable');
+      if (!res.ok || !isDiditUrl(out.verificationUrl)) throw new Error(out.error || 'The photo ID check could not open. Please try again.');
       window.location.href = out.verificationUrl;
-    } catch {
-      diditMsg.textContent = 'The photo ID check could not open. Please try again.';
+    } catch (err) {
+      diditMsg.textContent = err?.message || 'The photo ID check could not open. Please try again.';
       verifyBtn.disabled = false;
       verifyBtn.textContent = 'Verify Photo ID (30 sec)';
     }

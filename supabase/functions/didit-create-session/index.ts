@@ -13,9 +13,47 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:3000', 'http://localhost:3000'
 ]);
 const DIDIT_SESSION_ENDPOINT = 'https://verification.didit.me/v3/session/';
+const OGID_SUPABASE_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
+const OGID_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
 const REQUESTED = 'op_didit:requested';
 const RETRYABLE = 'op_didit:retryable';
 const CLAIM_TTL_MS = 120_000;
+
+async function verifyOilgateToken(authHeader: string | null) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  try {
+    const res = await fetch(`${OGID_SUPABASE_URL}/auth/v1/user`, {
+      headers: { 'Authorization': `Bearer ${token}`, 'apikey': OGID_ANON_KEY }
+    });
+    if (!res.ok) return null;
+    const u = await res.json();
+    if (!u?.id || !u?.email) return null;
+    const meta = u.user_metadata || {};
+    return {
+      id: String(u.id).trim(),
+      email: String(u.email).trim().toLowerCase(),
+      fullName: String(meta.full_name || meta.name || '').trim(),
+      phone: String(u.phone || meta.phone || '').trim()
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveSafeReturnUrl(rawReturnUrl: unknown, bookingRef: string): string {
+  const fallback = bookingRef
+    ? 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1&booking_ref=' + encodeURIComponent(bookingRef)
+    : 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1';
+  const candidate = String(rawReturnUrl || '').trim();
+  if (!candidate) return fallback;
+  try {
+    const parsed = new URL(candidate);
+    if (ALLOWED_ORIGINS.has(parsed.origin)) return parsed.toString();
+  } catch { /* fall back */ }
+  return fallback;
+}
 
 function corsHeaders(origin: string | null): Record<string, string> {
   const allowed = origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://vacationrentals.oilgaterealty.com';
@@ -274,13 +312,21 @@ Deno.serve(async (req: Request) => {
   let body: Record<string, unknown> = {};
   try { body = await req.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400, origin); }
 
+  const authHeader = req.headers.get('authorization');
+  let verifiedUser: { id: string; email: string; fullName: string; phone: string } | null = null;
+  if (authHeader) {
+    verifiedUser = await verifyOilgateToken(authHeader);
+    if (!verifiedUser) return jsonResponse({ error: 'Invalid or expired Oilgate ID session' }, 401, origin);
+  }
+
   const bookingRef = String(body.bookingRef || '').trim();
-  const legacy = bookingRef && !body.paymentIntentId && !body.orderId;
+  const authenticatedOwner = Boolean(verifiedUser);
+  const legacy = Boolean(bookingRef && !body.paymentIntentId && !body.orderId && !authenticatedOwner);
   const pending = () => jsonResponse({ status: 'pending' }, 409, origin);
-  let guestName = String(body.guestName || '').trim();
-  let guestEmail = String(body.guestEmail || '').trim().toLowerCase();
-  let guestPhone = String(body.guestPhone || '').trim();
-  let oilgateUserId = String(body.oilgateUserId || '').trim();
+  let guestName = verifiedUser ? (verifiedUser.fullName || String(body.guestName || '').trim()) : String(body.guestName || '').trim();
+  let guestEmail = verifiedUser ? verifiedUser.email : String(body.guestEmail || '').trim().toLowerCase();
+  let guestPhone = verifiedUser ? (verifiedUser.phone || String(body.guestPhone || '').trim()) : String(body.guestPhone || '').trim();
+  let oilgateUserId = verifiedUser ? verifiedUser.id : String(body.oilgateUserId || '').trim();
   let resolvedDepositCents: number | null = null;
   let replacing = '';
   const latestSession = async () => {
@@ -289,9 +335,7 @@ Deno.serve(async (req: Request) => {
     const rows = res?.ok ? await res.json().catch(() => null) : null;
     return Array.isArray(rows) ? rows[0] || null : undefined;
   };
-  const returnUrl = bookingRef
-    ? 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1&booking_ref=' + encodeURIComponent(bookingRef)
-    : String(body.returnUrl || 'https://vacationrentals.oilgaterealty.com/direct/checkout.html?didit_return=1').trim();
+  const returnUrl = resolveSafeReturnUrl(body.returnUrl, bookingRef);
   if (bookingRef) {
     if (!supabaseUrl || !serviceRoleKey) return jsonResponse({ status: 'pending_setup' }, 503, origin);
     const query = new URLSearchParams({
@@ -307,15 +351,21 @@ Deno.serve(async (req: Request) => {
     // Cached PayPal pages may have the typed email instead of the payer's email.
     const sameEmail = guestEmail && guestEmail !== 'pending@example.invalid' &&
       guestEmail === String(b.guest_email || '').trim().toLowerCase();
-    if (legacy) {
+    if (authenticatedOwner && !body.paymentIntentId && !body.orderId) {
+      const ownsBooking = Boolean(
+        (b.oilgate_user_id && String(b.oilgate_user_id).trim() === verifiedUser!.id) ||
+        sameEmail
+      );
+      if (!ownsBooking) return jsonResponse({ error: 'Booking does not belong to this Oilgate ID' }, 403, origin);
+    } else if (legacy) {
       if (!sameEmail && !(guestEmail && b.paypal_order_id &&
           (await derivePaypalRefs(b.paypal_order_id)).bookingRef === bookingRef)) return pending();
     } else if (body.paymentIntentId ? body.paymentIntentId !== b.stripe_payment_intent_id
         : body.orderId !== b.paypal_order_id) return pending();
-    guestName = String(b.guest_name || '');
-    guestEmail = String(b.guest_email || '').trim().toLowerCase();
-    guestPhone = String(b.guest_phone || '');
-    oilgateUserId = String(b.oilgate_user_id || '');
+    guestName = String(b.guest_name || guestName || '');
+    guestEmail = String(b.guest_email || guestEmail || '').trim().toLowerCase();
+    guestPhone = String(b.guest_phone || guestPhone || '');
+    oilgateUserId = String(b.oilgate_user_id || oilgateUserId || '');
     resolvedDepositCents = bookingDeposit(b);
     if (b.id_verification_status === 'approved') {
       return legacy ? pending() : jsonResponse({ status: 'approved', alreadyVerified: true, depositCents: resolvedDepositCents }, 200, origin);
