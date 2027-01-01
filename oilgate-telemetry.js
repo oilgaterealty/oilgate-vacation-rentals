@@ -12,6 +12,8 @@
   var GA4_ID = (scriptEl && scriptEl.getAttribute('data-ga4')) || window.__OILGATE_GA4_ID__ || '';
   var CF_TOKEN = (scriptEl && scriptEl.getAttribute('data-cf-beacon')) || window.__OILGATE_CF_BEACON_TOKEN__ || '';
 
+  var FEEDBACK_OFF = String((scriptEl && scriptEl.getAttribute('data-feedback')) || '').toLowerCase() === 'off';
+
   var HUB_URL = 'https://qapbcjvcslablonfpuyd.supabase.co';
   var HUB_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcGJjanZjc2xhYmxvbmZwdXlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNTAyNDIsImV4cCI6MjExMTcyNjI0Mn0.JStGdcXfiqTfa0hmxblTsRut-oS5k_9g8gCl8SxKAYc';
   var INTERNAL_RE = /(\/oilgate-admin|\/admin|\/ops|\/str\b|\/internal|\/command-center|\/switches|\/botmaker|\/security)/i;
@@ -110,6 +112,7 @@
 
   // Tiny, inconspicuous Vision-owned Support/Feedback trigger (UI Law v4/v5: 28x28, zero bulky pills)
   function mountFeedbackWidget() {
+    if (FEEDBACK_OFF) return; // Get Help in the account menu replaced it
     if (!document.body || document.getElementById('og-vision-fb-btn')) return;
     var style = document.createElement('style');
     style.textContent = [

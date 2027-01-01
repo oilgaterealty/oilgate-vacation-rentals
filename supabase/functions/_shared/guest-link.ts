@@ -3,6 +3,7 @@
 // A Lodgify booking code holds only the booking number; name, email and phone are read from Lodgify
 // when the guest opens the link. Nothing is stored in the database.
 import { cleanGuestPhone, isValidGuestEmail, LODGIFY_ROOM_TYPES, normalizeGuestEmail, normalizeGuestName } from './lodgify.ts';
+import type { LodgifyStayPriceOk } from './stay-price.ts';
 import { safeLog } from './safe-error.ts';
 
 export type GuestLinkKind = 'deposit' | 'quote';
@@ -26,11 +27,45 @@ export interface GuestLinkClaims {
   bookingId?: string;
   stay?: StayDetails;
   guest?: Partial<GuestDetails>;
+  waiveDeposit?: boolean;
+  customRoomRateCents?: number;
+  customNightlyCents?: number;
+  cleaningFeeCents?: number;
+  taxRateBps?: number;
+  label?: string;
 }
 
 const LABEL = new TextEncoder().encode('ovr-guest-link:v1');
 const IV_BYTES = 12;
 const MAX_TOKEN_LENGTH = 1200;
+
+export const MAX_CUSTOM_ROOM_RATE_CENTS = 5_000_000;
+export const MAX_CUSTOM_NIGHTLY_CENTS = 1_000_000;
+export const MAX_CLEANING_FEE_CENTS = 500_000;
+export const MAX_TAX_RATE_BPS = 5000;
+export const MAX_LABEL_LENGTH = 60;
+
+export function hasCustomQuotePricing(claims: Pick<GuestLinkClaims, 'customRoomRateCents' | 'customNightlyCents' | 'cleaningFeeCents'>): boolean {
+  return (
+    typeof claims.customRoomRateCents === 'number' ||
+    typeof claims.customNightlyCents === 'number' ||
+    typeof claims.cleaningFeeCents === 'number'
+  );
+}
+
+export function needsLodgifyQuoteForCustom(claims: GuestLinkClaims): boolean {
+  if (!hasCustomQuotePricing(claims)) return true;
+  const hasRoom = typeof claims.customRoomRateCents === 'number' || typeof claims.customNightlyCents === 'number';
+  return !(hasRoom && typeof claims.taxRateBps === 'number');
+}
+
+export function sanitizeQuoteLabel(raw: unknown): string {
+  return String(raw ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, MAX_LABEL_LENGTH);
+}
+
+function intInRange(val: unknown, min: number, max: number): number | undefined {
+  return typeof val === 'number' && Number.isInteger(val) && val >= min && val <= max ? val : undefined;
+}
 
 async function linkKey(secret: string): Promise<CryptoKey> {
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), 'HKDF', false, ['deriveKey']);
@@ -53,24 +88,49 @@ function fromBase64Url(raw: string): Uint8Array {
 
 // Positional fields keep the link short enough to text.
 function packClaims(c: GuestLinkClaims): string {
-  const row = [
+  const row: unknown[] = [
     c.kind === 'deposit' ? 'd' : 'q', c.exp, c.bookingId || '',
     c.stay?.propertyId || '', c.stay?.checkin || '', c.stay?.checkout || '', c.stay?.guests || 0,
     c.guest?.name || '', c.guest?.email || '', c.guest?.phone || ''
   ];
-  while (row.length > 3 && !row[row.length - 1]) row.pop();
+  const ext: Record<string, unknown> = {};
+  if (c.waiveDeposit) ext.wd = 1;
+  if (typeof c.customRoomRateCents === 'number') ext.rr = c.customRoomRateCents;
+  if (typeof c.customNightlyCents === 'number') ext.nr = c.customNightlyCents;
+  if (typeof c.cleaningFeeCents === 'number') ext.cf = c.cleaningFeeCents;
+  if (typeof c.taxRateBps === 'number') ext.tr = c.taxRateBps;
+  if (c.label) ext.lb = sanitizeQuoteLabel(c.label);
+  if (Object.keys(ext).length > 0) row.push(ext);
+  else while (row.length > 3 && !row[row.length - 1]) row.pop();
   return JSON.stringify(row);
 }
 
 function unpackClaims(json: string): GuestLinkClaims {
-  const [kind, exp, bookingId, propertyId, checkin, checkout, guests, name, email, phone] = JSON.parse(json);
-  return {
+  const [kind, exp, bookingId, propertyId, checkin, checkout, guests, name, email, phone, extRaw] = JSON.parse(json);
+  const claims: GuestLinkClaims = {
     kind: kind === 'd' ? 'deposit' : 'quote',
     exp: Number(exp),
     ...(bookingId ? { bookingId } : {}),
     ...(propertyId ? { stay: { propertyId, checkin, checkout, guests } } : {}),
     guest: { name: name || '', email: email || '', phone: phone || '' }
   };
+  if (extRaw && typeof extRaw === 'object' && !Array.isArray(extRaw)) {
+    const ext = extRaw as Record<string, unknown>;
+    if (ext.wd === 1) claims.waiveDeposit = true;
+    const rr = intInRange(ext.rr, 1, MAX_CUSTOM_ROOM_RATE_CENTS);
+    if (rr !== undefined) claims.customRoomRateCents = rr;
+    const nr = intInRange(ext.nr, 1, MAX_CUSTOM_NIGHTLY_CENTS);
+    if (nr !== undefined) claims.customNightlyCents = nr;
+    const cf = intInRange(ext.cf, 0, MAX_CLEANING_FEE_CENTS);
+    if (cf !== undefined) claims.cleaningFeeCents = cf;
+    const tr = intInRange(ext.tr, 0, MAX_TAX_RATE_BPS);
+    if (tr !== undefined) claims.taxRateBps = tr;
+    if (typeof ext.lb === 'string') {
+      const lb = sanitizeQuoteLabel(ext.lb);
+      if (lb) claims.label = lb;
+    }
+  }
+  return claims;
 }
 
 export async function sealGuestLink(claims: GuestLinkClaims, secret: string): Promise<string> {
@@ -172,4 +232,82 @@ export async function readLodgifyBooking(
     safeLog('error', { op: 'guest_link_booking', status: 503, code: 'lodgify_booking_exception' });
     return { status: 'unavailable' };
   }
+}
+
+export type SealedQuoteOverrideOk = {
+  ok: true;
+  claims: GuestLinkClaims;
+  waiveDeposit: boolean;
+  hasCustomPricing: boolean;
+  label: string;
+};
+
+export type SealedQuoteOverrideErr = {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+};
+
+export async function resolveSealedQuoteOverride(opts: {
+  token: string;
+  linkSecret: string;
+  propertyId: string;
+  arrival: string;
+  departure: string;
+  guests: number;
+  now?: Date;
+}): Promise<SealedQuoteOverrideOk | SealedQuoteOverrideErr> {
+  const token = String(opts.token || '').trim();
+  const linkSecret = String(opts.linkSecret || '').trim();
+  if (!linkSecret) return { ok: false, status: 503, code: 'not_configured', error: 'Unable to verify this guest link right now.' };
+  const claims = await openGuestLinkToken(token, linkSecret);
+  if (!claims || claims.kind !== 'quote') return { ok: false, status: 404, code: 'link_invalid', error: 'This guest link is invalid.' };
+  const nowMs = (opts.now ? opts.now : new Date()).getTime();
+  if (!Number.isFinite(claims.exp) || claims.exp * 1000 <= nowMs) {
+    return { ok: false, status: 410, code: 'link_expired', error: 'This guest link has expired. Message us for a new one.' };
+  }
+  if (claims.stay && (
+    String(claims.stay.propertyId) !== String(opts.propertyId) ||
+    String(claims.stay.checkin) !== String(opts.arrival) ||
+    String(claims.stay.checkout) !== String(opts.departure) ||
+    Number(claims.stay.guests) !== Number(opts.guests)
+  )) {
+    return { ok: false, status: 409, code: 'link_stay_mismatch', error: 'This custom quote link only applies to its original home, dates, and guest count.' };
+  }
+  return { ok: true, claims, waiveDeposit: Boolean(claims.waiveDeposit), hasCustomPricing: hasCustomQuotePricing(claims), label: claims.label || '' };
+}
+
+export function computeCustomStayPrice(
+  claims: GuestLinkClaims,
+  stay: { propertyId: string; roomTypeId: number; arrival: string; departure: string; nights: number; guests: number },
+  lodgifyFallback?: LodgifyStayPriceOk | null
+): Omit<LodgifyStayPriceOk, 'source'> & { source: 'custom_quote'; cleaningFeeCents: number } {
+  const nights = Math.max(1, Math.floor(Number(stay.nights || 1)));
+  const hasRoomOverride = typeof claims.customRoomRateCents === 'number' || typeof claims.customNightlyCents === 'number';
+  const roomRateCents = typeof claims.customRoomRateCents === 'number'
+    ? claims.customRoomRateCents
+    : typeof claims.customNightlyCents === 'number'
+    ? claims.customNightlyCents * nights
+    : Number(lodgifyFallback?.roomRateCents || 0);
+  const discountCents = hasRoomOverride ? 0 : Number(lodgifyFallback?.discountCents || 0);
+  const discountName = hasRoomOverride ? null : (lodgifyFallback?.discountName || null);
+  const feesCents = typeof claims.cleaningFeeCents === 'number' ? claims.cleaningFeeCents : Number(lodgifyFallback?.feesCents || 0);
+  const cleaningFeeCents = typeof claims.cleaningFeeCents === 'number' ? claims.cleaningFeeCents : 0;
+  const lodgingSubtotalCents = Math.max(0, roomRateCents + discountCents);
+  const taxableBaseCents = lodgingSubtotalCents + feesCents;
+  let taxCents = 0;
+  if (typeof claims.taxRateBps === 'number') {
+    taxCents = Math.round(taxableBaseCents * (claims.taxRateBps / 10000));
+  } else if (lodgifyFallback) {
+    const fallbackBase = lodgifyFallback.lodgingSubtotalCents + lodgifyFallback.feesCents;
+    taxCents = Math.round(taxableBaseCents * (fallbackBase > 0 ? lodgifyFallback.taxCents / fallbackBase : 0));
+  }
+  return {
+    ok: true, source: 'custom_quote', propertyId: stay.propertyId, roomTypeId: stay.roomTypeId,
+    arrival: stay.arrival, departure: stay.departure, nights, guests: stay.guests, currency: 'USD',
+    roomRateCents, discountCents, discountName, feesCents, cleaningFeeCents, taxCents,
+    lodgingSubtotalCents, stayTotalCents: lodgingSubtotalCents + feesCents + taxCents,
+    effectiveNightlyCents: Math.round(roomRateCents / nights)
+  };
 }

@@ -1,7 +1,8 @@
 import { boundedDepositFetch, depositAvailable, depositBusy, depositRetry, lockDeposit } from '../_shared/deposit-checkout.ts';
 import { handlePaypalCaptureOrder } from '../_shared/paypal-capture.ts';
-import { checkLodgifyAvailability, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
+import { checkLodgifyAvailability, LODGIFY_ROOM_TYPES, normalizeGuestName, normalizeGuestEmail, cleanGuestPhone } from '../_shared/lodgify.ts';
 import { checkLocalBookingOverlap, checkReservationDeposit, fetchLodgifyStayPrice, validateStayParams, validateDepositOnlyDates, resolveServerAutoRefundDelayHours, parseIsoUtc, PRICE_UNAVAILABLE_MESSAGE } from '../_shared/stay-price.ts';
+import { computeCustomStayPrice, needsLodgifyQuoteForCustom, resolveSealedQuoteOverride } from '../_shared/guest-link.ts';
 import { safeErrorPayload, safeLog } from '../_shared/safe-error.ts';
 import { enforceEdgeRateLimit } from '../_shared/rate-limit.ts';
 import { findOpenAttemptPointsReservations, moveAttemptPointsReservations, releasePointsReservation, reservePoints } from '../_shared/loyalty-redemption.ts';
@@ -585,7 +586,8 @@ export async function handleCreatePaymentIntent(
     if (!VALID_MODES.has(prepModeRaw)) {
       return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
     }
-    const prepMode = prepModeRaw as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+    let prepMode = prepModeRaw as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+    const prepGuestLinkToken = String(body.guestLinkToken || body.guestLink || '').trim();
     const prepPropId = String(body.propertyId || '').trim();
     if (!PROPERTIES[prepPropId]) {
       return jsonResponse({ error: 'Unsupported property selection.' }, 400, origin);
@@ -648,6 +650,18 @@ export async function handleCreatePaymentIntent(
       const valid = validateStayParams({ propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: Number(body.guests ?? 2), now });
       if (!valid.ok) return jsonResponse({ error: valid.error, code: valid.code }, valid.status, origin);
       const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
+      let prepSealed: Awaited<ReturnType<typeof resolveSealedQuoteOverride>> | null = null;
+      if (prepGuestLinkToken) {
+        prepSealed = await resolveSealedQuoteOverride({
+          token: prepGuestLinkToken,
+          linkSecret: getEnv('OVR_LINK_SECRET') || '',
+          propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: valid.guests, now
+        });
+        if (!prepSealed.ok) {
+          return jsonResponse({ ok: false, code: prepSealed.code, error: prepSealed.error }, prepSealed.status, origin);
+        }
+        if (prepSealed.waiveDeposit) prepMode = 'stay_only';
+      }
       const liveAvail = await checkLodgifyAvailability(prepPropId, prepArr, prepDep, lodgifyApiKey, fetchImpl);
       if (!liveAvail.available) {
         return jsonResponse(
@@ -666,12 +680,19 @@ export async function handleCreatePaymentIntent(
       if (!localOverlap.available) {
         return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available. Please choose different dates.'), 409, origin);
       }
-      const stayPrice = await fetchLodgifyStayPrice({
-        propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: valid.guests, apiKey: lodgifyApiKey, fetchImpl, now
-      });
-      if (!stayPrice.ok) {
-        return jsonResponse({ error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' }, stayPrice.status || 503, origin);
+      const needPrepLodgify = !prepSealed?.ok || !prepSealed.hasCustomPricing || needsLodgifyQuoteForCustom(prepSealed.claims);
+      let prepLodgifyPrice: Awaited<ReturnType<typeof fetchLodgifyStayPrice>> | null = null;
+      if (needPrepLodgify) {
+        prepLodgifyPrice = await fetchLodgifyStayPrice({
+          propertyId: prepPropId, arrival: prepArr, departure: prepDep, guests: valid.guests, apiKey: lodgifyApiKey, fetchImpl, now
+        });
+        if (!prepLodgifyPrice.ok) {
+          return jsonResponse({ error: prepLodgifyPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: prepLodgifyPrice.code || 'price_unavailable' }, prepLodgifyPrice.status || 503, origin);
+        }
       }
+      const stayPrice = prepSealed?.ok && prepSealed.hasCustomPricing
+        ? computeCustomStayPrice(prepSealed.claims, valid, prepLodgifyPrice && prepLodgifyPrice.ok ? prepLodgifyPrice : null)
+        : prepLodgifyPrice!;
       prepStayTotalCents = stayPrice.stayTotalCents;
       if (prepMode === 'stay_with_deposit') {
         prepDepositCents = calculateSecurityDepositCents(valid.nights, prepTiers.tiers, prepTiers.source).depositAmountCents;
@@ -814,7 +835,8 @@ export async function handleCreatePaymentIntent(
   if (!VALID_MODES.has(requestedMode)) {
     return jsonResponse({ error: 'Unsupported checkout mode.' }, 400, origin);
   }
-  const checkoutMode = requestedMode as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+  let checkoutMode = requestedMode as 'stay_with_deposit' | 'security_deposit_only' | 'stay_only';
+  const guestLinkToken = String(body.guestLinkToken || body.guestLink || '').trim();
   if (checkoutMode === 'security_deposit_only') fetchImpl = boundedDepositFetch(fetchImpl);
 
   const propertyId = String(body.propertyId || '').trim();
@@ -857,7 +879,7 @@ export async function handleCreatePaymentIntent(
   let discountName: string | null = null;
   let feesCents = 0;
   let lodgingSubtotalCents = 0;
-  const cleaningFeeCents = 0;
+  let cleaningFeeCents = 0;
   let estimatedTaxCents = 0;
   let stayTotalCents = 0;
   let depositAmountCents = 0;
@@ -892,6 +914,18 @@ export async function handleCreatePaymentIntent(
     guests = valid.guests;
 
     const lodgifyApiKey = getEnv('LODGIFY_API_KEY') || '';
+    let sealedOverride: Awaited<ReturnType<typeof resolveSealedQuoteOverride>> | null = null;
+    if (guestLinkToken) {
+      sealedOverride = await resolveSealedQuoteOverride({
+        token: guestLinkToken,
+        linkSecret: getEnv('OVR_LINK_SECRET') || '',
+        propertyId, arrival, departure, guests, now
+      });
+      if (!sealedOverride.ok) {
+        return jsonResponse({ ok: false, code: sealedOverride.code, error: sealedOverride.error }, sealedOverride.status, origin);
+      }
+      if (sealedOverride.waiveDeposit) checkoutMode = 'stay_only';
+    }
     const liveAvail = await checkLodgifyAvailability(propertyId, arrival, departure, lodgifyApiKey, fetchImpl);
     if (!liveAvail.available) {
       if (liveAvail.degraded) {
@@ -930,28 +964,30 @@ export async function handleCreatePaymentIntent(
       return jsonResponse(safeErrorPayload('dates_unavailable', 'Selected dates are no longer available. Please choose different dates.'), 409, origin);
     }
 
-    const stayPrice = await fetchLodgifyStayPrice({
-      propertyId,
-      arrival,
-      departure,
-      guests,
-      apiKey: lodgifyApiKey,
-      fetchImpl,
-      now
-    });
-    if (!stayPrice.ok) {
-      return jsonResponse(
-        { error: stayPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: stayPrice.code || 'price_unavailable' },
-        stayPrice.status || 503,
-        origin
-      );
+    const needLodgifyPrice = !sealedOverride?.ok || !sealedOverride.hasCustomPricing || needsLodgifyQuoteForCustom(sealedOverride.claims);
+    let lodgifyPrice: Awaited<ReturnType<typeof fetchLodgifyStayPrice>> | null = null;
+    if (needLodgifyPrice) {
+      lodgifyPrice = await fetchLodgifyStayPrice({
+        propertyId, arrival, departure, guests, apiKey: lodgifyApiKey, fetchImpl, now
+      });
+      if (!lodgifyPrice.ok) {
+        return jsonResponse(
+          { error: lodgifyPrice.error || PRICE_UNAVAILABLE_MESSAGE, code: lodgifyPrice.code || 'price_unavailable' },
+          lodgifyPrice.status || 503,
+          origin
+        );
+      }
     }
+    const stayPrice = sealedOverride?.ok && sealedOverride.hasCustomPricing
+      ? computeCustomStayPrice(sealedOverride.claims, { propertyId, roomTypeId: LODGIFY_ROOM_TYPES[propertyId].roomTypeId, arrival, departure, nights, guests }, lodgifyPrice && lodgifyPrice.ok ? lodgifyPrice : null)
+      : lodgifyPrice!;
 
     roomRateCents = stayPrice.roomRateCents;
     nightlyRateCents = stayPrice.effectiveNightlyCents;
     discountCents = stayPrice.discountCents;
     discountName = stayPrice.discountName;
     feesCents = stayPrice.feesCents;
+    cleaningFeeCents = 'cleaningFeeCents' in stayPrice ? Number(stayPrice.cleaningFeeCents || 0) : 0;
     lodgingSubtotalCents = stayPrice.lodgingSubtotalCents;
     estimatedTaxCents = stayPrice.taxCents;
     stayTotalCents = stayPrice.stayTotalCents;
@@ -1049,7 +1085,7 @@ export async function handleCreatePaymentIntent(
     discountName,
     feesCents,
     lodgingSubtotalCents,
-    cleaningFeeCents: 0,
+    cleaningFeeCents,
     taxCents: estimatedTaxCents,
     estimatedTaxCents,
     stayTotalCents,
