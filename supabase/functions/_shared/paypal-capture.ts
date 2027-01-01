@@ -1,4 +1,4 @@
-﻿// Supabase Edge Function: paypal-capture-order
+// Supabase Edge Function: paypal-capture-order
 // Hardened PayPal/Venmo capture:
 // 1. Idempotency check FIRST (checks ovr_security_deposits for deposit-only, ovr_bookings for stays).
 // 2. Reads PayPal order BEFORE past-date/Lodgify checks so already-COMPLETED orders
@@ -976,7 +976,7 @@ export async function handlePaypalCaptureOrder(
             {
               method: 'PATCH',
               headers: { ...dbHeaders, Prefer: 'return=minimal' },
-              body: JSON.stringify({ payment_status: 'canceled', updated_at: nowIso })
+              body: JSON.stringify({ payment_status: 'canceled', status: 'canceled', updated_at: nowIso })
             }
           ).catch(() => null);
           await fetchImpl(
@@ -1460,6 +1460,7 @@ export async function handlePaypalCaptureOrder(
           currency: 'usd',
           stripe_mode: dbStripeMode,
           payment_status: 'paid',
+          status: 'confirmed',
           payment_method_type: fundingSource,
           paypal_order_id: orderId,
           agreed_terms_at: nowIso,

@@ -285,8 +285,8 @@ Deno.serve(async (req: Request) => {
     const rawDepStatus = String(b.deposit_status || '').trim().toLowerCase();
     const depositStatus = depositCents === 0 && (!rawDepStatus || rawDepStatus === 'not_applicable') ? 'none' : (rawDepStatus || (depositCents > 0 ? 'held' : 'none'));
     const depositReleasedAt = (b.deposit_released_at as string | null) || (b.refunded_at as string | null) || null;
-    const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'confirmed');
-    const isPaid = b.payment_status === 'paid' || stayStatus === 'confirmed' || stayStatus === 'completed';
+    const stayStatus = String(b.status || (b.payment_status === 'paid' ? 'confirmed' : b.payment_status) || 'pending');
+    const isPaid = b.payment_status === 'paid';
     const verifiedStreetAddress = idVerified && isPaid
       ? (String(b.property_address || (meta as { streetAddress?: string }).streetAddress || '').trim() || null)
       : null;

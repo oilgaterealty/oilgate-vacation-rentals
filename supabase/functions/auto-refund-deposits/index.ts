@@ -637,7 +637,7 @@ async function runSafetySweep(opts: {
               {
                 method: 'PATCH',
                 headers: { ...sb.dbHeaders, Prefer: 'return=representation' },
-                body: JSON.stringify({ payment_status: 'failed', updated_at: nowIso })
+                body: JSON.stringify({ payment_status: 'failed', status: 'failed', updated_at: nowIso })
               }
             ).catch(() => null);
           }
@@ -943,7 +943,7 @@ async function runSafetySweep(opts: {
             {
               method: 'PATCH',
               headers: { ...sb.dbHeaders, Prefer: 'return=minimal' },
-              body: JSON.stringify({ payment_status: 'canceled', updated_at: nowIso })
+              body: JSON.stringify({ payment_status: 'canceled', status: 'canceled', updated_at: nowIso })
             }
           ).catch(() => null);
           await sb.fetchImpl(
